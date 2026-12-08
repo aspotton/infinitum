@@ -21,7 +21,7 @@ The recommended execution order for the next releases is the evidence-ranked **I
   - [x] 1.1 Golden benchmark corpus, offline runner, pytest corpus gate, live replay
   - [ ] 1.2 Retrieval feedback — injection recording works offline; outcome-signal ingestion deferred
   - [x] 1.3 Temporal truth at minimum depth — validity windows + temporal views (no typed edges; natural-expiry cache caveat)
-  - [x] 1.4 First-class evidence ledger — idempotent observations; ranking integration deferred
+  - [x] 1.4 First-class evidence ledger — idempotent observations; ranking integration implemented (dormant default)
   - [x] 1.5 Periodic deep consolidation — implemented at topic-level depth — cross-topic/corpus passes deferred
 - [ ] **Phase 2 — Progressive and tool-assisted retrieval** — partial
   - [ ] 2.1 Native memory tools — `infinitum_memory_search`/`infinitum_memory_get` shipped; `memory_history`/`event_get` open
@@ -45,17 +45,19 @@ The recommended execution order for the next releases is the evidence-ranked **I
 
 ## Immediate next work (post-v0.6.0) — evidence-ranked
 
-Work packages N1–N7, ordered by evidence collected 2026-10-09 from the maintainer's daily-driver instance (v0.6.0, one user, three CWD-derived projects, ~480 interactions in a five-hour working window, 42 days of history) and refreshed with live-store measurements on 2026-10-17 (v0.6.2, six CWD-derived projects):
+Work packages N1–N7, ordered by evidence collected 2026-10-09 from the maintainer's daily-driver instance (v0.6.0, one user, three CWD-derived projects, ~480 interactions in a five-hour working window, 42 days of history), refreshed with live-store measurements on 2026-10-17 (v0.6.2, six CWD-derived projects) and 2026-12-08. Rows carry their own measurement date; older rows stay as dated history, not current values.
 
 | Measured | Value |
 |---|---|
-| Active memories vs topics | 2,385 active memories across 1,744 distinct topics; 84% singleton topics (the N1 canonicalization backfill ran and reduced 1,760 → 1,744) |
-| Episodic share | episodic is 941 actives = 39% of the store and 60% of creations since Oct 12 (158/263) |
-| Topic-summary coverage | 133 topic-summary rows against 1,744 topics (summaries require `learning.topic_summary_min_memories = 3`) |
-| Reinforcement | 2,002/2,385 (84%) of active memories never reinforced (`observation_count = 1`) |
-| Live retrieval signals | embeddings enabled (the semantic weight is live, vector coverage complete); drill-down tools in real use (468 `memory.tool_call` events); consolidation running but reaching only the ≥3-memory topics |
-| Consolidation output | 8 memories merged across 5,086 `consolidation.pass` events (changed dist: 2,937 zero-churn, 1,886 one-churn); fixed by the store-quality-loop release — the churn floor now gates the enqueue itself and the checkpoint advances only on executed passes |
-| Scale headroom | the N2 candidate fast path is live and working (retrieval latency 0.37–1.07s at ~2.4k actives); actives grow ≈ 50/day |
+| Active memories vs topics | 1,971 active memories across 1,549 distinct topics; 86% singleton topics (2026-12-08; was 2,385 across 1,744 topics at 84% on 2026-10-17) |
+| Episodic share | episodic is 0.16 of the store (2026-12-08; was 941 actives = 39% on 2026-10-17) |
+| Growth | active count ~flat over the last 30 days (2026-12-08; the 2026-10-17 pass measured ≈ 50/day) |
+| Reinforcement | 71% of active memories never reinforced (`observation_count = 1`) (2026-12-08; was 84% on 2026-10-17) |
+| Evidence ledger | 5,754 `user_assertion`, 2,099 `legacy`, and 26 `agent_observation` observations (2026-12-08); session attribution now live end to end — new evidence rows carry their interaction session and older rows were attributed from source events by a startup pass (N4 prereq) |
+| Topic-summary coverage | 133 topic-summary rows against 1,744 topics (summaries require `learning.topic_summary_min_memories = 3`) (2026-10-17) |
+| Live retrieval signals | embeddings enabled (the semantic weight is live, vector coverage complete); drill-down tools in real use (468 `memory.tool_call` events); consolidation running but reaching only the ≥3-memory topics (2026-10-17) |
+| Consolidation output | 8 memories merged across 5,086 `consolidation.pass` events (changed dist: 2,937 zero-churn, 1,886 one-churn); fixed by the store-quality-loop release — the churn floor now gates the enqueue itself and the checkpoint advances only on executed passes (2026-10-17) |
+| Scale headroom | the N2 candidate fast path is live and working (retrieval latency 0.37–1.07s at ~2.4k actives) (2026-10-17) |
 
 Each package is independently plannable: a planning agent should be able to turn any one of N1–N7 into a decision-complete plan without re-deriving the problem. Recommended sequence: **N1 → N2 → N3 (ops decision) → N4 → N5 → N6**, with N7 planned deliberately afterwards.
 
@@ -106,11 +108,15 @@ Each package is independently plannable: a planning agent should be able to turn
 
 ### N4 — Evidence features in retrieval ranking (completes 1.4)
 
-**Problem.** The `memory_observations`/`memory_observation_sources` ledger ships, but ranking ignores it (1.4's own text: "retrieval ranking still ignores the evidence features... deferred"). With ~87% singletons, a stale repeated fact and a freshly corrected one rank on importance/freshness alone.
+**Status.** Implemented. One bounded feature now feeds the shared scorer: per memory, the sum over distinct sessions of that session's strongest `evidence_weight`, normalized as `min(1, log1p(raw) / log1p(8))` Python-side (the SQL stays math-function-free). It enters only the `base_score` numerator and the weight total of `retrieval_weights.evidence` — the relevance gate still reads solely `max(semantic, lexical, topic)`, so evidence reorders gate-passed candidates and never confers eligibility. The prerequisite session-wiring gap found in the live store (every `memory_observations.session_id` was NULL) is fixed: new rows carry their interaction session, and a one-time idempotent startup pass attributes existing rows from their source events; session-less rows count as one episode each via `COALESCE(session_id, observation id)`.
 
-**Design guidance.** Add bounded features to `base_score`: `log1p(independent_evidence_count)` (distinct source events or distinct sessions, not raw repetition) and optionally an `evidence_type` weight (user_assertion/tool_verified vs legacy/assistant_inference). Default the new weight(s) to 0.0 (or ship behind the existing weights validation), sweep against the corpus offline, then enable at the measured best value. Never let repetition alone dominate a newer explicit correction (the ledger already distinguishes them).
+**Measured outcome.** The offline corpus sweep (weights {0, 0.03, 0.06, 0.10, 0.15}, both scan modes) is flat: retrieval P/R stay at 1.000/1.000 across the golden corpus at every weight, because the corpus store is small and its scenarios already saturate exact-match retrieval. So the knob ships **off** (`retrieval_weights.evidence: 0.0`, ledger not even queried) with the negative result recorded here — matching how prior N-items were dispositioned. The feature's ordering, idempotency, gate-integrity, and chunking behavior is locked by focused tests; a live-store A/B (does multi-session corroboration reorder real near-ties?) is the natural follow-up before enabling it, and the ledger is now shaped for exactly that measurement.
 
-**Acceptance.** Corpus precision/recall does not regress with features off (weight 0) and improves measurably with them on; replayed evidence never changes scores (fingerprints already dedupe); docs/CONFIGURATION.md gains the new knob(s).
+**Problem.** The `memory_observations`/`memory_observation_sources` ledger ships, but ranking ignored it (1.4's own text: "retrieval ranking still ignores the evidence features... deferred"). With ~87% singletons, a stale repeated fact and a freshly corrected one ranked on importance/freshness alone.
+
+**Design guidance** (as executed). Bounded feature in `base_score` via `log1p` of the independent-session count, weighted by the stored `evidence_type` authority rather than re-derived; default 0.0 behind the existing weights validation; swept against the corpus offline before enabling. Repetition alone cannot dominate a newer explicit correction: the term is small, saturating, and never an eligibility signal.
+
+**Acceptance.** Met: corpus precision/recall does not regress at weight 0 (byte-identical, zero added queries) nor at any swept weight; replayed evidence never changes scores (fingerprints dedupe, pinned by test); docs/CONFIGURATION.md gained the knob.
 
 ### N5 — Retrieval outcome signals v0 (completes 1.2)
 
@@ -327,7 +333,7 @@ The consolidator should reason explicitly about current state versus historical 
 
 ### 1.4 First-class observation/evidence records
 
-**Status: implemented (storage layer).** The `memory_observations` and `memory_observation_sources` tables exist with idempotent UNIQUE fingerprints, so retried or replayed evidence writes zero duplicate rows; every create and reinforcement records an observation, memories pre-dating the tables were backfilled with weight-0.5 `legacy` rows, and `observation_count` is now a derived cache that is never recomputed. Retrieval ranking still ignores the evidence features described below; that integration remains deferred.
+**Status: implemented.** The `memory_observations` and `memory_observation_sources` tables exist with idempotent UNIQUE fingerprints, so retried or replayed evidence writes zero duplicate rows; every create and reinforcement records an observation, memories pre-dating the tables were backfilled with weight-0.5 `legacy` rows, and `observation_count` is now a derived cache that is never recomputed. Retrieval ranking now consumes one bounded feature built from these rows — a per-session MAX evidence weight, summed over distinct sessions and log-scaled — through `retrieval_weights.evidence` (default `0.0`, dormant; sweep and disposition under N4 above), so the ranking integration is complete while the enablement decision stays evidence-gated.
 
 V0.2.0 retains the V0.1.3 improvements that make the existing integer `observation_count` safer by deduplicating retries and by merging more semantically equivalent observations. The longer-term model should make the evidence itself first-class rather than encoding all support in a counter and a flat source-event list.
 
