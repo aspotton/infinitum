@@ -38,7 +38,7 @@ Preserve these unless a deliberate architecture change is documented and tested:
 
 Primary code lives in `src/infinitum/`.
 
-- `runtime.py` — DI hub: `build_runtime()` constructs Database, EmbeddingClient, UpstreamClient, Retriever, Compiler, Learner, RequestContextResolver, TokenCounter; also runs startup dirty-topic recovery. Routes access this via `app.state.runtime`.
+- `runtime.py` — DI hub: `build_runtime()` constructs Database, EmbeddingClient, UpstreamClient, Retriever, Compiler, Learner, RequestContextResolver, TokenCounter; also runs startup dirty-topic recovery plus the one-time `observation_session_backfill_done` pass that attributes session-less `memory_observations` rows to their source event's session (data-only, done-flag style, zero writes on re-run). Routes access this via `app.state.runtime`.
 - `app.py` — thin FastAPI construction/lifespan (starts/stops the learning worker; runs the event-maintenance task: done-jobs purge + batched event compression)
 - `__main__.py` — `infinitum` CLI entrypoint (argparse + `INFINITUM_CONFIG` + uvicorn factory)
 - `routes/openai.py` — OpenAI-compatible proxy endpoints and per-request controls
