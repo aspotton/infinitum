@@ -152,7 +152,11 @@ async def test_replayed_evidence_leaves_feature_unchanged():
             e1 = await _add_event(db, "s1", "we run the queue on redis seven")
             e2 = await _add_event(db, "s2", "redis is still the queue, verified")
             memory = await db.create_memory(
-                Memory(topic="queueing", content="the queue runs on redis", source_event_ids=[e1.id]),
+                Memory(
+                    topic="queueing",
+                    content="the queue runs on redis",
+                    source_event_ids=[e1.id],
+                ),
                 session_id="s1",
             )
             await db.reinforce_memory(
