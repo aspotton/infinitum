@@ -151,12 +151,40 @@ async def backfill_topic_canonicalization(db: Database, config: AppConfig) -> No
     )
 
 
+async def backfill_observation_sessions(db: Database) -> int:
+    """One-time attribution of session-less evidence rows to their source session.
+
+    The learner now threads the interaction's session onto every observation
+    (``learning.MemoryLearner._apply``); rows written before that carry NULL and
+    would each count as a separate episode. ``db.backfill_observation_session_ids``
+    fills them from the linked source events through
+    ``memory_observation_sources``, so the evidence ledger can count distinct
+    corroborating sessions. Data hygiene, not a learning feature: it runs
+    regardless of ``learning.enabled``, and it is data-only — no schema change,
+    no ``events`` mutation, no ``memories.updated_at`` bump (invariants 1, 3, 8).
+    The done flag is probed FIRST and stamped LAST, so a crash before the stamp
+    re-runs the whole pass and the ``WHERE session_id IS NULL`` guard makes that
+    re-run a verified zero-write.
+    """
+
+    if await db.get_meta_value("observation_session_backfill_done"):
+        return 0
+    filled = await db.backfill_observation_session_ids()
+    await db.set_meta_value("observation_session_backfill_done", "1")
+    log.info("observation session backfill: %d evidence row(s) attributed", filled)
+    return filled
+
+
 async def build_runtime(config: AppConfig) -> Runtime:
     db = Database(config.memory.database_path)
     await db.connect()
     # Runs BEFORE the recovery blocks below: dirty-recovery re-enqueues from
     # the renamed topic_updates rows, so the store repair must land first.
     await backfill_topic_canonicalization(db, config)
+    # Independent of the topic repair above and of the job recoveries below:
+    # observation provenance is never re-derived by a learn/requeue pass, so it
+    # has to be repaired here.
+    await backfill_observation_sessions(db)
     embeddings = EmbeddingClient(config.embeddings)
     upstream = UpstreamClient(config)
     retriever = MemoryRetriever(db, embeddings, config)

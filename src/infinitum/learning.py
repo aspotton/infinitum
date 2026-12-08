@@ -83,6 +83,12 @@ class MemoryLearner:
         assistant = payload.get("assistant_text") or ""
         tool_results = str(payload.get("tool_results") or "")
         model = self.config.learning.model or payload.get("model") or ""
+        # Provenance session from the learn_interaction payload (routes/openai.py
+        # stamps it). Threaded into every observation write so the evidence ledger
+        # can count corroborating episodes per session; absent payloads (legacy
+        # queued jobs) keep the previous NULL attribution.
+        raw_session = payload.get("session_id")
+        session_id = raw_session if isinstance(raw_session, str) and raw_session else None
         if not model or not assistant.strip():
             log.debug(
                 "skipping learning request_id=%s (missing model or empty assistant content)",
@@ -227,7 +233,11 @@ Schema:
         changed_by_topic: dict[str, set[str]] = {}
         for candidate in candidates:
             affected_ids = await self._apply(
-                candidate, source_ids, allowed_ids, request_context=request_context
+                candidate,
+                source_ids,
+                allowed_ids,
+                request_context=request_context,
+                session_id=session_id,
             )
             if affected_ids:
                 changed_by_topic.setdefault(candidate.topic, set()).update(affected_ids)
@@ -356,8 +366,14 @@ Schema:
         source_ids: list[str],
         allowed_ids: set[str],
         request_context: RequestContext | None = None,
+        session_id: str | None = None,
     ) -> set[str]:
-        """Apply an LLM-proposed candidate and return every affected memory ID."""
+        """Apply an LLM-proposed candidate and return every affected memory ID.
+
+        ``session_id`` is the originating interaction's provenance session; it
+        is recorded on the observation row written by whichever mutation path
+        runs (reinforce, create, or the refine below).
+        """
 
         matches = await self.retriever.search(
             candidate.content, limit=12, request_context=request_context
@@ -407,6 +423,7 @@ Schema:
                 # The learner's evidence is the user's own statements, even for
                 # explicit_correction candidates.
                 evidence_type="user_assertion",
+                session_id=session_id,
                 reinforcement_metadata={
                     "method": reinforcement_reason,
                     "operation_hint": candidate.operation_hint,
@@ -430,7 +447,7 @@ Schema:
         # to the create + supersede path unchanged.
         if candidate.operation_hint == "supersede":
             refined_ids = await self._refine_supersede(
-                candidate, source_ids, allowed_ids, request_context
+                candidate, source_ids, allowed_ids, request_context, session_id=session_id
             )
             if refined_ids is not None:
                 return refined_ids
@@ -493,7 +510,9 @@ Schema:
             valid_from=candidate.valid_from,
             valid_until=candidate.valid_until,
         )
-        await self.db.create_memory(new_memory, evidence_type="user_assertion")
+        await self.db.create_memory(
+            new_memory, evidence_type="user_assertion", session_id=session_id
+        )
         vector = await self.embeddings.embed(new_memory.content)
         if vector is not None:
             await self.db.set_embedding(new_memory.id, self.config.embeddings.model, vector)
@@ -545,6 +564,7 @@ Schema:
         source_ids: list[str],
         allowed_ids: set[str],
         request_context: RequestContext | None = None,
+        session_id: str | None = None,
     ) -> set[str] | None:
         """Refine an unmarked single-target supersede proposal in place (issue #34).
 
@@ -555,8 +575,9 @@ Schema:
         Topic-equivalent means the stored topic may be a slug variant of the
         candidate's above memory.topic_canonical_floor; the type stays exact.
         Every gate here is deterministic; the LLM only names the target.
-        Returns the refined id set, or None to decline so the caller falls
-        through to the create + supersede path unchanged.
+        ``session_id`` is the provenance session carried onto the refine
+        observation. Returns the refined id set, or None to decline so the
+        caller falls through to the create + supersede path unchanged.
         """
 
         if candidate.explicit_correction or len(candidate.supersedes_memory_ids) != 1:
@@ -606,6 +627,7 @@ Schema:
             source_event_ids=source_ids,
             # The learner's evidence is the user's own statements.
             evidence_type="user_assertion",
+            session_id=session_id,
             content=candidate.content,
             reinforcement_metadata={
                 "method": "refine",

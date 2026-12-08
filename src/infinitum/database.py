@@ -914,6 +914,38 @@ class Database:
             )
         return observations
 
+    async def backfill_observation_session_ids(self) -> int:
+        """Attribute every session-less evidence row to its source event's session.
+
+        Data-only startup migration for rows written before the learner started
+        threading ``session_id`` through ``_record_observation``: each NULL row
+        inherits the session of its earliest linked source event
+        (``memory_observation_sources`` -> ``events.session_id``, which is
+        NOT NULL), tie-broken by event id so the choice is deterministic when
+        an observation cites several events from different sessions.
+
+        The correlated-subquery form is deliberately used instead of
+        ``UPDATE ... FROM`` because the latter needs SQLite >= 3.33.0 while this
+        runs on every build. Rows with no linked event stay NULL on purpose:
+        the evidence feature counts them as one episode each via
+        ``COALESCE(session_id, observation id)``. The ``WHERE session_id IS
+        NULL`` guard plus the EXISTS filter make a re-run write exactly zero
+        rows, and nothing in the statement touches ``events`` or ``memories``,
+        so immutable evidence and ``updated_at`` (freshness decay, the
+        memory-state watermark) are unaffected. Returns the changed-row count.
+        """
+
+        return await self.execute(
+            "UPDATE memory_observations SET session_id = ("
+            "SELECT e.session_id FROM memory_observation_sources AS os"
+            " JOIN events AS e ON e.id = os.event_id"
+            " WHERE os.observation_id = memory_observations.id"
+            " ORDER BY e.created_at, e.id LIMIT 1)"
+            " WHERE session_id IS NULL AND EXISTS"
+            "(SELECT 1 FROM memory_observation_sources AS os2"
+            " WHERE os2.observation_id = memory_observations.id)"
+        )
+
     async def archive_memory(self, memory_id: str) -> bool:
         row = await self.fetchone("SELECT id FROM memories WHERE id=?", (memory_id,))
         if not row:

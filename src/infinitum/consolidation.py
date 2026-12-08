@@ -330,6 +330,9 @@ Schema:
                 source_ids.extend(member.source_event_ids)
             canonical = entry.get("canonical_content")
             canonical = canonical if isinstance(canonical, str) and canonical.strip() else None
+            # session_id is deliberately NULL: a consolidation pass is not a
+            # session, so the evidence feature counts this row as its own
+            # episode via COALESCE(session_id, observation id).
             refined = await self.db.reinforce_memory(
                 survivor_id,
                 confidence=snapshot[survivor_id].confidence,

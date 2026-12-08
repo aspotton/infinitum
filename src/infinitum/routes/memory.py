@@ -47,6 +47,9 @@ async def list_memories(
 async def create_memory(request: Request, body: MemoryCreateRequest):
     runtime = _runtime(request)
     memory = Memory(**body.model_dump())
+    # session_id is deliberately NULL on the observation: an admin create has no
+    # originating session, so the evidence feature counts it as its own episode
+    # via COALESCE(session_id, observation id).
     await runtime.db.create_memory(memory, evidence_type="manual_admin")
     vector = await runtime.embeddings.embed(memory.content)
     if vector is not None:
