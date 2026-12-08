@@ -104,6 +104,24 @@ class MemoryRetriever:
         self._vec_matrix: np.ndarray | None = None
         self._vector_cache_rebuilds: int = 0
 
+    async def _evidence_map(self, memories: list[Memory]) -> dict[str, float]:
+        """Load the bounded evidence feature for one candidate set.
+
+        ponytail: the per-search indexed aggregate (Database.get_evidence_scores,
+        ms-scale at current store size) is deliberately uncached in v0; the
+        upgrade path is the existing memory_state_watermark-keyed cache pattern
+        used for _vec_* above. That watermark is MAX(updated_at) over
+        memories+topics ONLY — observation-only writes (the legacy observation
+        backfill, the session_id backfill, plain observation inserts) never
+        bump it, so a future watermark-keyed evidence cache must additionally be
+        dropped/invalidated at startup or ledger writes would serve stale
+        features. The weight==0.0 guard keeps the default shipped path at zero
+        added queries: the ledger is not read at all while the knob is dormant.
+        """
+        if self.config.retrieval_weights.evidence == 0.0:
+            return {}
+        return await self.db.get_evidence_scores([memory.id for memory in memories])
+
     async def search(
         self,
         query: str,
@@ -276,6 +294,7 @@ class MemoryRetriever:
         affinity_map = await self.db.memory_context_affinity(
             [m.id for m in rows], request_context
         )
+        evidence_map = await self._evidence_map(rows)
         return await self._score_memories(
             query,
             rows,
@@ -283,6 +302,7 @@ class MemoryRetriever:
             query_vec,
             embedding_map,
             affinity_map,
+            evidence_map,
             result_limit,
             temporal_view,
             as_of_dt,
@@ -431,6 +451,7 @@ class MemoryRetriever:
         affinity_map = await self.db.memory_context_affinity(
             [m.id for m in active], request_context
         )
+        evidence_map = await self._evidence_map(active)
         return await self._score_memories(
             query,
             active,
@@ -438,6 +459,7 @@ class MemoryRetriever:
             query_vec,
             embedding_map,
             affinity_map,
+            evidence_map,
             result_limit,
             temporal_view,
             as_of_dt,
@@ -452,6 +474,7 @@ class MemoryRetriever:
         query_vec: np.ndarray | None,
         embedding_map: dict[str, tuple[str, np.ndarray]],
         affinity_map: dict[str, tuple[float, float, float]],
+        evidence_map: dict[str, float] | None,
         result_limit: int,
         temporal_view: Literal["all", "current", "as_of"],
         as_of_dt: datetime,
@@ -462,8 +485,13 @@ class MemoryRetriever:
         Both ``_full_scan`` and the candidate fast path call this with their
         own candidate sets; gates, weights, temporal handling, affinity
         placement, and tie-break are byte-identical between the two paths by
-        construction (one body, zero copies).
+        construction (one body, zero copies). ``evidence_map`` is the one
+        added signal: it enters only the base_score numerator and the weight
+        total (never the relevance gate), and ``None``/empty means the
+        ledger was not loaded — at the dormant 0.0 weight the added terms are
+        exact 0.0s, so scores are bit-identical to the pre-N4 loop.
         """
+        evidence_map = evidence_map or {}
         weights = self.config.retrieval_weights
         weight_total = sum(
             [
@@ -473,6 +501,7 @@ class MemoryRetriever:
                 weights.confidence,
                 weights.freshness,
                 weights.topic,
+                weights.evidence,
             ]
         )
         scored: list[ScoredMemory] = []
@@ -512,6 +541,7 @@ class MemoryRetriever:
                 + weights.confidence * memory.confidence
                 + weights.freshness * fresh
                 + weights.topic * topic
+                + weights.evidence * evidence_map.get(memory.id, 0.0)
             ) / weight_total
 
             # Keep high-authority-like persistent goals/decisions from vanishing
@@ -574,6 +604,7 @@ class MemoryRetriever:
                     project_affinity_score=project_affinity,
                     cwd_affinity_score=cwd_affinity,
                     affinity_bonus=affinity_bonus,
+                    evidence_score=evidence_map.get(memory.id, 0.0),
                 )
             )
 

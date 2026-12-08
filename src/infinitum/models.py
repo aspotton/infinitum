@@ -168,6 +168,9 @@ class ScoredMemory(BaseModel):
     project_affinity_score: float = 0.0
     cwd_affinity_score: float = 0.0
     affinity_bonus: float = 0.0
+    # Diagnostics only: the bounded evidence feature used in scoring (0.0
+    # under the dormant default weight, where the ledger is never loaded).
+    evidence_score: float = 0.0
 
 
 class TopicSummary(BaseModel):

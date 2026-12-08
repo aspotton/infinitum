@@ -320,13 +320,24 @@ def _total_tokens(conn: sqlite3.Connection) -> int:
     return int(row["n"])
 
 
-def run_scenario(scenario: Scenario, *, candidates: bool = False) -> ScenarioResult:
+def run_scenario(
+    scenario: Scenario,
+    *,
+    candidates: bool = False,
+    retrieval_weights: dict[str, float] | None = None,
+) -> ScenarioResult:
     """Replay one scenario offline.
 
     ``candidates=True`` forces the retrieval candidate fast path on the
     constructed config (``full_scan_threshold=1``) so the corpus gate can
     exercise it; the ceiling stays ``max(1, 50*3)=150``, above every corpus
     store size, so the arms run without degenerating.
+
+    ``retrieval_weights`` overrides fields of the constructed config's
+    ``retrieval_weights`` (e.g. ``{"evidence": 0.08}``) so sweeps can grade
+    alternate weightings offline. Default ``None`` leaves the config defaults
+    untouched, keeping the shipped corpus gate byte-identical; an unknown
+    field name fails loudly via pydantic's setattr validation.
     """
     with tempfile.TemporaryDirectory() as tmp:
         db_path = f"{tmp}/eval.db"
@@ -334,6 +345,8 @@ def run_scenario(scenario: Scenario, *, candidates: bool = False) -> ScenarioRes
         cfg.memory.database_path = db_path
         if candidates:
             cfg.memory.full_scan_threshold = 1
+        for name, value in (retrieval_weights or {}).items():
+            setattr(cfg.retrieval_weights, name, float(value))
         cfg.learning.enabled = True
         cfg.learning.poll_interval_seconds = _POLL_SECONDS
         cfg.learning.topic_summaries = False

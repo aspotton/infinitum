@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import lzma
+import math
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -20,6 +21,19 @@ log = logging.getLogger(__name__)
 # Evidence kinds that carry full authority; paraphrases and derived
 # observations count half as much as direct evidence.
 _FULL_WEIGHT_EVIDENCE = frozenset({"user_assertion", "tool_verified", "manual_admin"})
+
+# IN-list chunk size for the evidence aggregate. SQLite's
+# SQLITE_MAX_VARIABLE_NUMBER is 999 before 3.32.0 and 32766 from 3.32.0, so a
+# constant <= 999 is safe on every runtime of this project's vintage (Python
+# 3.12 ships libsqlite3 >= 3.40; the host CLI is 3.45.1). Matches the chunk-500
+# precedent in list_memories_by_ids_active / _rows_to_memories; never build an
+# unbounded IN (memory_context_affinity's single IN is the anti-pattern).
+_EVIDENCE_IN_CHUNK = 500
+
+# Evidence feature saturation point: raw summed per-session weights at/above
+# this value clamp the feature to 1.0. Eight corroborating full-weight
+# sessions is the "fully corroborated" design point for a bounded feature.
+_EVIDENCE_SATURATION = 8.0
 
 # Event content longer than this many characters is stored lzma-compressed
 # (preset 1) in events.content_blob behind a one-byte codec header. SQL
@@ -111,6 +125,19 @@ def _legacy_fingerprint(memory_id: str) -> str:
     """
 
     return hashlib.sha256(f"legacy|{memory_id}".encode()).hexdigest()
+
+
+def _evidence_feature(raw: float) -> float:
+    """Normalize summed per-session evidence into the bounded [0, 1] feature.
+
+    The single shared formula ``min(1, log1p(raw) / log1p(8))``: logarithmic so
+    corroboration saturates instead of rewarding raw repetition, clamped so a
+    many-session memory cannot dominate an explicit correction. Deliberately
+    Python-side — SQLite has no log1p and ln()/log() are an optional compile
+    feature (and base-10), so the SQL only ever returns the raw aggregate.
+    """
+
+    return min(1.0, math.log1p(raw) / math.log1p(_EVIDENCE_SATURATION))
 
 
 def _dt(value: str | None) -> datetime | None:
@@ -913,6 +940,41 @@ class Database:
                 )
             )
         return observations
+
+    async def get_evidence_scores(self, memory_ids: list[str]) -> dict[str, float]:
+        """Bounded per-memory corroboration feature from the evidence ledger.
+
+        ``raw = SUM`` over distinct sessions of ``MAX(evidence_weight)`` per
+        session, where the session key is ``COALESCE(session_id, observation
+        id)``: a row with no session (deliberate for consolidation/admin
+        writes, or an event whose session was lost) counts as exactly one
+        episode, never phantom corroboration. Several observations inside one
+        session collapse to their strongest weight, so same-session replays
+        and paraphrase storms cannot inflate the feature. Normalization to
+        [0, 1] happens only in :func:`_evidence_feature`; the SQL stays free
+        of any math function (chunked IN per ``_EVIDENCE_IN_CHUNK``, keyed on
+        ``idx_memory_observations_memory``). Chunking cannot shift a value:
+        every row belongs to exactly one memory, so the per-memory GROUP BY
+        is chunk-independent by construction.
+        """
+        if not memory_ids:
+            return {}
+        features: dict[str, float] = {}
+        for start in range(0, len(memory_ids), _EVIDENCE_IN_CHUNK):
+            chunk = memory_ids[start : start + _EVIDENCE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = await self.fetchall(
+                "SELECT memory_id, SUM(max_weight) AS raw FROM ("
+                "SELECT memory_id, COALESCE(session_id, id) AS session_key,"
+                " MAX(evidence_weight) AS max_weight"
+                f" FROM memory_observations WHERE memory_id IN ({placeholders})"
+                " GROUP BY memory_id, session_key"
+                ") GROUP BY memory_id",
+                tuple(chunk),
+            )
+            for row in rows:
+                features[row["memory_id"]] = _evidence_feature(float(row["raw"]))
+        return features
 
     async def backfill_observation_session_ids(self) -> int:
         """Attribute every session-less evidence row to its source event's session.

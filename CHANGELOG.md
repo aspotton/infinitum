@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Added:
+
+- Retrieval ranking gained a bounded evidence corroboration feature (roadmap N4): each memory scores one feature derived from the observation ledger — the sum, over distinct sessions, of the strongest evidence weight seen per session, log-scaled and clamped so corroboration saturates instead of rewarding repetition. The new `retrieval_weights.evidence` knob defaults to `0.0` (dormant: the ledger is not queried and ranking is byte-identical), enters only the weighted score sum and never the relevance gate, and an offline corpus sweep across weights up to 0.15 found no measurable precision or recall change on the current corpus, so it ships off with the mechanism and diagnostics in place for a live-store decision later. Evidence rows now also carry their interaction session — new rows are attributed as they are learned and a one-time idempotent startup pass attributes existing rows from their source events — so per-session corroboration reflects history, while session-less rows conservatively count as one episode each.
+
 ## 0.6.3
 
 Changed:

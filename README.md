@@ -111,6 +111,7 @@ Retrieval is not just nearest-vector search. Each active memory is scored from a
 - confidence
 - freshness
 - topic relevance
+- evidence-ledger corroboration across distinct sessions (dormant by default; see `retrieval_weights.evidence`)
 - optional user/project/CWD provenance affinity after the memory is already relevant
 
 Eligibility requires at least one genuine relevance signal (semantic, lexical, or topic) before the query-independent terms like importance, confidence, and freshness can qualify a memory. The same scorer, and hence the same gate, also backs the drill-down memory tools and `POST /memory/search`.

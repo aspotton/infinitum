@@ -39,6 +39,7 @@ A working setup needs only the two `upstream:` keys below; every other setting s
 | `learning.topic_summary_fallback_memories` | `12` | active memories used when the model returns no summary text |
 | `learning.consolidation` | `false` | periodic deep consolidation master gate |
 | `learning.consolidation_max_tokens` | `2048` | token cap for the consolidation generation itself |
+| `retrieval_weights.evidence` | `0.0` | dormant corroboration term: reorder gate-passed memories by independently evidenced sessions |
 
 ## Minimal config
 
@@ -418,6 +419,17 @@ What is exempt from retirement:
 - every non-episodic memory type: retirement touches `episodic` rows only.
 
 The same window drives the learner-side duplicate-skip guard: an episodic candidate that is near-verbatim (`memory.dedup_similarity`) to a still-fresh active episodic is skipped at apply time instead of minting a duplicate, and the diagnostic counter is surfaced as `skips.episodic_total` on `GET /status`. Set `episodic_retention_days: 0` to disable both the retirement pass and the guard (the guard's cutoff becomes `now`, so nothing is ever fresh enough to match). The window is deliberately shared and the two roles are complements: inside the window an episodic is a live anchor that absorbs near-duplicates; outside it, an unreinforced episodic is retirement fodder. Mechanics: [ARCHITECTURE.md](ARCHITECTURE.md#episodic-lifecycle).
+
+## Evidence corroboration weight
+
+```yaml
+retrieval_weights:
+  evidence: 0.0
+```
+
+- `retrieval_weights.evidence` (default `0.0`, dormant) — a bounded seventh term in the retrieval blend. Each memory gets one corroboration feature from the evidence ledger: the sum, over **distinct sessions**, of the strongest `evidence_weight` seen in that session, normalized by `min(1, log1p(raw) / log1p(8))` so corroboration saturates rather than rewarding raw repetition. A memory evidenced across several independent sessions therefore outranks one merely restated many times in a single session; observations sharing a session collapse to their maximum, and session-less rows (consolidation, manual admin, orphaned legacy rows) each count as exactly one episode.
+
+The term is deliberately weak and strictly a **reorder signal**: it enters only the weighted score sum and never the eligibility gate, which still reads solely `max(semantic, lexical, topic)`. An irrelevant memory cannot be lifted into scope by evidence alone — this preserves the reinforcement-vs-retrieval asymmetry (invariant 4) and the requirement that scoped eligibility be decided before semantic ranking (invariant 10). At the shipped `0.0` default the ledger is not queried at all, so the foreground retrieval path is byte-identical to builds without the feature. A one-time startup pass backfills session provenance onto pre-feature evidence rows from their source events, so corroboration reflects history as well as new activity. Raising the weight above `0.0` (a small value such as `0.05`–`0.15` is the tested range) makes every `retriever.search` consumer — foreground injection, the learner nearby-set, drill-down tools, and `POST /memory/search` — reorder gate-passed candidates by corroboration; the offline corpus gate is unaffected either way.
 
 ## Retrieval candidate fast path
 
