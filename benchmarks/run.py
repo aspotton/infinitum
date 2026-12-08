@@ -3,7 +3,7 @@
 Usage from the repo root::
 
     python -m benchmarks.run [--scenario NAME]... [--json PATH] [--scenarios-dir DIR]
-                             [--candidates]
+                             [--candidates] [--retrieval-weight NAME=VALUE]...
 
 Exit code is 1 if any scenario fails (or errors), 0 otherwise. No latency
 metric: foreground timing does not exist in the runner, deliberately dropped.
@@ -59,6 +59,23 @@ def _print_table(per_scenario: list[dict[str, Any]], aggregate: dict[str, Any]) 
     )
 
 
+def _parse_weights(
+    pairs: list[str] | None, parser: argparse.ArgumentParser
+) -> dict[str, float] | None:
+    if not pairs:
+        return None
+    weights: dict[str, float] = {}
+    for pair in pairs:
+        name, sep, raw = pair.partition("=")
+        if not sep or not name:
+            parser.error(f"--retrieval-weight expects NAME=VALUE, got {pair!r}")
+        try:
+            weights[name] = float(raw)
+        except ValueError:
+            parser.error(f"--retrieval-weight value for {name!r} is not a number: {raw!r}")
+    return weights
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="benchmarks.run", description=__doc__)
     parser.add_argument("--scenario", action="append", metavar="NAME",
@@ -67,7 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenarios-dir", default="benchmarks/scenarios")
     parser.add_argument("--candidates", action="store_true",
                         help="force the retrieval candidate fast path (full_scan_threshold=1)")
+    parser.add_argument("--retrieval-weight", action="append", metavar="NAME=VALUE",
+                        dest="retrieval_weights",
+                        help="override one retrieval_weights field for every scenario "
+                             "(repeatable, e.g. evidence=0.08); default keeps config defaults")
     args = parser.parse_args(argv)
+    weights = _parse_weights(args.retrieval_weights, parser)
 
     try:
         scenarios = load_scenarios(args.scenarios_dir)
@@ -80,7 +102,9 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[tuple[str, str]] = []
     for scenario in selected:
         try:
-            result = run_scenario(scenario, candidates=args.candidates)
+            result = run_scenario(
+                scenario, candidates=args.candidates, retrieval_weights=weights
+            )
         except RunnerError as exc:
             print(f"error: scenario {scenario.name}: {exc}", file=sys.stderr)
             errors.append((scenario.name, str(exc)))

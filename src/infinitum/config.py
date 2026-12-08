@@ -224,6 +224,10 @@ class RetrievalWeights(BaseModel):
     confidence: float = 0.10
     freshness: float = 0.05
     topic: float = 0.08
+    # Corroboration breadth from the evidence ledger (one bounded per-session
+    # MAX feature per memory, Database.get_evidence_scores). Dormant at 0.0:
+    # it reorders only gate-passing candidates and never confers eligibility.
+    evidence: float = 0.0
 
     @model_validator(mode="after")
     def validate_sum(self) -> "RetrievalWeights":
@@ -235,6 +239,7 @@ class RetrievalWeights(BaseModel):
                 self.confidence,
                 self.freshness,
                 self.topic,
+                self.evidence,
             ]
         )
         if total <= 0:
