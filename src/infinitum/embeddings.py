@@ -21,6 +21,10 @@ class EmbeddingClient:
     async def embed(self, text: str) -> np.ndarray | None:
         if not self.config.enabled or not text.strip():
             return None
+        # ponytail: measured ceiling ~50ms embeds at the default cap; upgrade path
+        # is a per-path cap if tail tokens ever prove to matter.
+        if self.config.max_input_chars and len(text) > self.config.max_input_chars:
+            text = text[: self.config.max_input_chars]
         url = self.config.base_url.rstrip("/") + "/embeddings"
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:

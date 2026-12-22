@@ -105,6 +105,9 @@ class EmbeddingConfig(BaseModel):
     api_key: str = ""
     model: str = "text-embedding-3-small"
     timeout_seconds: float = 60.0
+    # Character cap on embedded input, semantic-arm only (lexical/FTS arms still
+    # see the full text); 0 embeds the full text. Must be >= 0.
+    max_input_chars: int = Field(default=4096, ge=0)
 
 
 class LearningConfig(BaseModel):
