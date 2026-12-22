@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import httpx
 import numpy as np
@@ -30,6 +31,7 @@ class EmbeddingClient:
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         try:
+            started = time.monotonic()
             response = await self.client.post(
                 url,
                 headers=headers,
@@ -40,5 +42,13 @@ class EmbeddingClient:
             vector = data["data"][0]["embedding"]
             return np.asarray(vector, dtype=np.float32)
         except Exception as exc:  # graceful degradation is intentional here
-            log.warning("embedding request failed; continuing without semantic vector: %s", exc)
+            # Empty-message timeouts (httpx serializes anyio-raised timeouts to "")
+            # make class name + duration the only version-independent discriminator.
+            elapsed = time.monotonic() - started
+            log.warning(
+                "embedding request failed after %.1fs (%s): %s",
+                elapsed,
+                type(exc).__name__,
+                exc,
+            )
             return None

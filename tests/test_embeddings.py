@@ -1,4 +1,6 @@
 import json
+import logging
+import re
 
 import httpx
 import pytest
@@ -76,6 +78,29 @@ async def test_embed_whitespace_only_makes_no_request():
         await client.close()
     assert result is None
     assert posted == []
+
+
+@pytest.mark.asyncio
+async def test_embed_failure_warning_names_class_and_duration(caplog):
+    # Empty-message timeout: the discriminator must be the class name, not text.
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    cfg = AppConfig()
+    cfg.embeddings.enabled = True
+    client = EmbeddingClient(cfg.embeddings)
+    await client.client.aclose()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with caplog.at_level(logging.WARNING, logger="infinitum.embeddings"):
+            result = await client.embed("query text")
+    finally:
+        await client.close()
+    assert result is None
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("embedding request failed" in m for m in warnings)
+    assert any("ReadTimeout" in m for m in warnings)
+    assert any(re.search(r"after \d+\.\ds ", m) for m in warnings)
 
 
 @pytest.mark.asyncio
