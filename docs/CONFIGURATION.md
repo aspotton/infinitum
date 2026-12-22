@@ -21,6 +21,7 @@ A working setup needs only the two `upstream:` keys below; every other setting s
 | `memory.full_scan_threshold` | `500` | active-count ceiling for the byte-identical full-scan path |
 | `memory.episodic_retention_days` | `30` | how long unreinforced episodic memories stay active (`0` disables retirement) |
 | `embeddings.enabled` | `false` | opt-in semantic retrieval |
+| `embeddings.max_input_chars` | `4096` | caps embedded input characters (`0` disables; semantic/vector input only) |
 | `learning.enabled` | `true` | asynchronous learning worker |
 | `learning.skip_subsessions` | `true` | do not learn from parent-session-marked sub-sessions |
 | `learning.timeout_seconds` | `600` | background learning request timeout |
