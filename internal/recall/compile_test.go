@@ -1,0 +1,65 @@
+package recall
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/store"
+)
+
+func TestMessageOrderAndTools(t *testing.T) {
+	var msgs []Message
+	err := json.Unmarshal([]byte(`[{"role":"system","content":"ignore"},{"role":"user","content":["a",{"type":"input_text","text":"b"},{"type":"image","text":"ignore"}]},{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"x","arguments":"{}"}}]},{"role":"tool","content":"c"},{"role":"user","content":"d"}]`), &msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := queryFromMessages(msgs); s != "a\nb\nc\nd" {
+		t.Fatal(s)
+	}
+	cost, err := counter(approximate).messages(msgs)
+	repr := "[{'id': 'a', 'function': {'name': 'x', 'arguments': '{}'}}]"
+	if err != nil || cost != 30+2+1+1+1+(len(repr)+2)/3 {
+		t.Fatalf("tool budget %d: %v", cost, err)
+	}
+	cfg := config.Defaults().Context
+	if injected := inject(msgs, "block", cfg); injected[4].str("content") != "block" {
+		t.Fatal("suffix not before final user")
+	}
+	cfg.Position = "prefix"
+	if injected := inject(msgs, "block", cfg); injected[1].str("content") != "block" {
+		t.Fatal("prefix not after system")
+	}
+	if msgs[4].str("content") != "d" {
+		t.Fatal("mutated caller messages")
+	}
+}
+
+func TestTemporalEdges(t *testing.T) {
+	date := "2024-03-02"
+	m := store.Memory{Until: &date}
+	end := time.Date(2024, 3, 2, 23, 59, 59, 0, time.UTC)
+	if factor, _ := temporal(m, "current", end, end); factor != 1 {
+		t.Fatal("demoted at equality")
+	}
+	if factor, _ := temporal(m, "current", end, end.Add(time.Second)); factor != .70 {
+		t.Fatal("missing demotion")
+	}
+	if _, ok := temporal(m, "as_of", end, end); ok {
+		t.Fatal("upper bound must be exclusive")
+	}
+}
+
+func TestNoAffinityEligibility(t *testing.T) {
+	m := store.Memory{ID: "a", Content: "xyz", Topic: "zzz", Updated: "2026-01-01", Confidence: 1, Importance: 1}
+	e := Engine{cfg: config.Defaults(), now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	c := store.Candidate{Memory: m, Project: true, User: true, CWD: true, Evidence: 1}
+	if _, ok, err := e.score(c, analyze("alpha"), nil, false, 1); err != nil || ok {
+		t.Fatalf("unsupported memory passed relevance: %v", err)
+	}
+	c.Memory.Type = "goal"
+	if _, ok, err := e.score(c, analyze("alpha"), nil, false, 1); err != nil || !ok {
+		t.Fatalf("authority failed: %v", err)
+	}
+}

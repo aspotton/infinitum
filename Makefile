@@ -1,0 +1,26 @@
+# Offline Go evaluation only. The existing Python build and release remain independent.
+GO ?= go
+PYTHON ?= python
+GOFLAGS_BUILD = -trimpath -buildvcs=false -ldflags="-s -w"
+
+.PHONY: go-build go-linux go-test go-parity go-check
+
+go-build:
+	CGO_ENABLED=0 $(GO) build $(GOFLAGS_BUILD) -o build/infinitum ./cmd/infinitum
+
+go-linux:
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO) build $(GOFLAGS_BUILD) -o build/linux-amd64/infinitum ./cmd/infinitum
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 $(GO) build $(GOFLAGS_BUILD) -o build/linux-arm64/infinitum ./cmd/infinitum
+
+go-test:
+	$(GO) mod verify
+	CGO_ENABLED=0 $(GO) vet ./...
+	CGO_ENABLED=0 $(GO) test -count=1 ./...
+
+go-parity: go-build
+	$(PYTHON) -m parity.reference
+	$(PYTHON) -m parity.corpus --both-tokenizers
+	$(PYTHON) -m parity.edges --both-tokenizers
+	$(PYTHON) -m parity.http_contract --binary build/infinitum
+
+go-check: go-test go-parity go-linux
