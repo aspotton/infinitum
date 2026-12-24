@@ -11,6 +11,7 @@ import json
 import sqlite3
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock
@@ -325,8 +326,12 @@ def run_scenario(
     *,
     candidates: bool = False,
     retrieval_weights: dict[str, float] | None = None,
+    checkpoint: Callable[[sqlite3.Connection], None] | None = None,
 ) -> ScenarioResult:
     """Replay one scenario offline.
+
+    The optional read-only checkpoint receives the seeded state, each drained
+    turn, and the post-consolidation state. Its exceptions abort the replay.
 
     ``candidates=True`` forces the retrieval candidate fast path on the
     constructed config (``full_scan_threshold=1``) so the corpus gate can
@@ -378,6 +383,8 @@ def run_scenario(
             try:
                 if scenario.seed_memories:
                     client.portal.call(_seed_memories, runtime.db, scenario.seed_memories)
+                if checkpoint is not None:
+                    checkpoint(conn)
                 for turn_index, turn in enumerate(scenario.turns):
                     fg["assistant"] = turn.assistant
                     body = {
@@ -395,6 +402,8 @@ def run_scenario(
                     records.extend(_eval_expectation(conn, turn_index, turn.expect, counts0))
                     if turn.probe is not None:
                         records.extend(_eval_probe(client, headers, turn_index, turn.probe))
+                    if checkpoint is not None:
+                        checkpoint(conn)
                 if scenario.consolidation:
                     if not scenario.seed_memories:
                         raise RunnerError("consolidation scenario has no seed_memories")
@@ -412,6 +421,8 @@ def run_scenario(
                         scenario.seed_memories[0].topic,
                         "scripted",
                     )
+                    if checkpoint is not None:
+                        checkpoint(conn)
                 final_index = len(scenario.turns)
                 if scenario.final_expect is not None:
                     records.extend(
