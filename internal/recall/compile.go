@@ -176,6 +176,13 @@ func (e *Engine) render(block *Block, q features, topics []store.Topic, hits []H
 	return nil
 }
 
+// Inject replaces the compiler-only message placement when a route adds a tool hint.
+func (e *Engine) Inject(messages []Message, text string) []Message {
+	return inject(messages, text, e.cfg.Context)
+}
+
+func (e *Engine) ToolsEnabled() bool { return e.cfg.Memory.Enabled && e.cfg.Memory.Tools }
+
 func inject(messages []Message, text string, c config.Context) []Message {
 	if text == "" {
 		return messages

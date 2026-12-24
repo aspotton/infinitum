@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"time"
 
+	"github.com/aspotton/infinitum/internal/chat"
 	"github.com/aspotton/infinitum/internal/config"
 	"github.com/aspotton/infinitum/internal/recall"
 	"github.com/aspotton/infinitum/internal/store"
@@ -24,7 +25,7 @@ const usage = `Infinitum • Go comparison tool
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
-Replay reads JSON Lines on stdin (op = search, compile, memory or event).
+Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event).
 See docs/GO_PORT.md. The Python service remains the only runtime writer.`
 
 func main() {
@@ -166,6 +167,15 @@ func dispatch(line []byte, db *store.Snapshot, engine *recall.Engine) (any, erro
 			return nil, errors.New("limit exceeds 200")
 		}
 		return engine.Search(req.Query)
+	case "prepare":
+		var req struct {
+			Op string `json:"op"`
+			chat.Request
+		}
+		if err := dec.Decode(&req); err != nil {
+			return nil, err
+		}
+		return chat.Prepare(engine, req.Request)
 	case "compile":
 		var req struct {
 			Op string `json:"op"`

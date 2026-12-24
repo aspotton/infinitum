@@ -11,6 +11,7 @@ import (
 )
 
 type Memory struct {
+	Tools      bool    `yaml:"tools_enabled"`
 	Enabled    bool    `yaml:"enabled"`
 	Candidates int     `yaml:"retrieve_candidates"`
 	Threshold  int     `yaml:"full_scan_threshold"`
@@ -62,7 +63,7 @@ type Config struct {
 
 func Defaults() Config {
 	return Config{
-		Memory:     Memory{Enabled: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120},
+		Memory:     Memory{Enabled: true, Tools: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120},
 		Context:    Context{Window: 262144, Output: 32768, Free: 16384, MaxMemory: 100000, Role: "system", Position: "suffix"},
 		Embeddings: Embeddings{Model: "text-embedding-3-small"},
 		Affinity:   Affinity{Enabled: true, User: .03, Project: .07, CWD: .01},
