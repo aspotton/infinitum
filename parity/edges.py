@@ -277,11 +277,49 @@ async def scale(binary, tmp):
     return totals
 
 
+async def vectors(binary, tmp):
+    # Deliberately include close neighbors in a realistic embedding dimension.
+    # A serial float32 reduction used to reverse ranks 58 and 59 on this fixture.
+    path = tmp / "vectors.db"
+    db = Database(str(path))
+    await db.connect()
+    await db.close()
+    cfg = tmp / "vectors.yaml"
+    cfg.write_text("embeddings: {model: test, enabled: true}\n")
+    rng = np.random.default_rng(571)
+    x = rng.normal(size=3072).astype(np.float32)
+    ts = TIME.isoformat()
+    with closing(sqlite3.connect(path)) as conn:
+        for i in range(501):
+            key = f"m{i:04d}"
+            vec = (x + rng.normal(size=x.size) * 0.6).astype(np.float32)
+            conn.execute(
+                "INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at) "
+                "VALUES(?,'fact',?,?,?,?)",
+                (key, "topic" * 12, "content" * 10, ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO memory_embeddings VALUES(?,?,?,?,?)",
+                (key, "test", x.size, vec.tobytes(), ts),
+            )
+        conn.execute("INSERT INTO memories_fts SELECT id,content,topic FROM memories")
+        conn.commit()
+    batch = [dict(op="search", vector=x.tolist(), query="xyz", limit=n) for n in (200, 100)]
+    stats, results = await compare(binary, path, batch, cfg, label="vectors")
+    require(results[0]["trace"]["mode"] == "candidates", "semantic shortlist missing")
+    require(
+        results[1]["trace"].get("fallback") == "union-exceeds-ceiling", "semantic fallback missing"
+    )
+    require(results[0]["hits"][:100] == results[1]["hits"], "fallback changed semantic order")
+    return stats
+
+
 async def run(binary, counters):
     commit = verify()
     with TemporaryDirectory() as tmp:
         totals = await check_history(binary, Path(tmp), counters)
         totals.update(await scale(binary, Path(tmp)))
+        totals.update(await vectors(binary, Path(tmp)))
     print(json.dumps({"reference": commit, "passed": totals}, sort_keys=True))
 
 

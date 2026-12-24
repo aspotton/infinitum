@@ -254,9 +254,7 @@ def exercise(port, seen, tmp, binary):
         replies = [json.loads(line) for line in out.stdout.splitlines()]
         for case, want, got in zip(cases, expected, replies, strict=True):
             check(want == got, f"{case}: Go and HTTP upstream request differ")
-    print(
-        f"PASS {len(cases)} HTTP cases, {len(batch) if binary else 0} Go request comparisons"
-    )
+    print(f"PASS {len(cases)} HTTP cases, {len(batch) if binary else 0} Go request comparisons")
 
 
 if __name__ == "__main__":

@@ -97,24 +97,26 @@ func temporal(m store.Memory, view string, asOf, now time.Time) (float64, bool) 
 	return 1, true
 }
 
-// Candidate membership in Python uses a normalized float64 matrix. Final
-// ranking instead takes a float32 dot product and float32 norms.
+// Accumulate in float64 to avoid drift from a long serial sum of float32
+// products. Round the dot, norms, denominator and quotient at the same
+// boundaries as NumPy for ranking. The membership pass stays float64.
 func cosine[T float32 | float64](a, b []float32) float64 {
 	if len(a) != len(b) {
 		return 0
 	}
-	var aa, ab, bb T
+	var aa, ab, bb float64
 	for i, x := range a {
-		ax, bx := T(x), T(b[i])
+		ax, bx := float64(x), float64(b[i])
 		aa += ax * ax
 		ab += ax * bx
 		bb += bx * bx
 	}
-	denom := T(math.Sqrt(float64(aa))) * T(math.Sqrt(float64(bb)))
+	norm := func(square float64) T { return T(math.Sqrt(float64(T(square)))) }
+	denom := norm(aa) * norm(bb)
 	if denom == 0 {
 		return 0
 	}
-	return max(0, min(1, float64(ab/denom)))
+	return max(0, min(1, float64(T(ab)/denom)))
 }
 
 func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, error) {
