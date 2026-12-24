@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added an offline Go comparison tool for SQLite snapshots, retrieval, context compilation and first-round chat requests. The Python service and release images remain unchanged. See [the migration guide](docs/GO_PORT.md).
+
 ## 0.7.0
 
 Added:

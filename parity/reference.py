@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,9 @@ def digest(pattern: str) -> str:
 
 
 def verify() -> str:
+    module = sys.modules.get("infinitum")
+    if module is not None and Path(module.__file__).resolve() != ROOT / "src/infinitum/__init__.py":
+        raise ValueError("Python imported a different checkout. Use the local editable install.")
     reference = json.loads(MANIFEST.read_text())
     for pattern, expected in reference["sha256"].items():
         if digest(pattern) != expected:

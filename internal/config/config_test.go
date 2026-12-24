@@ -16,7 +16,7 @@ func TestLoad(t *testing.T) {
 		{"retrieval_weights: {lexical: -9}", false},
 		{"context: {inject_position: middle}", false},
 		{"memory: {inject_max_memories: 0}", false},
-		{"memory:\n  retrieve_candidates: '\x24{TEST_LIMIT:-12}'\ncontext:\n  memory_message_role: \x24{UNSET_ROLE_471:-developer}\nlearning:\n  enabled: true", true},
+		{"memory:\n  retrieve_candidates: '${TEST_LIMIT:-12}'\ncontext:\n  memory_message_role: ${UNSET_ROLE_471:-developer}\nlearning:\n  enabled: true", true},
 	} {
 		if err := os.WriteFile(p, []byte(tc.yaml), 0600); err != nil {
 			t.Fatal(err)

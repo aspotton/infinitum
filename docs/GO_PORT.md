@@ -1,0 +1,84 @@
+# Infinitum Go port • read-only milestone
+
+The existing Python service remains the only writer and the Docker release path is unchanged. The Go binary can copy a live SQLite database, inspect the resulting standalone backup, retrieve evidence and memories, compile a context block, and prepare the first chat request. It makes no HTTP requests and starts no server or worker. Use a separate filename for the comparison binary if the Python CLI is on your PATH.
+
+## Build and test
+
+From the repository root with Go 1.26 or later, Python 3.12, uv and Make installed, run the following commands.
+
+```sh
+make go-build
+build/infinitum --help
+uv sync --frozen --extra dev --extra tokenizer
+.venv/bin/python -m pytest -q
+make go-check PYTHON=.venv/bin/python
+```
+
+`make go-linux` cross-compiles single-file binaries for `build/linux-amd64/infinitum` and `build/linux-arm64/infinitum` with CGO disabled. The binaries include SQLite, XZ and the optional cl100k_base vocabulary. No Python installation is needed to run them. Dependency installation and the Python tokenizer's first vocabulary load may need network access. All model traffic in the test suite is scripted locally.
+
+## Try a store safely
+
+Use an owner-only directory outside the repository. Set `source_db` to a database already on the Python reference schema. The snapshot command opens its source with SQLite `mode=ro` and uses the [online backup API](https://www.sqlite.org/backup.html), including committed WAL data. SQLite can use normal WAL coordination files at the source. The command writes a private temporary file on the destination filesystem, verifies it can be opened, and publishes it with a hard link that cannot overwrite an existing path. Use a local filesystem with hard-link support.
+
+```sh
+source_db=/path/to/infinitum.db
+work=$(mktemp -d)
+build/infinitum snapshot --source "$source_db" --out "$work/check.db"
+build/infinitum inspect --snapshot "$work/check.db"
+cat > "$work/input.jsonl" <<'JSON'
+{"op":"search","query":"Which database do reports use?","limit":10,"temporal_view":"current"}
+{"op":"compile","messages":[{"role":"user","content":"Which database do reports use?"}],"session_id":"trial"}
+JSON
+build/infinitum replay --snapshot "$work/check.db" --config config.example.yaml \
+  --now 2026-12-24T18:00:00Z < "$work/input.jsonl"
+.venv/bin/python -m parity.compare --binary build/infinitum --snapshot "$work/check.db" \
+  --input "$work/input.jsonl" --config config.example.yaml --now 2026-12-24T18:00:00Z
+```
+
+Only use `inspect` and `replay` on a stationary, complete backup. They explicitly reject WAL, SHM and rollback-journal sidecars. A bare copy of a live main file can already be missing data, which sidecar checks cannot detect. Never replace a live database with a comparison copy. Store snapshots, inputs and replay output privately. They may contain the full interaction history, source IDs, embeddings and provider fields.
+
+`inspect` streams each event through the decoder, validates vector lengths and finite float32 values, checks foreign keys, probes the FTS index when present and reports counts, job states and aggregate content hashes. It leaves job locks, last-access times, topics and schema alone. The presence of a running job demonstrates read preservation only. The future writer still needs recovery and crash tests.
+
+## Replay interface
+
+One JSON object per input line produces one JSON result. Any bad operation, missing row, empty batch, invalid input, or undecodable record fails the process. Treat the entire run as failed even if earlier lines were printed. A run fixes the clock at startup unless `--now` supplies an explicit RFC3339 instant.
+
+| Operation | Input fields | Output |
+| --- | --- | --- |
+| `event` | `id` | One decoded event, including its exact text and metadata |
+| `memory` | `id` | Detail including source event IDs, observations and any supersession link |
+| `search` | `query`, optional `limit` (1–200), `temporal_view` (current, all or as_of), `as_of` | Active memory rows, ordered scores and scan diagnostics |
+| `compile` | `messages`, optional `session_id` | Original compiler block, ordered IDs, token accounting and injected messages |
+| `prepare` | `body` with messages, optional `session_id` and `memory_off` | First-round upstream body, including eligible tool definitions and the request-specific hint |
+
+`search`, `compile` and `prepare` accept an already resolved `context` object with optional `user_id`, `project_id` and `cwd`. These influence ranking only. Client header resolution and authorization stay outside this offline tool. The session LRU belongs to one immutable snapshot and process, with a 64-entry limit. A fresh process starts a cold comparison.
+
+`replay` reads the retrieval-related subset of the existing YAML from `--config` or `INFINITUM_CONFIG`. An explicit `--snapshot` is always required. No connection is made to endpoints in the YAML. With `embeddings.enabled` set, supply the recorded query embedding as `vector` on each search or compile that needs retrieval. Use `[]` to model an unavailable embedding. Use the same model, input truncation and vector as the Python request. Choose `--tokenizer fallback` (default) or `--tokenizer cl100k_base` to match the installation.
+
+`parity.compare` covers the first four operations. Use `parity.http_contract` for `prepare`. That independent standard-library harness launches a service on loopback with a disposable store, captures requests sent to a scripted upstream and compares their decoded JSON, including the exact injected string. It checks HTTP responses, reasoning, mixed-tool filtering and incomplete-stream learning behavior on the **service under test**. At this milestone the service is Python. Go only prepares the first request. The harness accepts `--server /path/to/infinitum` for a future executable that supports `serve --config`.
+
+## Reference material and tests
+
+The pinned baseline is [Python v0.7.0 at 0464bbc](https://github.com/aspotton/infinitum/commit/0464bbc5b8c29bde0543005875456069847f61c4). The [manifest](../parity/python-reference.json) fingerprints its runtime, configuration, test suite, scenario corpus, dependency lock and research bibliography. A mismatch stops comparison so a reference update can be reviewed independently. The optional [benchmark callback](../benchmarks/runner.py) only copies state after seeding, after drained turns and after consolidation. Existing Python source, test files and scenario YAML remain intact.
+
+| Behavior to retain | Reference | Go implementation |
+| --- | --- | --- |
+| WAL, evidence ledger, XZ marker, vectors, FTS5 unicode61 | [database.py](../src/infinitum/database.py) | [store](../internal/store) |
+| Defaults, interpolation and weights | [config.py](../src/infinitum/config.py) | [config](../internal/config/config.go) |
+| Candidate union, evidence and temporal views | [retrieval.py](../src/infinitum/retrieval.py), [text.py](../src/infinitum/text.py) | [retrieval](../internal/recall/search.go), [lexical scoring](../internal/recall/text.go) |
+| Session pinning, injection and token budget | [compiler.py](../src/infinitum/compiler.py), [tokenizer.py](../src/infinitum/tokenizer.py) | [compiler](../internal/recall/compile.go), [tokens](../internal/recall/tokens.go) |
+| Tool names, collision handling and hint | [memory_tools.py](../src/infinitum/memory_tools.py), [OpenAI route](../src/infinitum/routes/openai.py) | [request preparation](../internal/chat/prepare.go) |
+
+- [Corpus checks](../parity/corpus.py) replay the [16 scenarios](../benchmarks/scenarios) on separate Python stores. Both languages then read each checkpoint under one clock. Search order, evidence fields, injected IDs, text bytes, message structure and token counts must match. Each numeric score has an absolute tolerance of 0.000001. A ranking reversal always fails.
+- [Boundary checks](../parity/edges.py) exercise 500, 501 and 5,001 active memories, semantic overflow, 3,072-dimensional vectors, ties, a shared session across two projects, compressed events, interrupted jobs and invalid data. The [HTTP checks](../parity/http_contract.py) can be kept after retiring the Python service.
+- [Architecture](ARCHITECTURE.md), [configuration](CONFIGURATION.md), [API](API.md), [roadmap](ROADMAP.md), [research influences](REFERENCES.md) and [Docker deployment](DOCKER.md) remain authoritative for the current release. The port follows the earlier [Praector comparison approach](https://github.com/aspotton/praector/blob/c8f5325986fb879934a235e8839b09c2bb51da88/scripts/parity_check.py) and its [separate retirement commit](https://github.com/aspotton/praector/commit/ef2b0430a310faf540dea8d8c99dfc49600ed048).
+- Storage dependencies include [modernc SQLite](https://pkg.go.dev/modernc.org/sqlite) and [XZ for Go](https://pkg.go.dev/github.com/ulikunitz/xz). The event format follows [Python lzma](https://docs.python.org/3/library/lzma.html). Logical event contents must match exactly, though compressors may produce different bytes.
+
+## Before switching a writer
+
+1. Compare a representative private backup and recorded query vectors locally. Measure warm and cold latency separately from embedding and model time. The synthetic suite does not establish production speed or complete compatibility.
+2. Port HTTP controls, streaming, cancellation and the private tool loop. Retain the [memory-tool tests](../tests/test_memory_tools.py) and independent HTTP checks. Preserve client fields, hide internal calls, and skip learning on incomplete streams.
+3. Port the [learner](../src/infinitum/learning.py), [consolidation](../src/infinitum/consolidation.py), maintenance and [job recovery](../tests/test_job_recovery.py) using separate writable test copies. Keep events immutable, preserve identifiers and deduplicate replayed evidence. Compare database changes after each turn and rehearse Python reopening a Go-written copy.
+4. Only after these checks, stop the Python writer for one trial instance, take a fresh backup and run a single Go writer. Keep the Python implementation available through the rollback trial. Retire the old runtime separately.
+
+Known limits on this branch include the inherited 5,000-row full-scan cap, the direction-insensitive high score on the reversed call-routing example, and float rounding differences across hardware. The tool surfaces scan-cap and fallback diagnostics. Replay input is bounded at 16 MiB per line and decompressed event text at 64 MiB. The tool expects current-schema databases, common ISO dates and timestamps, and ordinary JSON chat payloads. It performs no migration or historical data repair.
