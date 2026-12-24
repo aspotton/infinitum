@@ -1,0 +1,184 @@
+// Command infinitum is the offline Go migration tool. Only snapshot creates
+// a file. There are no service, network or background worker entry points.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"time"
+
+	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/recall"
+	"github.com/aspotton/infinitum/internal/store"
+)
+
+const usage = `Infinitum • Go comparison tool
+  infinitum snapshot --source FILE --out NEW_FILE
+  infinitum inspect  --snapshot FILE
+  infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
+Replay reads JSON Lines on stdin (op = search, compile, memory or event).
+See docs/GO_PORT.md. The Python service remains the only runtime writer.`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	err := run(ctx, os.Args[1:], os.Stdin, os.Stdout)
+	stop()
+	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, "infinitum:", err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	switch args[0] {
+	case "--help", "-h", "help":
+		_, err := fmt.Fprintln(out, usage)
+		return err
+	case "snapshot":
+		src := fs.String("source", "", "source SQLite database")
+		dst := fs.String("out", "", "new standalone snapshot")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New(usage)
+		}
+		return store.Backup(ctx, *src, *dst)
+	case "inspect", "replay":
+	default:
+		return errors.New(usage)
+	}
+	path := fs.String("snapshot", "", "standalone SQLite backup")
+	var file, clock, tokenizer string
+	if args[0] == "replay" {
+		fs.StringVar(&file, "config", os.Getenv("INFINITUM_CONFIG"), "existing YAML config")
+		fs.StringVar(&clock, "now", "", "fixed RFC3339 clock")
+		fs.StringVar(&tokenizer, "tokenizer", "fallback", "fallback or cl100k_base")
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New(usage)
+	}
+	db, err := store.Open(*path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	if args[0] == "inspect" {
+		r, err := db.Inspect()
+		if err != nil {
+			return err
+		}
+		return enc.Encode(r)
+	}
+	cfg, err := config.Load(file)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if clock != "" {
+		now, err = time.Parse(time.RFC3339Nano, clock)
+		if err != nil {
+			return err
+		}
+	}
+	engine, err := recall.New(db, cfg, now, tokenizer)
+	if err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 65536), 16<<20)
+	n := 0
+	for scanner.Scan() {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		n++
+		reply, err := dispatch(scanner.Bytes(), db, engine)
+		if err != nil {
+			return fmt.Errorf("request %d: %w", n, err)
+		}
+		if err = enc.Encode(reply); err != nil {
+			return err
+		}
+	}
+	if err = scanner.Err(); err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("no replay requests")
+	}
+	return nil
+}
+
+func dispatch(line []byte, db *store.Snapshot, engine *recall.Engine) (any, error) {
+	var head struct {
+		Op string `json:"op"`
+	}
+	if err := json.Unmarshal(line, &head); err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	switch head.Op {
+	case "event", "memory":
+		var req struct {
+			Op string `json:"op"`
+			ID string `json:"id"`
+		}
+		if err := dec.Decode(&req); err != nil {
+			return nil, err
+		}
+		if req.ID == "" {
+			return nil, errors.New("missing id")
+		}
+		if head.Op == "memory" {
+			return db.Detail(req.ID)
+		}
+		return db.Event(req.ID)
+	case "search":
+		var req struct {
+			Op string `json:"op"`
+			recall.Query
+		}
+		req.View = "current"
+		req.Limit = 20
+		if err := dec.Decode(&req); err != nil {
+			return nil, err
+		}
+		if req.Limit > 200 {
+			return nil, errors.New("limit exceeds 200")
+		}
+		return engine.Search(req.Query)
+	case "compile":
+		var req struct {
+			Op string `json:"op"`
+			recall.CompileRequest
+		}
+		if err := dec.Decode(&req); err != nil {
+			return nil, err
+		}
+		if req.Messages == nil {
+			return nil, errors.New("missing messages")
+		}
+		return engine.Compile(req.CompileRequest)
+	default:
+		return nil, errors.New("unknown replay operation")
+	}
+}

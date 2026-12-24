@@ -1,0 +1,284 @@
+package recall
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/store"
+)
+
+// One engine per immutable file and replay sequence. A new snapshot always
+// starts with empty vector and session caches, even when timestamps match.
+type Engine struct {
+	db       *store.Snapshot
+	cfg      config.Config
+	now      time.Time
+	vectors  map[string][]float32
+	tokens   counter
+	sessions []entry
+}
+
+type Input struct {
+	Context store.Context `json:"context"`
+	Vector  []float32     `json:"vector"`
+}
+
+type Query struct {
+	Input
+	Query string `json:"query"`
+	Limit int    `json:"limit"`
+	View  string `json:"temporal_view"`
+	AsOf  string `json:"as_of"`
+}
+
+type Hit struct {
+	Memory   store.Memory `json:"memory"`
+	Score    float64      `json:"score"`
+	Semantic float64      `json:"semantic_score"`
+	Lexical  float64      `json:"lexical_score"`
+	Topic    float64      `json:"topic_score"`
+	Fresh    float64      `json:"freshness_score"`
+	User     float64      `json:"user_affinity_score"`
+	Project  float64      `json:"project_affinity_score"`
+	CWD      float64      `json:"cwd_affinity_score"`
+	Bonus    float64      `json:"affinity_bonus"`
+	Evidence float64      `json:"evidence_score"`
+}
+
+type Trace struct {
+	Mode       string `json:"mode"`
+	Fallback   string `json:"fallback,omitempty"`
+	Capped     bool   `json:"scan_cap_reached,omitempty"`
+	Candidates int    `json:"candidates"`
+}
+type Result struct {
+	Hits  []Hit `json:"hits"`
+	Trace Trace `json:"trace"`
+}
+
+func bound(value *string, end bool) (time.Time, bool) {
+	if value == nil {
+		return time.Time{}, false
+	}
+	v := *value
+	if len(v) > 10 && v[10] == ' ' {
+		v = v[:10] + "T" + v[11:]
+	}
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02T15:04Z07:00", "2006-01-02T15:04", time.DateOnly, "20060102"} {
+		if t, err := time.Parse(layout, v); err == nil {
+			if end && len(v) == 10 {
+				t = t.Add(24*time.Hour - time.Second)
+			}
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func temporal(m store.Memory, view string, asOf, now time.Time) (float64, bool) {
+	until, hasEnd := bound(m.Until, true)
+	switch view {
+	case "as_of":
+		from, hasStart := bound(m.From, false)
+		if (hasStart && from.After(asOf)) || (hasEnd && !until.After(asOf)) {
+			return 0, false
+		}
+	case "current":
+		if hasEnd && until.Before(now) {
+			return .70, true
+		}
+	}
+	return 1, true
+}
+
+// Candidate membership in Python uses a normalized float64 matrix. Final
+// ranking instead takes a float32 dot product and float32 norms.
+func cosine[T float32 | float64](a, b []float32) float64 {
+	if len(a) != len(b) {
+		return 0
+	}
+	var aa, ab, bb T
+	for i, x := range a {
+		ax, bx := T(x), T(b[i])
+		aa += ax * ax
+		ab += ax * bx
+		bb += bx * bx
+	}
+	denom := T(math.Sqrt(float64(aa))) * T(math.Sqrt(float64(bb)))
+	if denom == 0 {
+		return 0
+	}
+	return max(0, min(1, float64(ab/denom)))
+}
+
+func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, error) {
+	tr := Trace{Mode: "full"}
+	count, err := e.db.ActiveCount()
+	if err != nil {
+		return nil, tr, err
+	}
+	m := e.cfg.Memory
+	if count <= m.Threshold || m.Relevance < .08 {
+		return nil, tr, nil
+	}
+	ceiling := max(m.Threshold, limit*3)
+	terms := maps.Clone(f.tokens)
+	for _, part := range strings.Fields(strings.ReplaceAll(q.Query, `"`, " ")) {
+		terms[part] = true
+	}
+	ids, reason, err := e.db.Shortlist(slices.Sorted(maps.Keys(terms)), string(f.normalized), ceiling)
+	if err != nil || reason != "" {
+		tr.Fallback = reason
+		return nil, tr, nil
+	}
+	if len(q.Vector) > 0 {
+		for id, vec := range e.vectors {
+			if cosine[float64](q.Vector, vec) >= m.Relevance-1e-9 {
+				ids[id] = true
+			}
+		}
+		if len(ids) > ceiling {
+			tr.Fallback = "union-exceeds-ceiling"
+			return nil, tr, nil
+		}
+	}
+	tr.Mode = "candidates"
+	selected := make([]string, 0, len(ids))
+	for id := range ids {
+		selected = append(selected, id)
+	}
+	return selected, tr, nil
+}
+
+func (e *Engine) Search(q Query) (Result, error) {
+	out := Result{Hits: []Hit{}, Trace: Trace{Mode: "disabled"}}
+	var asOf time.Time
+	switch q.View {
+	case "all", "current":
+	case "as_of":
+		var ok bool
+		if asOf, ok = bound(&q.AsOf, false); !ok {
+			return out, errors.New("as_of requires a valid ISO date or timestamp")
+		}
+	default:
+		return out, errors.New("unsupported temporal view")
+	}
+	cfg := e.cfg
+	if !cfg.Memory.Enabled || strings.TrimSpace(q.Query) == "" {
+		return out, nil
+	}
+	if q.Limit < 1 {
+		return out, errors.New("limit must be positive")
+	}
+	if cfg.Embeddings.Enabled && q.Vector == nil {
+		return out, errors.New("offline embeddings require a recorded vector or [] for a failed call")
+	}
+	if !cfg.Embeddings.Enabled && len(q.Vector) > 0 {
+		return out, errors.New("vector supplied with embeddings disabled")
+	}
+	if len(q.Vector) > 0 && e.vectors == nil {
+		vecs, err := e.db.Vectors(cfg.Embeddings.Model)
+		if err != nil {
+			return out, err
+		}
+		e.vectors = vecs
+	}
+	if !cfg.Affinity.Enabled {
+		q.Context = store.Context{}
+	}
+	f := analyze(q.Query)
+	limit := max(q.Limit, cfg.Memory.Candidates)
+	ids, tr, err := e.shortlist(q, f, limit)
+	if err != nil {
+		return out, err
+	}
+	rows, err := e.db.Candidates(ids, q.Context, cfg.Weights.Evidence != 0)
+	if err != nil {
+		return out, err
+	}
+	tr.Candidates = len(rows)
+	tr.Capped = tr.Mode == "full" && len(rows) == 5000
+	out.Trace = tr
+	if len(rows) == 0 {
+		return out, nil
+	}
+	bonus, err := e.db.FTSBonus(q.Query, limit*3)
+	if err != nil {
+		return out, err
+	}
+	for _, c := range rows {
+		factor, ok := temporal(c.Memory, q.View, asOf, e.now)
+		if !ok {
+			continue
+		}
+		hit, ok, err := e.score(c, f, q.Vector, bonus[c.Memory.ID], factor)
+		if err != nil {
+			return out, err
+		}
+		if ok {
+			out.Hits = append(out.Hits, hit)
+		}
+	}
+	slices.SortFunc(out.Hits, func(a, b Hit) int {
+		if a.Score > b.Score {
+			return -1
+		}
+		if a.Score < b.Score {
+			return 1
+		}
+		return strings.Compare(a.Memory.ID, b.Memory.ID)
+	})
+	out.Hits = out.Hits[:min(q.Limit, len(out.Hits))]
+	return out, nil
+}
+
+func (e *Engine) score(c store.Candidate, query features, vector []float32, fts bool, factor float64) (Hit, bool, error) {
+	m, cfg, w := c.Memory, e.cfg, e.cfg.Weights
+	h := Hit{Memory: m, Evidence: c.Evidence, Fresh: 1}
+	h.Lexical = query.similarity(analyze(m.Content))
+	if fts {
+		h.Lexical = min(1, h.Lexical+.15)
+	}
+	h.Topic = query.similarity(analyze(m.Topic))
+	h.Semantic = cosine[float32](vector, e.vectors[m.ID])
+	authority := (m.Type == "goal" || m.Type == "decision") && m.Importance >= .85
+	if !authority && max(h.Semantic, h.Lexical, h.Topic) < cfg.Memory.Relevance {
+		return h, false, nil
+	}
+	updated, ok := bound(&m.Updated, false)
+	if !ok {
+		return h, false, fmt.Errorf("memory %s: invalid updated_at", m.ID)
+	}
+	if days := e.now.Sub(updated).Hours() / 24; days > 0 {
+		h.Fresh = 0
+		if cfg.Memory.HalfLife > 0 {
+			h.Fresh = math.Exp(-math.Ln2 * days / cfg.Memory.HalfLife)
+		}
+	}
+	base := (w.Semantic*h.Semantic + w.Lexical*h.Lexical + w.Importance*m.Importance +
+		w.Confidence*m.Confidence + w.Freshness*h.Fresh + w.Topic*h.Topic + w.Evidence*h.Evidence) / w.Total()
+	if authority {
+		base += .04
+	}
+	if base < cfg.Memory.Minimum {
+		return h, false, nil
+	}
+	if c.User {
+		h.User = 1
+	}
+	if c.Project {
+		h.Project = 1
+	}
+	if c.CWD {
+		h.CWD = 1
+	}
+	h.Bonus = h.User*cfg.Affinity.User + h.Project*cfg.Affinity.Project + h.CWD*cfg.Affinity.CWD
+	h.Score = min(1, (base+h.Bonus)*factor)
+	return h, true, nil
+}

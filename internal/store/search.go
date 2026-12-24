@@ -1,0 +1,223 @@
+package store
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+)
+
+// Context is already resolved. These hints only affect order, never access.
+type Context struct {
+	User    string `json:"user_id"`
+	Project string `json:"project_id"`
+	CWD     string `json:"cwd"`
+}
+
+type Candidate struct {
+	Memory             Memory
+	Evidence           float64
+	User, Project, CWD bool
+}
+
+type Topic struct {
+	Name, Summary string
+	Count         int
+}
+
+func (s *Snapshot) Topics() ([]Topic, error) {
+	rows, err := s.db.Query("SELECT topic,summary,memory_count FROM topics ORDER BY updated_at DESC, topic DESC LIMIT 100")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []Topic
+	for rows.Next() {
+		var t Topic
+		if err = rows.Scan(&t.Name, &t.Summary, &t.Count); err != nil {
+			return nil, err
+		}
+		result = append(result, t)
+	}
+	return result, rows.Err()
+}
+
+func (s *Snapshot) ActiveCount() (int, error) {
+	var n int
+	err := s.db.QueryRow("SELECT count(*) FROM memories WHERE status='active'").Scan(&n)
+	return n, err
+}
+
+func (s *Snapshot) Vectors(model string) (map[string][]float32, error) {
+	out := map[string][]float32{}
+	err := s.eachVector(func(id, m string, _ []byte, v []float32) {
+		if m == model {
+			out[id] = v
+		}
+	})
+	return out, err
+}
+
+func match(terms []string) string {
+	var fragments []string
+	for _, term := range terms {
+		for _, frag := range strings.Fields(strings.ReplaceAll(term, `"`, " ")) {
+			fragments = append(fragments, `"`+frag+`"`)
+		}
+	}
+	return strings.Join(fragments, " OR ")
+}
+
+func (s *Snapshot) FTSBonus(query string, limit int) (map[string]bool, error) {
+	hits := map[string]bool{}
+	terms := strings.Fields(strings.ReplaceAll(query, `"`, " "))
+	if !s.FTS || len(terms) == 0 {
+		return hits, nil
+	}
+	ids, err := s.strings("SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? LIMIT ?", match(terms[:min(20, len(terms))]), limit)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		hits[id] = true
+	}
+	return hits, nil
+}
+
+// Shortlist implements the four SQL arms of build_retrieval_candidates.
+// A saturated arm is different from a valid empty result. In either case
+// preserve the distinction for the caller adding the semantic arm.
+func (s *Snapshot) Shortlist(terms []string, norm string, limit int) (map[string]bool, string, error) {
+	if !s.FTS {
+		return nil, "fts-unavailable", nil
+	}
+	type arm struct {
+		sql    string
+		params []any
+	}
+	arms := []arm{}
+	if q := match(terms); q != "" {
+		arms = append(arms, arm{`SELECT m.id FROM memories m JOIN memories_fts f ON f.memory_id=m.id
+            WHERE memories_fts MATCH ? AND m.status='active' LIMIT ?`, []any{q, limit}})
+	}
+	arms = append(arms, arm{`SELECT id FROM memories WHERE status='active'
+        AND memory_type IN ('decision','goal') AND importance>=0.85 LIMIT ?`, []any{limit}})
+	for _, column := range []string{"content", "topic"} {
+		expr := column
+		for _, ch := range []int{9, 10, 11, 12, 13, 32} {
+			expr = fmt.Sprintf("replace(%s,char(%d),'')", expr, ch)
+		}
+		arms = append(arms, arm{fmt.Sprintf(`SELECT id FROM memories WHERE status='active'
+           AND (length(%s)<=4*length(?) OR length(%s)>8192) LIMIT ?`, expr, column), []any{norm, limit}})
+	}
+	seen := map[string]bool{}
+	for _, a := range arms {
+		ids, err := s.strings(a.sql, a.params...)
+		if err != nil {
+			return nil, "arm-error", err
+		}
+		if len(ids) >= limit {
+			return nil, "arm-saturated", nil
+		}
+		for _, id := range ids {
+			seen[id] = true
+		}
+		if len(seen) > limit {
+			return nil, "union-exceeds-ceiling", nil
+		}
+	}
+	return seen, "", nil
+}
+
+func placeholders(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
+
+// Candidates takes nil for the capped reference scan. An empty non-nil
+// shortlist must not accidentally turn into a full table read.
+func (s *Snapshot) Candidates(ids []string, ctx Context, evidence bool) ([]Candidate, error) {
+	var result []Candidate
+	read := func(where string, args ...any) error {
+		rows, err := s.db.Query(memorySelect+"WHERE status='active' "+where, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			m, err := scanMemory(rows)
+			if err != nil {
+				return err
+			}
+			result = append(result, Candidate{Memory: m})
+		}
+		return rows.Err()
+	}
+	if ids == nil {
+		if err := read("ORDER BY updated_at DESC,id DESC LIMIT 5000"); err != nil {
+			return nil, err
+		}
+	} else {
+		for batch := range slices.Chunk(ids, 500) {
+			args := make([]any, len(batch))
+			for i, id := range batch {
+				args[i] = id
+			}
+			if err := read("AND id IN ("+placeholders(len(batch))+")", args...); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for chunk := range slices.Chunk(result, 500) {
+		if err := s.loadSignals(chunk, ctx, evidence); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func (s *Snapshot) loadSignals(batch []Candidate, ctx Context, evidence bool) error {
+	indexed := map[string]*Candidate{}
+	args := make([]any, len(batch))
+	for i := range batch {
+		id := batch[i].Memory.ID
+		indexed[id] = &batch[i]
+		args[i] = id
+	}
+	filter := " WHERE memory_id IN (" + placeholders(len(args)) + ") "
+	rows, err := s.db.Query(`SELECT memory_id,event_id,e.user_id,e.project_id,e.cwd
+        FROM memory_sources ms JOIN events e ON e.id=ms.event_id`+filter+"ORDER BY event_id", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, src string
+		var user, project, cwd *string
+		if err = rows.Scan(&id, &src, &user, &project, &cwd); err != nil {
+			return err
+		}
+		c := indexed[id]
+		c.Memory.Sources = append(c.Memory.Sources, src)
+		c.User = c.User || (ctx.User != "" && user != nil && *user == ctx.User)
+		c.Project = c.Project || (ctx.Project != "" && project != nil && *project == ctx.Project)
+		c.CWD = c.CWD || (ctx.CWD != "" && cwd != nil && *cwd == ctx.CWD)
+	}
+	if err = rows.Err(); err != nil || !evidence {
+		return err
+	}
+
+	ledger, err := s.db.Query(`SELECT memory_id,SUM(strongest) FROM (
+        SELECT memory_id,COALESCE(session_id,id) AS session_key,MAX(evidence_weight) AS strongest
+        FROM memory_observations`+filter+`GROUP BY memory_id,session_key) GROUP BY memory_id`, args...)
+	if err != nil {
+		return err
+	}
+	defer ledger.Close()
+	for ledger.Next() {
+		var id string
+		var raw float64
+		if err = ledger.Scan(&id, &raw); err != nil {
+			return err
+		}
+		indexed[id].Evidence = min(1, math.Log1p(raw)/math.Log1p(8))
+	}
+	return ledger.Err()
+}
