@@ -1,0 +1,13 @@
+{
+  "commit": "0464bbc5b8c29bde0543005875456069847f61c4",
+  "sha256": {
+    "src/infinitum/**/*.py": "e39f0ce669753825f90ecae6dc89327f5391534339260cdd070d5e1bfa1bedf0",
+    "benchmarks/scenarios/*.yaml": "c14c7731fcba0bb5ac14190e8df221eb5039d92463e7f542b550ae212da8a724",
+    "benchmarks/corpus.py": "b2b6cf6d0756ce9d19bc000c170bd058b8b9195b03f3a78070cc27aa8bb8dd21",
+    "config.example.yaml": "bcbbc4a7f0a15d70f0f16ceb8775654c3c3c99b522dc7f7fd50228c9eae317ee",
+    "pyproject.toml": "297aa1e232d666e0e0d7726aa82449c420e794dea1b276d6b581d8116b9894f0",
+    "uv.lock": "f57e96c85e68b92aa1620fa54a03abe735bbc4961b204effce28b09b3de0ae33",
+    "docs/REFERENCES.md": "a204354f07b167968fd91fdedd809f74377b436a1570e681ffa7cc8b4bd41606",
+    "tests/test_*.py": "91eb92691a6309e405f9dcafa3a661175195e065b204dfd97533afcaae835114"
+  }
+}
