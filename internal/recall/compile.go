@@ -1,10 +1,12 @@
 package recall
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aspotton/infinitum/internal/config"
@@ -41,12 +43,51 @@ type entry struct {
 	Block
 }
 
+// Never hold the cache lock during a database read, embedding or HTTP call.
+type sessionCache struct {
+	sync.Mutex
+	entries []entry
+}
+
+func (c *sessionCache) take(k key, budget int) (Block, bool) {
+	c.Lock()
+	defer c.Unlock()
+	for i, v := range c.entries {
+		if v.key != k {
+			continue
+		}
+		c.entries = slices.Delete(c.entries, i, i+1)
+		if v.Tokens > budget {
+			break
+		}
+		c.entries = append(c.entries, v)
+		v.IDs = slices.Clone(v.IDs)
+		return v.Block, true
+	}
+	return Block{}, false
+}
+
+func (c *sessionCache) put(k key, b Block) {
+	c.Lock()
+	defer c.Unlock()
+	c.entries = slices.DeleteFunc(c.entries, func(v entry) bool { return v.key == k })
+	if len(c.entries) >= 64 {
+		c.entries = slices.Delete(c.entries, 0, 1)
+	}
+	b.IDs = slices.Clone(b.IDs)
+	c.entries = append(c.entries, entry{k, b})
+}
+
 func New(db *store.Snapshot, cfg config.Config, now time.Time, tokenizer string) (*Engine, error) {
 	count, err := newCounter(tokenizer)
 	if err != nil {
 		return nil, err
 	}
-	return &Engine{db: db, cfg: cfg, now: now, tokens: count}, nil
+	var mu sync.Mutex
+	safeCount := func(text string) (int, error) { mu.Lock(); defer mu.Unlock(); return count(text) }
+	return &Engine{db: db, cfg: cfg, now: now, tokens: safeCount, ctx: context.Background(), sessions: &sessionCache{},
+		loadVectors: sync.OnceValues(func() (map[string][]float32, error) { return db.Vectors(cfg.Embeddings.Model) }),
+	}, nil
 }
 
 // The immutable file is the cache generation. As in compiler.py, a hit
@@ -73,20 +114,11 @@ func (e *Engine) Compile(req CompileRequest) (Compiled, error) {
 	var ck key
 	if req.Session != nil {
 		ck = key{*req.Session, req.Context.User, req.Context.Project}
-		for i, cached := range e.sessions {
-			if cached.key != ck {
-				continue
-			}
-			e.sessions = slices.Delete(e.sessions, i, i+1)
-			if cached.Tokens <= out.Available {
-				e.sessions = append(e.sessions, cached)
-				out.Block = cached.Block
-				out.IDs = slices.Clone(cached.IDs)
-				out.Trace.Mode = "session"
-				out.Messages = inject(req.Messages, out.Text, c)
-				return out, nil
-			}
-			break
+		if block, ok := e.sessions.take(ck, out.Available); ok {
+			out.Block = block
+			out.Trace.Mode = "session"
+			out.Messages = inject(req.Messages, block.Text, c)
+			return out, nil
 		}
 	}
 	results, err := e.Search(Query{Input: req.Input, Query: query, Limit: cfg.Memory.Candidates, View: "current"})
@@ -102,12 +134,7 @@ func (e *Engine) Compile(req CompileRequest) (Compiled, error) {
 		return out, err
 	}
 	if req.Session != nil {
-		cached := out.Block
-		cached.IDs = slices.Clone(out.IDs)
-		if len(e.sessions) == 64 {
-			e.sessions = slices.Delete(e.sessions, 0, 1)
-		}
-		e.sessions = append(e.sessions, entry{ck, cached})
+		e.sessions.put(ck, out.Block)
 	}
 	out.Messages = inject(req.Messages, out.Text, c)
 	return out, nil

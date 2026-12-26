@@ -111,13 +111,14 @@ func (s *Snapshot) Shortlist(terms []string, norm string, limit int) (map[string
            AND (length(%s)<=4*length(?) OR length(%s)>8192) LIMIT ?`, expr, column), []any{norm, limit}})
 	}
 	seen := map[string]bool{}
-	for _, a := range arms {
+	for i, a := range arms {
 		ids, err := s.strings(a.sql, a.params...)
 		if err != nil {
 			return nil, "arm-error", err
 		}
 		if len(ids) >= limit {
-			return nil, "arm-saturated", nil
+			names := [...]string{"fts", "authority", "content-length", "topic-length"}
+			return nil, "saturated-" + names[len(names)-len(arms)+i], nil
 		}
 		for _, id := range ids {
 			seen[id] = true

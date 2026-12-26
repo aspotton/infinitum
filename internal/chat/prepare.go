@@ -1,4 +1,4 @@
-// Package chat prepares a first-round request without forwarding it.
+// Package chat prepares a chat request for offline comparison or live forwarding.
 package chat
 
 import (
@@ -24,7 +24,7 @@ type Request struct {
 	Body      map[string]json.RawMessage `json:"body"`
 }
 
-func toolName(raw json.RawMessage) string {
+func ToolName(raw json.RawMessage) string {
 	var t struct {
 		Function struct {
 			Name string `json:"name"`
@@ -48,11 +48,11 @@ func addTools(body map[string]json.RawMessage) ([]string, error) {
 	}
 	owned := map[string]bool{}
 	for _, tool := range tools {
-		owned[toolName(tool)] = true
+		owned[ToolName(tool)] = true
 	}
 	var names []string
 	for _, def := range defs {
-		name := toolName(def)
+		name := ToolName(def)
 		if !owned[name] {
 			names = append(names, name)
 			tools = append(tools, def)
@@ -72,22 +72,27 @@ func addTools(body map[string]json.RawMessage) ([]string, error) {
 // Prepare preserves client-defined functions and unknown provider fields.
 // The hint is per request and must never leak into a session's cached block.
 func Prepare(engine *recall.Engine, req Request) (map[string]json.RawMessage, error) {
+	body, _, err := PrepareDetailed(engine, req)
+	return body, err
+}
+
+func PrepareDetailed(engine *recall.Engine, req Request) (map[string]json.RawMessage, recall.Compiled, error) {
 	var msgs []recall.Message
 	if json.Unmarshal(req.Body["messages"], &msgs) != nil || msgs == nil {
-		return nil, errors.New("messages must be an array")
+		return nil, recall.Compiled{}, errors.New("messages must be an array")
 	}
 	body := maps.Clone(req.Body)
 	if req.MemoryOff {
-		return body, nil
+		return body, recall.Compiled{}, nil
 	}
 	compiled, err := engine.Compile(recall.CompileRequest{Input: req.Input, Session: req.Session, Messages: msgs})
 	if err != nil {
-		return nil, err
+		return nil, recall.Compiled{}, err
 	}
 	if engine.ToolsEnabled() {
 		names, err := addTools(body)
 		if err != nil {
-			return nil, err
+			return nil, recall.Compiled{}, err
 		}
 		if len(names) > 0 && len(compiled.IDs) > 0 {
 			hint := "\n\nDeeper detail is available via the " + strings.Join(names, " and ") +
@@ -97,5 +102,5 @@ func Prepare(engine *recall.Engine, req Request) (map[string]json.RawMessage, er
 		}
 	}
 	body["messages"], err = json.Marshal(compiled.Messages)
-	return body, err
+	return body, compiled, err
 }

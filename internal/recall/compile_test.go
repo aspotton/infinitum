@@ -63,3 +63,24 @@ func TestNoAffinityEligibility(t *testing.T) {
 		t.Fatalf("authority failed: %v", err)
 	}
 }
+
+func TestSessionCacheIsolation(t *testing.T) {
+	c := new(sessionCache)
+	k := key{"chat", "adam", "one"}
+	b := Block{IDs: []string{"mem1"}, Tokens: 10}
+	c.put(k, b)
+	b.IDs[0] = "other"
+	if _, ok := c.take(key{"chat", "adam", "two"}, 10); ok {
+		t.Fatal("cross-project cache hit")
+	}
+	got, ok := c.take(k, 10)
+	if !ok || got.IDs[0] != "mem1" {
+		t.Fatal("lost session")
+	}
+	if _, ok = c.take(k, 9); ok {
+		t.Fatal("cached block exceeds budget")
+	}
+	if _, ok = c.take(k, 10); ok {
+		t.Fatal("over-budget block retained")
+	}
+}

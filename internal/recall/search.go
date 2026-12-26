@@ -1,6 +1,7 @@
 package recall
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -16,12 +17,27 @@ import (
 // One engine per immutable file and replay sequence. A new snapshot always
 // starts with empty vector and session caches, even when timestamps match.
 type Engine struct {
-	db       *store.Snapshot
-	cfg      config.Config
-	now      time.Time
-	vectors  map[string][]float32
-	tokens   counter
-	sessions []entry
+	db          *store.Snapshot
+	cfg         config.Config
+	now         time.Time
+	vectors     map[string][]float32
+	tokens      counter
+	sessions    *sessionCache
+	loadVectors func() (map[string][]float32, error)
+	ctx         context.Context
+	embed       func(string) []float32
+	observe     func(Trace, time.Duration)
+}
+
+// ForRequest shares only immutable settings, the snapshot and synchronized caches.
+// No caller's context, clock, embedding callback or metrics are stored on the parent.
+func (e *Engine) ForRequest(ctx context.Context, embed func(string) []float32, observe func(Trace, time.Duration)) *Engine {
+	child := *e
+	child.ctx = ctx
+	child.now = time.Now().UTC()
+	child.embed = embed
+	child.observe = observe
+	return &child
 }
 
 type Input struct {
@@ -178,6 +194,19 @@ func (e *Engine) Search(q Query) (Result, error) {
 	if q.Limit < 1 {
 		return out, errors.New("limit must be positive")
 	}
+	if err := e.ctx.Err(); err != nil {
+		return out, err
+	}
+	if cfg.Embeddings.Enabled && q.Vector == nil && e.embed != nil {
+		q.Vector = e.embed(q.Query)
+		if err := e.ctx.Err(); err != nil {
+			return out, err
+		}
+	}
+	if e.observe != nil {
+		start := time.Now()
+		defer func() { e.observe(out.Trace, time.Since(start)) }()
+	}
 	if cfg.Embeddings.Enabled && q.Vector == nil {
 		return out, errors.New("offline embeddings require a recorded vector or [] for a failed call")
 	}
@@ -185,7 +214,7 @@ func (e *Engine) Search(q Query) (Result, error) {
 		return out, errors.New("vector supplied with embeddings disabled")
 	}
 	if len(q.Vector) > 0 && e.vectors == nil {
-		vecs, err := e.db.Vectors(cfg.Embeddings.Model)
+		vecs, err := e.loadVectors()
 		if err != nil {
 			return out, err
 		}
@@ -215,6 +244,9 @@ func (e *Engine) Search(q Query) (Result, error) {
 		return out, err
 	}
 	for _, c := range rows {
+		if err := e.ctx.Err(); err != nil {
+			return out, err
+		}
 		factor, ok := temporal(c.Memory, q.View, asOf, e.now)
 		if !ok {
 			continue
