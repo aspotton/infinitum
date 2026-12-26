@@ -1,0 +1,82 @@
+# Try the Go proxy alongside Python
+
+Leave Python running with its existing database. Start Go on loopback port 8789 and change one test client's OpenAI-compatible base URL to `http://127.0.0.1:8789/v1`. Go reads a fixed copy of the memories. It never records requests, adds memories, updates access times or runs learning, consolidation or background jobs. Conversations sent only to Go will be absent from Python's history.
+
+## Start the trial
+
+From a checkout, run `make go-build` with Go 1.26 or newer. From the Linux archive, verify the checksums with `sha256sum -c SHA256SUMS` inside the extracted directory. Substitute `./linux-amd64/infinitum` on x86-64 or `./linux-arm64/infinitum` on ARM64 for the binary below. Only the binary is required at runtime.
+
+Use the **host paths** to your SQLite file and YAML. Export any variables the YAML references in the same shell. Check that `upstream.base_url` points directly at the trusted model gateway with its API prefix, typically ending in `/v1`. Pointing it at either Infinitum instance can cause duplicate injection, unexpected writes or a loop. Docker service names may need to be replaced with addresses the host can reach.
+
+```sh
+./build/infinitum serve --source "$HOME/infinitum.db" \
+  --config /path/to/your/config.yaml --timings
+```
+
+- `--source` opens the source in SQLite read-only mode, takes an online backup including committed WAL data and closes the source before listening. Normal SQLite WAL coordination files can appear beside the source. Allow space for the database in a private local temporary filesystem with hard-link support. Set `TMPDIR` if needed. Progress appears every ten seconds while copying.
+- To reuse a stable, complete backup, replace `--source` with `--snapshot /path/to/backup.db`. Never pass a live database to this option. The file must stay unchanged and have no WAL, SHM or journal sidecars. Go leaves this file in place.
+- `--config` takes precedence over `INFINITUM_CONFIG`. Without either, the upstream defaults to `http://localhost:4000/v1` and embeddings are off. Go ignores the YAML server address, database path and learning options. The default tokenizer is `fallback`. Use `--tokenizer cl100k_base` to match Python installations using that vocabulary.
+- Keep the default `--listen 127.0.0.1:8789` on a trusted host. This trial has no client authentication or TLS. A container's loopback address belongs to the container. Start with a client running on the host. Requests can send queries to the embedding provider and retrieved memory to the upstream model. Use only approved endpoints.
+
+## Check the connection
+
+In a second terminal, check the snapshot first and then the model gateway.
+
+```sh
+base=http://127.0.0.1:8789
+curl -fsS "$base/status"
+curl -fsS "$base/v1/models"
+```
+
+Expect `runtime` to be `go`, `read_only` to be true and `learning_enabled` to be false. The status check is local. A successful model listing tests the upstream connection. If your gateway requires client credentials, include your usual authorization header on model and chat requests. With `upstream.passthrough_authorization` enabled, a client bearer token takes precedence over `upstream.api_key`. Embedding calls use only `embeddings.api_key`.
+
+For semantic retrieval, check `embeddings.enabled`, `embeddings.base_url` and the exact stored `embeddings.model` identifier. When enabled, `active_vectors_by_dimension` counts vectors for that model among active memories. For example, `{"1024":1939}` means 1,939 active memories have matching 1,024-dimensional vectors. An empty map means no stored model match.
+
+## Test recall and streaming
+
+Use one short question whose answer you know is in memory. Replace the sample model ID with one from the model list and edit the prompt in both requests.
+
+```sh
+curl -sS -i "$base/memory/search" \
+  -H 'Content-Type: application/json' -H 'X-Infinitum-Debug: true' \
+  -d '{"query":"Which database do reports use?","limit":3}'
+
+curl -sS -iN "$base/v1/chat/completions" \
+  -H 'Content-Type: application/json' -H 'X-Infinitum-Debug: true' \
+  -d '{"model":"YOUR_MODEL_ID","messages":[{"role":"user","content":"Which database do reports use?"}],"stream":true}'
+```
+
+1. Check the top hits locally. `GET /memory/{id}` returns memory details and associated evidence. Keep these responses private.
+2. Check `X-Infinitum-Memories-Injected` and `X-Infinitum-Memory-Tokens`. Expect a single final `[DONE]` in a complete stream. Retry with `"stream":false` for a JSON response. Repeat with `-H 'X-Infinitum-Memory: off'` as a control.
+3. Try your usual project, user and session headers in one client. Session pinning stays in memory for up to 64 sessions and resets on restart. Test a follow-up question, a client tool and cancellation. Private memory tool calls are handled inside Go. With the guard enabled, use a single completion per request. Go permits four tool rounds before requesting a final answer.
+4. Check `/status` again for full scans, fallbacks and embedding failures. Compare cold and repeated requests. An embedding status of `ok` means a usable vector with matching dimensions was returned. It does not guarantee a semantic hit. `unavailable`, `no-model-match` or `dimension-mismatch` can still yield lexical matches.
+
+## Measure independent retrieval
+
+To compare the first search with five further searches per prompt, start the proxy and run this optional Python 3 helper from the repository root or the extracted Linux archive.
+
+```sh
+python3 parity/scan_bench.py 'Which database do reports use?' 'Report storage'
+```
+
+The helper calls the local read-only `/memory/search` endpoint on port 8789. Use `--port` for a different port or `--rounds` to change the repeat count. Queries may go to the configured embedding provider. No chat completions are sent. The report prints timings, result counts and whether ordered IDs stayed consistent for each prompt. A stable list can still be empty. Test answer quality separately.
+
+The first full scan prepares the snapshot's memory records, sources and text for reuse. Read `X-Infinitum-Scan-Cache` on debug requests or `scan_cache` in timing logs.
+
+| Value | Meaning |
+| --- | --- |
+| `built` | This request paid the one-time cost of preparing the scan. |
+| `hit` | This search reused the snapshot records and scored the current query. |
+| `bypass` | A selective search fetched its own candidates directly from SQLite. |
+
+A warm full scan still reports `full` and its original fallback reason. The cache retains records, source associations and up to 2 MiB of input text expanded into search indexes. Process memory includes the records and derived data structures, so it can exceed that input budget. Additional text is analyzed on demand. Query embeddings, topic scores, freshness and project or user matches remain specific to each independent search. A chat turn in `session` mode can skip retrieval altogether.
+
+Only embeddings for active memories with the configured model participate in candidate selection. This can avoid a fallback that inactive matches formerly triggered. Beyond 5,000 active memories, a selective search can reach rows outside the capped scan. Only a complete scan can supply the indexes for later selective requests. Restart the proxy to discard all cached data.
+
+## Interpret timings and stop
+
+`--timings` logs request IDs, milliseconds and retrieval diagnostics without logging prompts or memory text. `embedding_ms` measures the embedding call, `retrieval_ms` measures local search and `compile_ms` measures the remaining context preparation work. `upstream_headers_ms` measures the first upstream response headers. `upstream_ms` includes reading responses and forwarding to the client, which can include backpressure. Use the final log line for aggregate times across tool rounds. Debug headers describe the state when headers are sent. Streaming tool counters can follow the final sentinel as SSE comments.
+
+A full scan can be intentional for small stores. When a candidate limit forces a scan, inspect `X-Infinitum-Fallback` or the logged `fallback` value. For example, `saturated-content-length` means too many memories matched the content-length filter. A scan cap warning means the inherited 5,000-row limit was reached. Request bodies, buffered responses and guarded streaming rounds each have a 64 MiB limit.
+
+Restore the client's previous base URL and press Ctrl+C. Normal shutdown removes the temporary backup created by `--source`. A forced kill can leave a private `infinitum-serve-*` directory in the temporary directory. Restart with `--source` for a fresh snapshot. Keep Python as the only writer throughout the trial.

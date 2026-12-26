@@ -1,0 +1,331 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/store"
+)
+
+const chatPath = "/v1/chat/completions"
+const prompt = `{"model":"test","messages":[{"role":"user","content":"database for reports"}]}`
+const streamed = `{"model":"test","stream":true,"messages":[{"role":"user","content":"database for reports"}]}`
+const answer = `{"choices":[{"message":{"role":"assistant","content":"final answer"},"finish_reason":"stop"}]}`
+
+func fixture(t *testing.T) *store.Snapshot {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fixture.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`
+    CREATE TABLE memories(id TEXT PRIMARY KEY,memory_type,topic,content,status,importance,confidence,observation_count,
+        created_at,updated_at,last_accessed_at,superseded_by,valid_from,valid_until,observed_at,metadata_json);
+    INSERT INTO memories VALUES ('m1','fact','reports','Reports use the café database','active',0.99,1.0,1,
+        '2026-01-01','2026-01-01',null,null,null,null,null,'{}');
+    CREATE TABLE memory_sources(memory_id,event_id);
+    CREATE TABLE memory_observations(id,memory_id,observed_at,session_id,evidence_type,evidence_weight,confidence,fingerprint,metadata_json);
+    CREATE TABLE memory_observation_sources(observation_id,event_id);
+    CREATE TABLE events(id,user_id,project_id,cwd,content_blob);
+    INSERT INTO events VALUES ('s1','alice','engineering',null,null),('s2',null,null,'/repo',null);
+    INSERT INTO memory_sources VALUES ('m1','s2'),('m1','s1');
+    CREATE TABLE topics(topic,summary,memory_count,updated_at);
+    CREATE TABLE memory_embeddings(memory_id,model,dim,vector);
+    INSERT INTO memory_embeddings VALUES('m1','fixture',2,X'0000803F00000000');
+    `)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(path, 0400); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { snapshot.Close() })
+	return snapshot
+}
+
+func setup(t *testing.T, handler http.HandlerFunc, configure func(*config.Config)) *Server {
+	t.Helper()
+	up := httptest.NewServer(handler)
+	t.Cleanup(up.Close)
+	cfg := config.Defaults()
+	cfg.Upstream.BaseURL = up.URL + "/v1"
+	cfg.Embeddings.BaseURL = cfg.Upstream.BaseURL
+	cfg.Embeddings.Model = "fixture"
+	if configure != nil {
+		configure(&cfg)
+	}
+	s, err := New(fixture(t), cfg, "fallback", "test", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	return s
+}
+
+func send(s http.Handler, path, data string, headers map[string]string) *httptest.ResponseRecorder {
+	method := http.MethodPost
+	if data == "" {
+		method = http.MethodGet
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(data))
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func bodyOf(r *http.Request) object {
+	var body object
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	return body
+}
+
+func TestReadOnlySurface(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Method != "GET" {
+			t.Error(r.URL.Path)
+		}
+		w.Header().Set("X-Request-Id", "abc")
+		w.Header().Set("Set-Cookie", "drop")
+		io.WriteString(w, `{"data":[]}`)
+	}, nil)
+	for _, tc := range []struct {
+		path, data string
+		status     int
+		contains   string
+	}{
+		{"/health", "", 200, `"read_only":true`}, {"/status", "", 200, `"learning_enabled":false`},
+		{"/memory/m1", "", 200, "café"}, {"/memory/absent", "", 404, "not found"},
+		{"/memory", "{}", 405, "read-only"},
+		{"/memory/search", `{"query":"reports"}`, 200, "m1"},
+		{"/memory/search", `{"query":"reports","temporal_view":"as_of"}`, 400, "as_of"},
+		{"/memory/search", `{"query":"reports","limit":0}`, 400, "limit"},
+		{chatPath, `{"messages":"oops"}`, 400, "messages"},
+		{chatPath, `{"messages":[null]}`, 400, "message"},
+		{chatPath, `{"messages":[],"n":2}`, 400, "n=1"},
+	} {
+		got := send(s, tc.path, tc.data, nil)
+		if got.Code != tc.status || !strings.Contains(got.Body.String(), tc.contains) {
+			t.Errorf("%+v: %d %s", tc, got.Code, got.Body)
+		}
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("DELETE", "/memory/m1", nil))
+	if w.Code != 405 {
+		t.Fatal("allowed deletion")
+	}
+	w = send(s, "/v1/models", "", nil)
+	if w.Header().Get("Set-Cookie") != "" || w.Header().Get("X-Request-Id") != "abc" || w.Body.String() != `{"data":[]}` {
+		t.Fatal(w)
+	}
+}
+
+func TestEmbeddingHeadersFallbackAndSession(t *testing.T) {
+	var embeds atomic.Int32
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		body := bodyOf(r)
+		if r.URL.Path == "/v1/embeddings" {
+			if r.Header.Get("Authorization") != "Bearer embedding-key" || r.Header.Get("X-Headroom-User-Id") != "" || read[string](body["input"]) != "data" {
+				t.Error("bad embedding input or headers", body)
+			}
+			if embeds.Add(1) > 1 {
+				w.WriteHeader(503)
+				return
+			}
+			io.WriteString(w, `{"data":[{"embedding":[1,0]}]}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer chat-key" || r.Header.Get("X-Headroom-User-ID") != "actual" ||
+			!strings.HasPrefix(r.Header.Get("X-Headroom-Project-ID"), "cwd:repo:") || r.Header.Get("X-Headroom-Cwd") != "/home/repo" {
+			t.Error("header resolution", r.Header)
+		}
+		for _, k := range []string{"X-Infinitum-Learning", "X-Infinitum-Debug", "X-Parent-Session-Id", "X-OpenCode-Session", "X-Remove", "Cookie", "X-Custom-User"} {
+			if r.Header.Get(k) != "" {
+				t.Error("leaked", k)
+			}
+		}
+		io.WriteString(w, answer)
+	}, func(c *config.Config) {
+		c.Upstream.Passthrough = false
+		c.Upstream.APIKey = "chat-key"
+		c.Embeddings.APIKey = "embedding-key"
+		c.Embeddings.Enabled = true
+		c.Embeddings.MaxInput = 4
+		c.Affinity.Users = []string{"X-Custom-User"}
+		c.Affinity.Projects = []string{"X-Project"}
+		c.Affinity.Forward = true
+	})
+	h := map[string]string{"X-Infinitum-Debug": "true", "X-OpenCode-Session": "s1", "X-OpenCode-Cwd": "/home/../home/repo", "X-Custom-User": "actual", "X-Headroom-User-Id": "forged", "X-Headroom-Project-Id": "forged", "Authorization": "Bearer user-key", "X-Parent-Session-Id": "sub", "Cookie": "drop", "Connection": "X-Remove", "X-Remove": "hop", "X-Infinitum-Learning": "on"}
+	a := send(s, chatPath, prompt, h)
+	if a.Code != 200 || a.Header().Get("X-Infinitum-Embedding") != "ok" || a.Header().Get("X-Infinitum-Memories-Injected") != "1" || !strings.Contains(a.Header().Get("Server-Timing"), "retrieval;dur=") {
+		t.Fatal(a)
+	}
+	b := send(s, chatPath, prompt, h)
+	if b.Header().Get("X-Infinitum-Retrieval") != "session" || embeds.Load() != 1 {
+		t.Fatal(b)
+	}
+	h["X-OpenCode-Session"] = "s2"
+	c := send(s, chatPath, prompt, h)
+	if c.Header().Get("X-Infinitum-Embedding") != "unavailable" || c.Code != 200 || s.embedFailures.Load() != 1 || c.Header().Get("X-Infinitum-Memories-Injected") != "1" {
+		t.Fatal(c)
+	}
+	h["X-Infinitum-Memory"] = "off"
+	if d := send(s, chatPath, prompt, h); d.Code != 200 || embeds.Load() != 2 {
+		t.Fatal(d)
+	}
+}
+
+func TestConcurrentQueries(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/embeddings" {
+			io.WriteString(w, `{"data":[{"embedding":[1,0]}]}`)
+			return
+		}
+		io.WriteString(w, answer)
+	}, func(c *config.Config) { c.Embeddings.Enabled = true })
+	var wg sync.WaitGroup
+	for i := range 24 {
+		wg.Go(func() {
+			h := map[string]string{"X-Infinitum-Session-Id": fmt.Sprint(i % 5)}
+			if w := send(s, chatPath, prompt, h); w.Body.String() != answer {
+				t.Errorf("response %d %s", w.Code, w.Body)
+			}
+		})
+	}
+	wg.Wait()
+	if s.completed.Load() != 24 || s.active.Load() != 0 {
+		t.Fatal("bad counters")
+	}
+}
+
+func TestLiveFlushAndClientDisconnect(t *testing.T) {
+	stopped := make(chan struct{})
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = bodyOf(r)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"live\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			close(stopped)
+		case <-time.After(4 * time.Second):
+			t.Error("upstream was not canceled")
+		}
+	}, nil)
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+chatPath, strings.NewReader(streamed))
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	cancel()
+	resp.Body.Close()
+	if err != nil || !strings.Contains(line, "live") {
+		t.Fatal("no early chunk")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no upstream cancellation")
+	}
+}
+
+func TestEmbeddingCoverage(t *testing.T) {
+	for _, model := range []string{"fixture", "new-model"} {
+		t.Run(model, func(t *testing.T) {
+			s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, `{"data":[{"embedding":[1,0,0]}]}`)
+			}, func(c *config.Config) { c.Embeddings.Enabled = true; c.Embeddings.Model = model })
+			status := send(s, "/status", "", nil)
+			search := send(s, "/memory/search", `{"query":"reports"}`, map[string]string{"X-Infinitum-Debug": "true"})
+			want := "no-model-match"
+			if model == "fixture" {
+				want = "dimension-mismatch"
+				if !strings.Contains(status.Body.String(), `"active_vectors_by_dimension":{"2":1}`) {
+					t.Fatal(status.Body)
+				}
+			}
+			if search.Header().Get("X-Infinitum-Embedding") != want || !strings.Contains(search.Body.String(), "m1") {
+				t.Fatal(search)
+			}
+		})
+	}
+}
+
+// The provenance is shared, while a match against that provenance is per request.
+func TestScanCacheConcurrentAffinity(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") }, nil)
+	cases := []struct {
+		headers map[string]string
+		want    [3]float64
+	}{
+		{nil, [3]float64{}},
+		{map[string]string{"X-Infinitum-User-ID": "alice"}, [3]float64{1, 0, 0}},
+		{map[string]string{"X-Infinitum-User-ID": "bob", "X-Infinitum-Project-ID": "engineering"}, [3]float64{0, 1, 0}},
+		{map[string]string{"X-Infinitum-User-ID": "alice", "X-Infinitum-Project-ID": "engineering", "X-Infinitum-CWD": "/repo"}, [3]float64{1, 1, 1}},
+	}
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			tc := cases[i%len(cases)]
+			w := send(s, "/memory/search", `{"query":"reports"}`, tc.headers)
+			var hits []struct {
+				User    float64      `json:"user_affinity_score"`
+				Project float64      `json:"project_affinity_score"`
+				CWD     float64      `json:"cwd_affinity_score"`
+				Memory  store.Memory `json:"memory"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &hits); err != nil || len(hits) != 1 {
+				t.Errorf("bad response %s", w.Body)
+				return
+			}
+			h := hits[0]
+			if [3]float64{h.User, h.Project, h.CWD} != tc.want || strings.Join(h.Memory.Sources, ",") != "s1,s2" {
+				t.Errorf("affinity or provenance changed for %v: %v", tc.headers, h)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestScanCacheDebug(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") }, nil)
+	for _, tc := range []struct{ term, cache string }{{"reports", "built"}, {"database", "hit"}, {"reports", "hit"}} {
+		w := send(s, "/memory/search", fmt.Sprintf(`{"query":%q}`, tc.term), map[string]string{"X-Infinitum-Debug": "true"})
+		if w.Code != 200 || w.Header().Get("X-Infinitum-Scan-Cache") != tc.cache || w.Header().Get("X-Infinitum-Retrieval") != "full" {
+			t.Fatal(w.Header(), w.Body)
+		}
+	}
+	if w := send(s, "/memory/search", `{"query":"reports"}`, nil); w.Header().Get("X-Infinitum-Scan-Cache") != "" {
+		t.Fatal("unexpected debug header")
+	}
+}

@@ -1,0 +1,109 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/proxy"
+	"github.com/aspotton/infinitum/internal/store"
+)
+
+var version = "dev"
+
+func serve(ctx context.Context, args []string, log io.Writer) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	path := fs.String("snapshot", "", "existing standalone backup from infinitum snapshot")
+	source := fs.String("source", "", "take a temporary online backup from this live SQLite file")
+	settings := fs.String("config", os.Getenv("INFINITUM_CONFIG"), "Infinitum YAML settings")
+	addr := fs.String("listen", "127.0.0.1:8789", "HTTP listen address (independent of Python server settings)")
+	tokenizer := fs.String("tokenizer", "fallback", "fallback or cl100k_base")
+	timings := fs.Bool("timings", false, "log per-request timing and retrieval diagnostics without payloads")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || (*path == "") == (*source == "") {
+		return errors.New("serve requires exactly one of --source FILE or --snapshot FILE")
+	}
+	cfg, err := config.Load(*settings)
+	if err != nil {
+		return err
+	}
+	if *source != "" {
+		dir, err := os.MkdirTemp("", "infinitum-serve-")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := os.RemoveAll(dir); err != nil {
+				fmt.Fprintf(log, "temporary backup cleanup failed: %v\n", err)
+			}
+		}()
+		*path = filepath.Join(dir, "snapshot.db")
+		start := time.Now()
+		fmt.Fprintln(log, "Copying a private snapshot. Python can keep running.")
+		finished, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					fmt.Fprintf(log, "Copying snapshot (%s elapsed)\n", time.Since(start).Round(time.Second))
+				case <-finished:
+					return
+				}
+			}
+		}()
+		err = store.Backup(ctx, *source, *path)
+		close(finished)
+		<-done
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(log, "Snapshot ready in %s\n", time.Since(start).Round(time.Millisecond))
+	}
+	db, err := store.Open(*path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	proxyServer, err := proxy.New(db, cfg, *tokenizer, version, *timings)
+	if err != nil {
+		return err
+	}
+	defer proxyServer.Close()
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: proxyServer, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 90 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx }}
+	done := make(chan error, 1)
+	fmt.Fprintf(log, "Infinitum Go listening on %s (read-only snapshot, learning disabled)\n", ln.Addr())
+	go func() { done <- srv.Serve(ln) }()
+	select {
+	case <-ctx.Done():
+		grace, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(grace); err != nil {
+			_ = srv.Close()
+			return err
+		}
+		return nil
+	case err := <-done:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}

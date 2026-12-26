@@ -1,0 +1,166 @@
+// Package store reads Infinitum's existing SQLite format. It never boots a
+// service, runs migrations, touches memories, recovers jobs or rebuilds FTS.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	"modernc.org/sqlite"
+)
+
+type Snapshot struct {
+	db  *sql.DB
+	FTS bool
+}
+
+func (s *Snapshot) Close() error { return s.db.Close() }
+
+func uri(path string, query string) string {
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query}).String()
+}
+
+func existing(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("an explicit database path is required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() < 100 {
+		return "", fmt.Errorf("expected a nonempty SQLite file: %s", path)
+	}
+	return abs, nil
+}
+
+// Immutable mode ignores WAL changes. Never silently read a stale main file.
+func noSidecars(path string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		_, err := os.Lstat(path + suffix)
+		if err == nil {
+			return fmt.Errorf("found %s sidecar: use snapshot to make a standalone backup", suffix)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func Open(path string) (*Snapshot, error) {
+	abs, err := existing(path)
+	if err != nil {
+		return nil, err
+	}
+	if err = noSidecars(abs); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", uri(abs, "mode=ro&immutable=1&_pragma=query_only(1)&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)"))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	var fts bool
+	// Force schema resolution now, including additive columns, without DDL.
+	err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='memories_fts'),
+      (SELECT m.valid_until FROM memories m LIMIT 0),
+      (SELECT e.content_blob FROM events e LIMIT 0),
+      (SELECT o.session_id FROM memory_observations o LIMIT 0)`).Scan(&fts, new(any), new(any), new(any))
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("incompatible Infinitum snapshot: %w", err)
+	}
+	return &Snapshot{db: db, FTS: fts}, nil
+}
+
+// Backup uses SQLite's online backup API with a read-only source (including
+// committed WAL frames). Only publish a complete, owner-only, new file.
+func Backup(ctx context.Context, source, dest string) error {
+	if dest == "" {
+		return errors.New("a new output filename is required")
+	}
+	abs, err := existing(source)
+	if err != nil {
+		return err
+	}
+	target, err := filepath.Abs(dest)
+	if err != nil {
+		return err
+	}
+	if err = noSidecars(target); err != nil {
+		return err
+	}
+	if _, err = os.Lstat(target); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(target), ".infinitum-backup-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	tmp := filepath.Join(dir, "snapshot.db")
+	db, err := sql.Open("sqlite", uri(abs, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	err = conn.Raw(func(c any) (result error) {
+		src, ok := c.(interface {
+			NewBackup(string) (*sqlite.Backup, error)
+		})
+		if !ok {
+			return errors.New("SQLite online backup unavailable")
+		}
+		b, err := src.NewBackup(uri(tmp, "mode=rwc"))
+		if err != nil {
+			return err
+		}
+		defer func() { result = errors.Join(result, b.Finish()) }()
+		for more := true; more; {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			more, err = b.Step(256)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err = os.Chmod(tmp, 0600); err != nil {
+		return err
+	}
+	s, err := Open(tmp)
+	if err != nil {
+		return err
+	}
+	if err = s.Close(); err != nil {
+		return err
+	}
+	// Same filesystem. Link fails atomically if a concurrent backup won.
+	return os.Link(tmp, target)
+}

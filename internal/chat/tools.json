@@ -1,0 +1,44 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "infinitum_memory_search",
+      "description": "Read-only drill-down search over persistent memory. Returns ranked memories with ids, types, topics, and content. This is the complete set of memory tools: infinitum_memory_search and infinitum_memory_get; never call another memory tool name.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "What to look up in memory."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum results to return (default 10, max 50)."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "infinitum_memory_get",
+      "description": "Read-only drill-down fetch of one persistent memory by id, including provenance event ids. This is the complete set of memory tools: infinitum_memory_search and infinitum_memory_get; never call another memory tool name.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "memory_id": {
+            "type": "string",
+            "description": "Id of the memory to fetch."
+          }
+        },
+        "required": [
+          "memory_id"
+        ]
+      }
+    }
+  }
+]
