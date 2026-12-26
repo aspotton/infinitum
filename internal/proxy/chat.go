@@ -34,7 +34,11 @@ func (t *turn) call(method, route string, body []byte) (*http.Response, func(), 
 		t.upstream += time.Since(start)
 		return nil, nil, err
 	}
-	return resp, func() { resp.Body.Close(); cancel(); t.upstream += time.Since(start) }, nil
+	return resp, func() {
+		resp.Body.Close()
+		cancel()
+		t.upstream += time.Since(start)
+	}, nil
 }
 
 func copyHeaders(w http.ResponseWriter, resp *http.Response) {
@@ -44,6 +48,7 @@ func copyHeaders(w http.ResponseWriter, resp *http.Response) {
 		}
 	}
 }
+
 func buffer(r io.Reader) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, maxBody+1))
 	if len(b) > maxBody {
@@ -51,6 +56,7 @@ func buffer(r io.Reader) ([]byte, error) {
 	}
 	return b, err
 }
+
 func forward(w http.ResponseWriter, resp *http.Response) error {
 	data, err := buffer(resp.Body)
 	if err != nil {
@@ -61,6 +67,7 @@ func forward(w http.ResponseWriter, resp *http.Response) error {
 	_, _ = w.Write(data)
 	return nil
 }
+
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	t := s.start(w, r)
 	defer t.end()
@@ -75,6 +82,7 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 		problem(w, 502, "upstream read failed")
 	}
 }
+
 func (s *Server) completion(w http.ResponseWriter, r *http.Request) {
 	var body object
 	if !readJSON(w, r, &body) {
@@ -116,7 +124,10 @@ func (s *Server) completion(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	start := time.Now()
-	prepared, block, err := chat.PrepareDetailed(t.engine, chat.Request{Body: body, Session: session(r.Header, body["metadata"]), Input: recall.Input{Context: t.identity}, MemoryOff: off})
+	prepared, block, err := chat.PrepareDetailed(t.engine, chat.Request{
+		Body: body, Session: session(r.Header, body["metadata"]),
+		Input: recall.Input{Context: t.identity}, MemoryOff: off,
+	})
 	t.compile = time.Since(start) - t.embedding - t.retrieval
 	if err != nil {
 		problem(w, 500, "context compilation failed")
@@ -153,6 +164,7 @@ func (s *Server) completion(w http.ResponseWriter, r *http.Request) {
 		t.follow(prepared, msg)
 	}
 }
+
 func (t *turn) round(w http.ResponseWriter, body object, stream, forced bool) (object, error) {
 	resp, closeBody, err := t.call(http.MethodPost, "chat/completions", raw(body))
 	if err != nil {

@@ -16,12 +16,15 @@ import (
 func tool(index int, id, name, args string) fields {
 	return fields{"index": index, "id": id, "type": "function", "function": fields{"name": name, "arguments": args}}
 }
+
 func completion(calls ...fields) string {
 	return string(raw(fields{"choices": []fields{{"message": fields{"role": "assistant", "content": "checking", "tool_calls": calls}, "finish_reason": "tool_calls"}}}))
 }
+
 func delta(d fields) string {
 	return "data: " + string(raw(fields{"choices": []fields{{"delta": d}}})) + "\r\n\r\n"
 }
+
 func callDelta(calls ...fields) string { return delta(fields{"tool_calls": calls}) }
 
 const done = "data: [DONE]\n\n"

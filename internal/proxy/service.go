@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -30,6 +31,7 @@ type object = map[string]json.RawMessage
 type fields = map[string]any
 
 type Server struct {
+	embeddingDimensions                        map[int]int
 	cfg                                        config.Config
 	db                                         *store.Snapshot
 	base                                       *recall.Engine
@@ -51,6 +53,7 @@ func validate(base string, seconds float64) error {
 	}
 	return nil
 }
+
 func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timings bool) (*Server, error) {
 	if err := validate(cfg.Upstream.BaseURL, cfg.Upstream.Timeout); err != nil {
 		return nil, fmt.Errorf("upstream: %w", err)
@@ -75,6 +78,12 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 	s := &Server{db: db, cfg: cfg, base: base, timings: timings, tokenizer: tokenizer, version: version,
 		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		mux:  http.NewServeMux()}
+	if cfg.Embeddings.Enabled {
+		s.embeddingDimensions, err = db.ActiveEmbeddingDimensions(cfg.Embeddings.Model)
+		if err != nil {
+			return nil, fmt.Errorf("embedding coverage check: %w", err)
+		}
+	}
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("GET /status", s.health)
 	s.mux.HandleFunc("GET /memory/{id}", s.memory)
@@ -83,7 +92,9 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 	s.mux.HandleFunc("POST /v1/chat/completions", s.completion)
 	return s, nil
 }
+
 func (s *Server) Close() { s.http.CloseIdleConnections() }
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Infinitum-Mode", "snapshot")
@@ -95,14 +106,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mux.ServeHTTP(w, r)
 }
+
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
+
 func problem(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, fields{"error": fields{"message": msg, "type": "infinitum_error"}})
 }
+
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	var large *http.MaxBytesError
@@ -116,6 +130,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	}
 	return false
 }
+
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": true, "learning_enabled": false, "fts_enabled": s.db.FTS,
 		"embeddings_enabled": s.cfg.Embeddings.Enabled, "tokenizer": s.tokenizer}
@@ -126,6 +141,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h["active_memories"] = count
+		if s.cfg.Embeddings.Enabled {
+			h["active_vectors_by_dimension"] = s.embeddingDimensions
+		}
 		h["active_requests"] = s.active.Load()
 		h["finished_requests"] = s.completed.Load()
 		h["full_scans"] = s.scans.Load()
@@ -134,6 +152,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, h)
 }
+
 func (s *Server) memory(w http.ResponseWriter, r *http.Request) {
 	m, err := s.db.Detail(r.PathValue("id"))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -146,6 +165,7 @@ func (s *Server) memory(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, m)
 }
+
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Query *string `json:"query"`
@@ -198,10 +218,16 @@ type turn struct {
 func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 	s.active.Add(1)
 	user, derived := resolve(r.Header, s.cfg.Affinity)
-	t := &turn{Server: s, r: r, identity: user, derived: derived, id: fmt.Sprintf("req_%x", randKey()), startTime: time.Now(), embedState: "unused", debug: strings.EqualFold(r.Header.Get("X-Infinitum-Debug"), "true")}
+	t := &turn{
+		Server: s, r: r, identity: user, derived: derived,
+		id: fmt.Sprintf("req_%x", randKey()), startTime: time.Now(),
+		embedState: "unused", debug: strings.EqualFold(r.Header.Get("X-Infinitum-Debug"), "true"),
+	}
 	t.engine = s.base.ForRequest(r.Context(), t.embed, func(tr recall.Trace, elapsed time.Duration) {
 		t.retrieval += elapsed
-		t.trace = tr
+		if t.rounds == 0 {
+			t.trace = tr
+		}
 		if tr.Mode == "full" {
 			s.scans.Add(1)
 		}
@@ -212,8 +238,11 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 	w.Header().Set("X-Infinitum-Request-Id", t.id)
 	return t
 }
-func randKey() (key [16]byte)    { rand.Read(key[:]); return }
+
+func randKey() (key [16]byte) { rand.Read(key[:]); return }
+
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+
 func (t *turn) end() {
 	t.active.Add(-1)
 	t.completed.Add(1)
@@ -222,6 +251,7 @@ func (t *turn) end() {
 			t.id, ms(time.Since(t.startTime)), ms(t.embedding), ms(t.retrieval), ms(t.compile), ms(t.upstream), ms(t.firstByte), t.trace.Mode, t.trace.Fallback, t.trace.Candidates, t.embedState, t.rounds, t.rejected, t.r.Context().Err() != nil)
 	}
 }
+
 func (t *turn) debugHeaders(h http.Header) {
 	if !t.debug {
 		return
@@ -250,13 +280,14 @@ func (t *turn) debugHeaders(h http.Header) {
 }
 
 func duration(sec float64) time.Duration { return time.Duration(sec * float64(time.Second)) }
+
 func (t *turn) embed(text string) []float32 {
 	cfg := t.cfg.Embeddings
 	start := time.Now()
 	t.embedState = "unavailable"
 	defer func() {
 		t.embedding += time.Since(start)
-		if t.embedState == "unavailable" {
+		if t.embedState == "unavailable" || t.embedState == "dimension-mismatch" {
 			t.embedFailures.Add(1)
 		}
 	}()
@@ -266,7 +297,7 @@ func (t *turn) embed(text string) []float32 {
 	body, _ := json.Marshal(fields{"model": cfg.Model, "input": text})
 	ctx, cancel := context.WithTimeout(t.r.Context(), duration(cfg.Timeout))
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.BaseURL, "/")+"/embeddings", strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.BaseURL, "/")+"/embeddings", bytes.NewReader(body))
 	if err != nil {
 		return []float32{}
 	}
@@ -296,6 +327,13 @@ func (t *turn) embed(text string) []float32 {
 			return []float32{}
 		}
 	}
-	t.embedState = "ok"
+	if len(t.embeddingDimensions) == 0 {
+		t.embedState = "no-model-match"
+	} else if t.embeddingDimensions[len(v)] == 0 {
+		t.embedState = "dimension-mismatch"
+		return []float32{}
+	} else {
+		t.embedState = "ok"
+	}
 	return v
 }

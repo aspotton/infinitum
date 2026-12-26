@@ -96,6 +96,7 @@ func send(s http.Handler, path, data string, headers map[string]string) *httptes
 	s.ServeHTTP(w, r)
 	return w
 }
+
 func bodyOf(r *http.Request) object {
 	var body object
 	_ = json.NewDecoder(r.Body).Decode(&body)
@@ -253,5 +254,27 @@ func TestLiveFlushAndClientDisconnect(t *testing.T) {
 	case <-stopped:
 	case <-time.After(2 * time.Second):
 		t.Fatal("no upstream cancellation")
+	}
+}
+
+func TestEmbeddingCoverage(t *testing.T) {
+	for _, model := range []string{"fixture", "new-model"} {
+		t.Run(model, func(t *testing.T) {
+			s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, `{"data":[{"embedding":[1,0,0]}]}`)
+			}, func(c *config.Config) { c.Embeddings.Enabled = true; c.Embeddings.Model = model })
+			status := send(s, "/status", "", nil)
+			search := send(s, "/memory/search", `{"query":"reports"}`, map[string]string{"X-Infinitum-Debug": "true"})
+			want := "no-model-match"
+			if model == "fixture" {
+				want = "dimension-mismatch"
+				if !strings.Contains(status.Body.String(), `"active_vectors_by_dimension":{"2":1}`) {
+					t.Fatal(status.Body)
+				}
+			}
+			if search.Header().Get("X-Infinitum-Embedding") != want || !strings.Contains(search.Body.String(), "m1") {
+				t.Fatal(search)
+			}
+		})
 	}
 }

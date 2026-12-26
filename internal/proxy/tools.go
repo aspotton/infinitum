@@ -30,6 +30,7 @@ func raw(v any) json.RawMessage {
 	}
 	return data
 }
+
 func read[T any](data json.RawMessage) T { var v T; _ = json.Unmarshal(data, &v); return v }
 
 func (t *turn) configureTools(tools json.RawMessage, enabled bool) {
@@ -48,6 +49,7 @@ func (t *turn) configureTools(tools json.RawMessage, enabled bool) {
 		}
 	}
 }
+
 func (t *turn) private(name string) bool {
 	return t.guard && !t.client[name] && strings.HasPrefix(strings.ToLower(name), "infinitum_")
 }
@@ -109,7 +111,8 @@ func (t *turn) execute(name, args string) string {
 	for _, hit := range result.Hits {
 		m := hit.Memory
 		item := fields{"id": m.ID, "memory_type": m.Type, "topic": m.Topic, "status": m.Status, "score": math.RoundToEven(hit.Score*1000) / 1000, "content": m.Content}
-		payload["results"] = append(items, item)
+		next := append(items, item)
+		payload["results"] = next
 		if utf8.RuneCount(raw(payload)) > maxToolChars {
 			payload["truncated"] = true
 			payload["results"] = items
@@ -119,7 +122,7 @@ func (t *turn) execute(name, args string) string {
 			}
 			break
 		}
-		items = payload["results"].([]fields)
+		items = next
 	}
 	return string(raw(payload))
 }

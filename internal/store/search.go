@@ -48,6 +48,26 @@ func (s *Snapshot) ActiveCount() (int, error) {
 	return n, err
 }
 
+// ActiveEmbeddingDimensions checks coverage without reading any vector bytes.
+func (s *Snapshot) ActiveEmbeddingDimensions(model string) (map[int]int, error) {
+	rows, err := s.db.Query(`SELECT e.dim,count(*) FROM memory_embeddings e
+        JOIN memories m ON m.id=e.memory_id WHERE e.model=? AND m.status='active'
+        GROUP BY e.dim`, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	dims := map[int]int{}
+	for rows.Next() {
+		var dim, n int
+		if err := rows.Scan(&dim, &n); err != nil {
+			return nil, err
+		}
+		dims[dim] = n
+	}
+	return dims, rows.Err()
+}
+
 func (s *Snapshot) Vectors(model string) (map[string][]float32, error) {
 	out := map[string][]float32{}
 	err := s.eachVector(func(id, m string, _ []byte, v []float32) {
@@ -92,33 +112,33 @@ func (s *Snapshot) Shortlist(terms []string, norm string, limit int) (map[string
 		return nil, "fts-unavailable", nil
 	}
 	type arm struct {
+		name   string
 		sql    string
 		params []any
 	}
 	arms := []arm{}
 	if q := match(terms); q != "" {
-		arms = append(arms, arm{`SELECT m.id FROM memories m JOIN memories_fts f ON f.memory_id=m.id
+		arms = append(arms, arm{"fts", `SELECT m.id FROM memories m JOIN memories_fts f ON f.memory_id=m.id
             WHERE memories_fts MATCH ? AND m.status='active' LIMIT ?`, []any{q, limit}})
 	}
-	arms = append(arms, arm{`SELECT id FROM memories WHERE status='active'
+	arms = append(arms, arm{"authority", `SELECT id FROM memories WHERE status='active'
         AND memory_type IN ('decision','goal') AND importance>=0.85 LIMIT ?`, []any{limit}})
 	for _, column := range []string{"content", "topic"} {
 		expr := column
 		for _, ch := range []int{9, 10, 11, 12, 13, 32} {
 			expr = fmt.Sprintf("replace(%s,char(%d),'')", expr, ch)
 		}
-		arms = append(arms, arm{fmt.Sprintf(`SELECT id FROM memories WHERE status='active'
+		arms = append(arms, arm{column + "-length", fmt.Sprintf(`SELECT id FROM memories WHERE status='active'
            AND (length(%s)<=4*length(?) OR length(%s)>8192) LIMIT ?`, expr, column), []any{norm, limit}})
 	}
 	seen := map[string]bool{}
-	for i, a := range arms {
+	for _, a := range arms {
 		ids, err := s.strings(a.sql, a.params...)
 		if err != nil {
 			return nil, "arm-error", err
 		}
 		if len(ids) >= limit {
-			names := [...]string{"fts", "authority", "content-length", "topic-length"}
-			return nil, "saturated-" + names[len(names)-len(arms)+i], nil
+			return nil, "saturated-" + a.name, nil
 		}
 		for _, id := range ids {
 			seen[id] = true
