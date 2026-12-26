@@ -43,6 +43,8 @@ func fixture(t *testing.T) *store.Snapshot {
     CREATE TABLE memory_observations(id,memory_id,observed_at,session_id,evidence_type,evidence_weight,confidence,fingerprint,metadata_json);
     CREATE TABLE memory_observation_sources(observation_id,event_id);
     CREATE TABLE events(id,user_id,project_id,cwd,content_blob);
+    INSERT INTO events VALUES ('s1','alice','engineering',null,null),('s2',null,null,'/repo',null);
+    INSERT INTO memory_sources VALUES ('m1','s2'),('m1','s1');
     CREATE TABLE topics(topic,summary,memory_count,updated_at);
     CREATE TABLE memory_embeddings(memory_id,model,dim,vector);
     INSERT INTO memory_embeddings VALUES('m1','fixture',2,X'0000803F00000000');
@@ -277,4 +279,40 @@ func TestEmbeddingCoverage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The provenance is shared, while a match against that provenance is per request.
+func TestScanCacheConcurrentAffinity(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") }, nil)
+	cases := []struct {
+		headers map[string]string
+		want    [3]float64
+	}{
+		{nil, [3]float64{}},
+		{map[string]string{"X-Infinitum-User-ID": "alice"}, [3]float64{1, 0, 0}},
+		{map[string]string{"X-Infinitum-User-ID": "bob", "X-Infinitum-Project-ID": "engineering"}, [3]float64{0, 1, 0}},
+		{map[string]string{"X-Infinitum-User-ID": "alice", "X-Infinitum-Project-ID": "engineering", "X-Infinitum-CWD": "/repo"}, [3]float64{1, 1, 1}},
+	}
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			tc := cases[i%len(cases)]
+			w := send(s, "/memory/search", `{"query":"reports"}`, tc.headers)
+			var hits []struct {
+				User    float64      `json:"user_affinity_score"`
+				Project float64      `json:"project_affinity_score"`
+				CWD     float64      `json:"cwd_affinity_score"`
+				Memory  store.Memory `json:"memory"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &hits); err != nil || len(hits) != 1 {
+				t.Errorf("bad response %s", w.Body)
+				return
+			}
+			h := hits[0]
+			if [3]float64{h.User, h.Project, h.CWD} != tc.want || strings.Join(h.Memory.Sources, ",") != "s1,s2" {
+				t.Errorf("affinity or provenance changed for %v: %v", tc.headers, h)
+			}
+		})
+	}
+	wg.Wait()
 }

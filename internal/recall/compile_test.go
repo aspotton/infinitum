@@ -54,12 +54,13 @@ func TestTemporalEdges(t *testing.T) {
 func TestNoAffinityEligibility(t *testing.T) {
 	m := store.Memory{ID: "a", Content: "xyz", Topic: "zzz", Updated: "2026-01-01", Confidence: 1, Importance: 1}
 	e := Engine{cfg: config.Defaults(), now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	c := store.Candidate{Memory: m, Project: true, User: true, CWD: true, Evidence: 1}
-	if _, ok, err := e.score(c, analyze("alpha"), nil, false, 1); err != nil || ok {
+	c := store.Candidate{Memory: m, Origins: []store.Context{{Project: "p", User: "u", CWD: "d"}}, Evidence: 1}
+	scorer := newScorer(analyze("alpha"), c.Origins[0], nil)
+	if _, ok, err := e.score(c, scorer, nil, false, 1); err != nil || ok {
 		t.Fatalf("unsupported memory passed relevance: %v", err)
 	}
 	c.Memory.Type = "goal"
-	if _, ok, err := e.score(c, analyze("alpha"), nil, false, 1); err != nil || !ok {
+	if _, ok, err := e.score(c, scorer, nil, false, 1); err != nil || !ok {
 		t.Fatalf("authority failed: %v", err)
 	}
 }

@@ -263,7 +263,11 @@ async def scale(binary, tmp):
         # The first query admits just one short row. The second saturates
         # the phrase/window arm. m00000 falls beyond the capped full scan.
         batch = [dict(op="search", query="needle"), dict(op="search", query="needle " + "y" * 20)]
+        # Query a rare row again after priming the full-scan cache. At
+        # 5,001 actives the cached window does not contain that row.
+        batch.append(batch[0])
         stats, replies = await compare(binary, path, batch, label=f"scale/{size}")
+        require(replies[0] == replies[2], "a warm full scan changed the selective result")
         totals.update(stats)
         require(
             replies[0]["trace"]["mode"] == ("full" if size == 500 else "candidates"),

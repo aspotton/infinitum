@@ -23,6 +23,7 @@ type Engine struct {
 	vectors     map[string][]float32
 	tokens      counter
 	sessions    *sessionCache
+	cache       *scanCache
 	loadVectors func() (map[string][]float32, error)
 	ctx         context.Context
 	embed       func(string) []float32
@@ -137,7 +138,7 @@ func cosine[T float32 | float64](a, b []float32) float64 {
 
 func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, error) {
 	tr := Trace{Mode: "full"}
-	count, err := e.db.ActiveCount()
+	count, err := e.cache.count()
 	if err != nil {
 		return nil, tr, err
 	}
@@ -229,7 +230,7 @@ func (e *Engine) Search(q Query) (Result, error) {
 	if err != nil {
 		return out, err
 	}
-	rows, err := e.db.Candidates(ids, q.Context, cfg.Weights.Evidence != 0)
+	rows, index, err := e.candidates(ids)
 	if err != nil {
 		return out, err
 	}
@@ -243,6 +244,7 @@ func (e *Engine) Search(q Query) (Result, error) {
 	if err != nil {
 		return out, err
 	}
+	scorer := newScorer(f, q.Context, index)
 	for _, c := range rows {
 		if err := e.ctx.Err(); err != nil {
 			return out, err
@@ -251,7 +253,7 @@ func (e *Engine) Search(q Query) (Result, error) {
 		if !ok {
 			continue
 		}
-		hit, ok, err := e.score(c, f, q.Vector, bonus[c.Memory.ID], factor)
+		hit, ok, err := e.score(c, scorer, q.Vector, bonus[c.Memory.ID], factor)
 		if err != nil {
 			return out, err
 		}
@@ -268,18 +270,23 @@ func (e *Engine) Search(q Query) (Result, error) {
 		}
 		return strings.Compare(a.Memory.ID, b.Memory.ID)
 	})
-	out.Hits = out.Hits[:min(q.Limit, len(out.Hits))]
+	out.Hits = slices.Clip(out.Hits[:min(q.Limit, len(out.Hits))])
+	if index != nil {
+		for i := range out.Hits {
+			out.Hits[i].Memory = out.Hits[i].Memory.Clone()
+		}
+	}
 	return out, nil
 }
 
-func (e *Engine) score(c store.Candidate, query features, vector []float32, fts bool, factor float64) (Hit, bool, error) {
+func (e *Engine) score(c store.Candidate, scorer *queryScorer, vector []float32, fts bool, factor float64) (Hit, bool, error) {
 	m, cfg, w := c.Memory, e.cfg, e.cfg.Weights
 	h := Hit{Memory: m, Evidence: c.Evidence, Fresh: 1}
-	h.Lexical = query.similarity(analyze(m.Content))
+	h.Lexical = scorer.content(m)
 	if fts {
 		h.Lexical = min(1, h.Lexical+.15)
 	}
-	h.Topic = query.similarity(analyze(m.Topic))
+	h.Topic = scorer.topic(m.Topic)
 	h.Semantic = cosine[float32](vector, e.vectors[m.ID])
 	authority := (m.Type == "goal" || m.Type == "decision") && m.Importance >= .85
 	if !authority && max(h.Semantic, h.Lexical, h.Topic) < cfg.Memory.Relevance {
@@ -303,14 +310,19 @@ func (e *Engine) score(c store.Candidate, query features, vector []float32, fts 
 	if base < cfg.Memory.Minimum {
 		return h, false, nil
 	}
-	if c.User {
-		h.User = 1
-	}
-	if c.Project {
-		h.Project = 1
-	}
-	if c.CWD {
-		h.CWD = 1
+	ctx := scorer.ctx
+	if ctx != (store.Context{}) {
+		for _, src := range c.Origins {
+			if ctx.User != "" && src.User == ctx.User {
+				h.User = 1
+			}
+			if ctx.Project != "" && src.Project == ctx.Project {
+				h.Project = 1
+			}
+			if ctx.CWD != "" && src.CWD == ctx.CWD {
+				h.CWD = 1
+			}
+		}
 	}
 	h.Bonus = h.User*cfg.Affinity.User + h.Project*cfg.Affinity.Project + h.CWD*cfg.Affinity.CWD
 	h.Score = min(1, (base+h.Bonus)*factor)

@@ -130,3 +130,17 @@ func TestEventCodec(t *testing.T) {
 		}
 	}
 }
+
+func TestCachedMemoryClone(t *testing.T) {
+	date := "2026-12-26"
+	m := Memory{Sources: []string{"event"}, Metadata: []byte("{}"), Accessed: &date, From: &date, Until: &date, Observed: &date, SupersededBy: &date}
+	copy := m.Clone()
+	copy.Sources[0] = "replaced"
+	copy.Metadata[0] = '!'
+	for _, v := range []*string{copy.Accessed, copy.From, copy.Until, copy.Observed, copy.SupersededBy} {
+		*v = "replaced"
+	}
+	if m.Sources[0] != "event" || string(m.Metadata) != "{}" || date != "2026-12-26" {
+		t.Fatal("memory alias escaped cache")
+	}
+}

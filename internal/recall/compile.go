@@ -86,6 +86,7 @@ func New(db *store.Snapshot, cfg config.Config, now time.Time, tokenizer string)
 	var mu sync.Mutex
 	safeCount := func(text string) (int, error) { mu.Lock(); defer mu.Unlock(); return count(text) }
 	return &Engine{db: db, cfg: cfg, now: now, tokens: safeCount, ctx: context.Background(), sessions: &sessionCache{},
+		cache:       &scanCache{count: sync.OnceValues(db.ActiveCount)},
 		loadVectors: sync.OnceValues(func() (map[string][]float32, error) { return db.ActiveVectors(cfg.Embeddings.Model) }),
 	}, nil
 }

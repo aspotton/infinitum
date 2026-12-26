@@ -15,9 +15,9 @@ type Context struct {
 }
 
 type Candidate struct {
-	Memory             Memory
-	Evidence           float64
-	User, Project, CWD bool
+	Memory   Memory
+	Evidence float64
+	Origins  []Context
 }
 
 type Topic struct {
@@ -170,7 +170,7 @@ func placeholders(n int) string { return strings.TrimSuffix(strings.Repeat("?,",
 
 // Candidates takes nil for the capped reference scan. An empty non-nil
 // shortlist must not accidentally turn into a full table read.
-func (s *Snapshot) Candidates(ids []string, ctx Context, evidence bool) ([]Candidate, error) {
+func (s *Snapshot) Candidates(ids []string, evidence bool) ([]Candidate, error) {
 	var result []Candidate
 	read := func(where string, args ...any) error {
 		rows, err := s.db.Query(memorySelect+"WHERE status='active' "+where, args...)
@@ -203,14 +203,14 @@ func (s *Snapshot) Candidates(ids []string, ctx Context, evidence bool) ([]Candi
 		}
 	}
 	for chunk := range slices.Chunk(result, 500) {
-		if err := s.loadSignals(chunk, ctx, evidence); err != nil {
+		if err := s.loadSignals(chunk, evidence); err != nil {
 			return nil, err
 		}
 	}
 	return result, nil
 }
 
-func (s *Snapshot) loadSignals(batch []Candidate, ctx Context, evidence bool) error {
+func (s *Snapshot) loadSignals(batch []Candidate, evidence bool) error {
 	indexed := map[string]*Candidate{}
 	args := make([]any, len(batch))
 	for i := range batch {
@@ -219,7 +219,7 @@ func (s *Snapshot) loadSignals(batch []Candidate, ctx Context, evidence bool) er
 		args[i] = id
 	}
 	filter := " WHERE memory_id IN (" + placeholders(len(args)) + ") "
-	rows, err := s.db.Query(`SELECT memory_id,event_id,e.user_id,e.project_id,e.cwd
+	rows, err := s.db.Query(`SELECT memory_id,event_id,coalesce(e.user_id,''),coalesce(e.project_id,''),coalesce(e.cwd,'')
         FROM memory_sources ms JOIN events e ON e.id=ms.event_id`+filter+"ORDER BY event_id", args...)
 	if err != nil {
 		return err
@@ -227,15 +227,15 @@ func (s *Snapshot) loadSignals(batch []Candidate, ctx Context, evidence bool) er
 	defer rows.Close()
 	for rows.Next() {
 		var id, src string
-		var user, project, cwd *string
-		if err = rows.Scan(&id, &src, &user, &project, &cwd); err != nil {
+		var origin Context
+		if err = rows.Scan(&id, &src, &origin.User, &origin.Project, &origin.CWD); err != nil {
 			return err
 		}
 		c := indexed[id]
 		c.Memory.Sources = append(c.Memory.Sources, src)
-		c.User = c.User || (ctx.User != "" && user != nil && *user == ctx.User)
-		c.Project = c.Project || (ctx.Project != "" && project != nil && *project == ctx.Project)
-		c.CWD = c.CWD || (ctx.CWD != "" && cwd != nil && *cwd == ctx.CWD)
+		if origin != (Context{}) {
+			c.Origins = append(c.Origins, origin)
+		}
 	}
 	if err = rows.Err(); err != nil || !evidence {
 		return err
@@ -257,4 +257,17 @@ func (s *Snapshot) loadSignals(batch []Candidate, ctx Context, evidence bool) er
 		indexed[id].Evidence = min(1, math.Log1p(raw)/math.Log1p(8))
 	}
 	return ledger.Err()
+}
+
+// Clone separates returned memory details from the immutable scan cache.
+func (m Memory) Clone() Memory {
+	m.Sources = slices.Clone(m.Sources)
+	m.Metadata = slices.Clone(m.Metadata)
+	for _, field := range []**string{&m.Accessed, &m.SupersededBy, &m.From, &m.Until, &m.Observed} {
+		if *field != nil {
+			value := **field
+			*field = &value
+		}
+	}
+	return m
 }
