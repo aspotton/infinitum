@@ -316,3 +316,16 @@ func TestScanCacheConcurrentAffinity(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestScanCacheDebug(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") }, nil)
+	for _, tc := range []struct{ term, cache string }{{"reports", "built"}, {"database", "hit"}, {"reports", "hit"}} {
+		w := send(s, "/memory/search", fmt.Sprintf(`{"query":%q}`, tc.term), map[string]string{"X-Infinitum-Debug": "true"})
+		if w.Code != 200 || w.Header().Get("X-Infinitum-Scan-Cache") != tc.cache || w.Header().Get("X-Infinitum-Retrieval") != "full" {
+			t.Fatal(w.Header(), w.Body)
+		}
+	}
+	if w := send(s, "/memory/search", `{"query":"reports"}`, nil); w.Header().Get("X-Infinitum-Scan-Cache") != "" {
+		t.Fatal("unexpected debug header")
+	}
+}

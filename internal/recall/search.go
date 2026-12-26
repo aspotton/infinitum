@@ -69,6 +69,8 @@ type Hit struct {
 }
 
 type Trace struct {
+	// Cache is a process-local timing diagnostic. Keep offline replay deterministic.
+	Cache      string `json:"-"`
 	Mode       string `json:"mode"`
 	Fallback   string `json:"fallback,omitempty"`
 	Capped     bool   `json:"scan_cap_reached,omitempty"`
@@ -234,7 +236,7 @@ func (e *Engine) Search(q Query) (Result, error) {
 	if err != nil {
 		return out, err
 	}
-	rows, index, err := e.candidates(ids)
+	rows, index, err := e.candidates(ids, &tr)
 	if err != nil {
 		return out, err
 	}

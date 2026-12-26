@@ -28,8 +28,9 @@ type scanIndex struct {
 // Anything beyond this budget uses the same scorer without retaining features.
 const maxIndexedText = 2 << 20
 
-func (e *Engine) candidates(ids []string) ([]store.Candidate, *scanIndex, error) {
+func (e *Engine) candidates(ids []string, tr *Trace) ([]store.Candidate, *scanIndex, error) {
 	cache := e.cache
+	tr.Cache = "hit"
 	evidence := e.cfg.Weights.Evidence != 0
 	if ids != nil {
 		if index := cache.ready.Load(); index != nil && index.byID != nil {
@@ -41,6 +42,7 @@ func (e *Engine) candidates(ids []string) ([]store.Candidate, *scanIndex, error)
 			}
 			return rows, index, nil
 		}
+		tr.Cache = "bypass"
 		rows, err := e.db.Candidates(ids, evidence)
 		return rows, nil, err
 	}
@@ -87,6 +89,7 @@ func (e *Engine) candidates(ids []string) ([]store.Candidate, *scanIndex, error)
 			remaining -= len(m.Content)
 		}
 	}
+	tr.Cache = "built"
 	cache.ready.Store(index)
 	return rows, index, nil
 }

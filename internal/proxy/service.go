@@ -247,8 +247,8 @@ func (t *turn) end() {
 	t.active.Add(-1)
 	t.completed.Add(1)
 	if t.timings {
-		log.Printf("id=%s total_ms=%.2f embedding_ms=%.2f retrieval_ms=%.2f compile_ms=%.2f upstream_ms=%.2f upstream_headers_ms=%.2f mode=%s fallback=%s candidates=%d embedding=%s tool_rounds=%d rejected=%d canceled=%t",
-			t.id, ms(time.Since(t.startTime)), ms(t.embedding), ms(t.retrieval), ms(t.compile), ms(t.upstream), ms(t.firstByte), t.trace.Mode, t.trace.Fallback, t.trace.Candidates, t.embedState, t.rounds, t.rejected, t.r.Context().Err() != nil)
+		log.Printf("id=%s total_ms=%.2f embedding_ms=%.2f retrieval_ms=%.2f compile_ms=%.2f upstream_ms=%.2f upstream_headers_ms=%.2f mode=%s fallback=%s candidates=%d scan_cache=%s embedding=%s tool_rounds=%d rejected=%d canceled=%t",
+			t.id, ms(time.Since(t.startTime)), ms(t.embedding), ms(t.retrieval), ms(t.compile), ms(t.upstream), ms(t.firstByte), t.trace.Mode, t.trace.Fallback, t.trace.Candidates, t.trace.Cache, t.embedState, t.rounds, t.rejected, t.r.Context().Err() != nil)
 	}
 }
 
@@ -261,6 +261,9 @@ func (t *turn) debugHeaders(h http.Header) {
 	h.Set("X-Infinitum-Retrieval", t.trace.Mode)
 	h.Set("X-Infinitum-Candidates", strconv.Itoa(t.trace.Candidates))
 	h.Set("X-Infinitum-Project-Derived-From-Cwd", strconv.FormatBool(t.derived))
+	if t.trace.Cache != "" {
+		h.Set("X-Infinitum-Scan-Cache", t.trace.Cache)
+	}
 	if t.trace.Fallback != "" {
 		h.Set("X-Infinitum-Fallback", t.trace.Fallback)
 	}
