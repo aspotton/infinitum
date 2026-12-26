@@ -18,6 +18,7 @@ type scanCache struct {
 
 type scanIndex struct {
 	rows    []store.Candidate
+	filters *store.ScanFilters
 	byID    map[string]int
 	content map[string]features
 	topics  map[string]features
@@ -64,8 +65,9 @@ func (e *Engine) candidates(ids []string) ([]store.Candidate, *scanIndex, error)
 	}
 	index := &scanIndex{rows: rows, content: make(map[string]features), topics: make(map[string]features)}
 	// A capped scan cannot answer a later selective query outside its window.
-	if len(rows) == n {
+	if len(rows) == n && n > e.cfg.Memory.Threshold && e.cfg.Memory.Relevance >= .08 && e.db.FTS {
 		index.byID = make(map[string]int, n)
+		index.filters = store.NewScanFilters(rows)
 	}
 	remaining := maxIndexedText
 	for i, c := range rows {

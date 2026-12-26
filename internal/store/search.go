@@ -123,7 +123,7 @@ func (s *Snapshot) FTSBonus(query string, limit int) (map[string]bool, error) {
 // Shortlist implements the four SQL arms of build_retrieval_candidates.
 // A saturated arm is different from a valid empty result. In either case
 // preserve the distinction for the caller adding the semantic arm.
-func (s *Snapshot) Shortlist(terms []string, norm string, limit int) (map[string]bool, string, error) {
+func (s *Snapshot) Shortlist(terms []string, norm string, limit int, cached *ScanFilters) (map[string]bool, string, error) {
 	if !s.FTS {
 		return nil, "fts-unavailable", nil
 	}
@@ -149,11 +149,19 @@ func (s *Snapshot) Shortlist(terms []string, norm string, limit int) (map[string
 	}
 	seen := map[string]bool{}
 	for _, a := range arms {
-		ids, err := s.strings(a.sql, a.params...)
-		if err != nil {
-			return nil, "arm-error", err
+		var ids []string
+		var saturated bool
+		if cached != nil && a.name != "fts" {
+			ids, saturated = cached.match(a.name, norm, limit)
+		} else {
+			var err error
+			ids, err = s.strings(a.sql, a.params...)
+			if err != nil {
+				return nil, "arm-error", err
+			}
+			saturated = len(ids) >= limit
 		}
-		if len(ids) >= limit {
+		if saturated {
 			return nil, "saturated-" + a.name, nil
 		}
 		for _, id := range ids {

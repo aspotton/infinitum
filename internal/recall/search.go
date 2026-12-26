@@ -151,7 +151,11 @@ func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, err
 	for _, part := range strings.Fields(strings.ReplaceAll(q.Query, `"`, " ")) {
 		terms[part] = true
 	}
-	ids, reason, err := e.db.Shortlist(slices.Sorted(maps.Keys(terms)), string(f.normalized), ceiling)
+	var filters *store.ScanFilters
+	if index := e.cache.ready.Load(); index != nil {
+		filters = index.filters
+	}
+	ids, reason, err := e.db.Shortlist(slices.Sorted(maps.Keys(terms)), string(f.normalized), ceiling, filters)
 	if err != nil || reason != "" {
 		tr.Fallback = reason
 		return nil, tr, nil
