@@ -51,6 +51,28 @@ curl -sS -iN "$base/v1/chat/completions" \
 3. Try your usual project, user and session headers in one client. Session pinning stays in memory for up to 64 sessions and resets on restart. Test a follow-up question, a client tool and cancellation. Private memory tool calls are handled inside Go. With the guard enabled, use a single completion per request. Go permits four tool rounds before requesting a final answer.
 4. Check `/status` again for full scans, fallbacks and embedding failures. Compare cold and repeated requests. An embedding status of `ok` means a usable vector with matching dimensions was returned. It does not guarantee a semantic hit. `unavailable`, `no-model-match` or `dimension-mismatch` can still yield lexical matches.
 
+## Measure independent retrieval
+
+To compare the first search with five further searches per prompt, start the proxy and run this optional Python 3 helper from the repository root or the extracted Linux archive.
+
+```sh
+python3 parity/scan_bench.py 'Which database do reports use?' 'Report storage'
+```
+
+The helper calls the local read-only `/memory/search` endpoint on port 8789. Use `--port` for a different port or `--rounds` to change the repeat count. Queries may go to the configured embedding provider. No chat completions are sent. The report prints timings, result counts and whether ordered IDs stayed consistent for each prompt. A stable list can still be empty. Test answer quality separately.
+
+The first full scan prepares the snapshot's memory records, sources and text for reuse. Read `X-Infinitum-Scan-Cache` on debug requests or `scan_cache` in timing logs.
+
+| Value | Meaning |
+| --- | --- |
+| `built` | This request paid the one-time cost of preparing the scan. |
+| `hit` | This search reused the snapshot records and scored the current query. |
+| `bypass` | A selective search fetched its own candidates directly from SQLite. |
+
+A warm full scan still reports `full` and its original fallback reason. The cache retains records, source associations and up to 2 MiB of input text expanded into search indexes. Process memory includes the records and derived data structures, so it can exceed that input budget. Additional text is analyzed on demand. Query embeddings, topic scores, freshness and project or user matches remain specific to each independent search. A chat turn in `session` mode can skip retrieval altogether.
+
+Only embeddings for active memories with the configured model participate in candidate selection. This can avoid a fallback that inactive matches formerly triggered. Beyond 5,000 active memories, a selective search can reach rows outside the capped scan. Only a complete scan can supply the indexes for later selective requests. Restart the proxy to discard all cached data.
+
 ## Interpret timings and stop
 
 `--timings` logs request IDs, milliseconds and retrieval diagnostics without logging prompts or memory text. `embedding_ms` measures the embedding call, `retrieval_ms` measures local search and `compile_ms` measures the remaining context preparation work. `upstream_headers_ms` measures the first upstream response headers. `upstream_ms` includes reading responses and forwarding to the client, which can include backpressure. Use the final log line for aggregate times across tool rounds. Debug headers describe the state when headers are sent. Streaming tool counters can follow the final sentinel as SSE comments.
