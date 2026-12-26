@@ -159,11 +159,11 @@ func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, err
 		for id, vec := range e.vectors {
 			if cosine[float64](q.Vector, vec) >= m.Relevance-1e-9 {
 				ids[id] = true
+				if len(ids) > ceiling {
+					tr.Fallback = "union-exceeds-ceiling"
+					return nil, tr, nil
+				}
 			}
-		}
-		if len(ids) > ceiling {
-			tr.Fallback = "union-exceeds-ceiling"
-			return nil, tr, nil
 		}
 	}
 	tr.Mode = "candidates"

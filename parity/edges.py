@@ -311,6 +311,24 @@ async def vectors(binary, tmp):
         results[1]["trace"].get("fallback") == "union-exceeds-ceiling", "semantic fallback missing"
     )
     require(results[0]["hits"][:100] == results[1]["hits"], "fallback changed semantic order")
+
+    # Keep 501 actives but only 500 active vectors above the floor. Python
+    # includes the archived vector in its union and falls back. Go can stay
+    # selective here, with identical ranked results on the same snapshot.
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE memories SET status='archived' WHERE id='m0500'")
+        conn.execute("DELETE FROM memories_fts WHERE memory_id='m0500'")
+        conn.execute(
+            "INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at) "
+            "VALUES('unrelated','fact',?,?,?,?)",
+            ("topic" * 12, "content" * 10, ts, ts),
+        )
+        conn.execute("INSERT INTO memories_fts SELECT id,content,topic FROM memories WHERE id='unrelated'")
+        conn.commit()
+    extra, results = await compare(binary, path, batch[1:], cfg, label="active-vectors")
+    trace = results[0]["trace"]
+    require(trace["mode"] == "candidates" and trace["candidates"] == 500, "inactive vector counted")
+    stats.update(extra)
     return stats
 
 

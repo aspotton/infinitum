@@ -68,14 +68,30 @@ func (s *Snapshot) ActiveEmbeddingDimensions(model string) (map[int]int, error) 
 	return dims, rows.Err()
 }
 
-func (s *Snapshot) Vectors(model string) (map[string][]float32, error) {
-	out := map[string][]float32{}
-	err := s.eachVector(func(id, m string, _ []byte, v []float32) {
-		if m == model {
-			out[id] = v
+// Only active rows can contribute to the retrieval union. Inspect still
+// checks every vector in the evidence store, including inactive memories.
+func (s *Snapshot) ActiveVectors(model string) (map[string][]float32, error) {
+	rows, err := s.db.Query(`SELECT e.memory_id,e.dim,e.vector FROM memory_embeddings e
+        JOIN memories m ON m.id=e.memory_id WHERE e.model=? AND m.status='active'`, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string][]float32)
+	for rows.Next() {
+		var id string
+		var dim int
+		var raw []byte
+		if err := rows.Scan(&id, &dim, &raw); err != nil {
+			return nil, err
 		}
-	})
-	return out, err
+		v, err := decodeVector(raw, dim)
+		if err != nil {
+			return nil, fmt.Errorf("memory %s: %w", id, err)
+		}
+		out[id] = v
+	}
+	return out, rows.Err()
 }
 
 func match(terms []string) string {
