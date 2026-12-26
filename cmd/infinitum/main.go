@@ -22,7 +22,7 @@ import (
 )
 
 const usage = `Infinitum • Go snapshot tools and read-only proxy
-  infinitum serve --snapshot FILE [--config YAML] [--listen 127.0.0.1:8789] [--timings]
+  infinitum serve (--source FILE | --snapshot FILE) [--config YAML] [--listen 127.0.0.1:8789] [--timings]
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]

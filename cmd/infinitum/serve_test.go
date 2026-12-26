@@ -1,0 +1,95 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestServeRequiresOneInput(t *testing.T) {
+	for _, args := range [][]string{nil, {"--source", "a", "--snapshot", "b"}} {
+		if err := serve(t.Context(), args, io.Discard); err == nil {
+			t.Fatal("accepted ambiguous or missing database")
+		}
+	}
+}
+
+func TestTrialUsesPrivateSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("INFINITUM_CONFIG", "")
+	file := filepath.Join(dir, "live.db")
+	db, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`
+    PRAGMA journal_mode=WAL;
+    PRAGMA wal_autocheckpoint=0;
+    CREATE TABLE memories(valid_until TEXT,status TEXT);
+    CREATE TABLE events(content_blob BLOB);
+    CREATE TABLE memory_observations(session_id TEXT);
+    INSERT INTO memories(status) VALUES ('active');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file + "-wal"); err != nil {
+		t.Fatal(err)
+	}
+	logs, w := io.Pipe()
+	defer logs.Close()
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, []string{"--source", file, "--listen", "127.0.0.1:0"}, w)
+		w.Close()
+	}()
+	var addr string
+	scanner := bufio.NewScanner(logs)
+	for scanner.Scan() {
+		if strings.Contains(scanner.Text(), "listening on ") {
+			addr = strings.Fields(scanner.Text())[4]
+			break
+		}
+	}
+	if addr == "" {
+		t.Fatal("failed to serve", <-done)
+	}
+	if _, err := db.Exec("INSERT INTO memories(status) VALUES ('active')"); err != nil {
+		t.Fatal(err)
+	}
+	client := http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var state struct {
+		Active   int  `json:"active_memories"`
+		ReadOnly bool `json:"read_only"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&state); err != nil || state.Active != 1 || !state.ReadOnly {
+		t.Fatal(state, err)
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "infinitum-serve-*")); len(files) > 0 {
+		t.Fatalf("leftovers %v", files)
+	}
+	var n int
+	if err := db.QueryRow("SELECT count(*) FROM memories").Scan(&n); err != nil || n != 2 {
+		t.Fatal("source changed", n, err)
+	}
+}
