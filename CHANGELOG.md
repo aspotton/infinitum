@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added a [read-only Go HTTP trial](docs/GO_HTTP.md) for model listing, memory lookup, chat completions, streaming, private memory tools and live query embeddings. The proxy serves an isolated SQLite backup and leaves learning and durable writes to Python.
+- Added timing, embedding coverage and scan fallback diagnostics, HTTP comparisons against Python and concurrent request checks under the Go race detector.
 - Added an offline Go comparison tool for SQLite snapshots, retrieval, context compilation and first-round chat requests. The Python service and release images remain unchanged. See [the migration guide](docs/GO_PORT.md).
 
 ## 0.7.0

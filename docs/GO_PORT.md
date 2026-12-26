@@ -1,6 +1,6 @@
-# Infinitum Go port • read-only milestone
+# Infinitum Go port • read-only proxy and offline comparisons
 
-The existing Python service remains the only writer and the Docker release path is unchanged. The Go binary can copy a live SQLite database, inspect the resulting standalone backup, retrieve evidence and memories, compile a context block, and prepare the first chat request. It makes no HTTP requests and starts no server or worker. Use a separate filename for the comparison binary if the Python CLI is on your PATH.
+The existing Python service remains the only writer and the Docker release path is unchanged. The Go binary can copy a live SQLite database, inspect the resulting standalone backup, retrieve evidence and memories, compile a context block, and prepare the first chat request. The [side-by-side trial](GO_HTTP.md) uses `serve` to forward live requests from a test client and retrieve from a private snapshot. Only `serve` contacts model endpoints. Use a separate filename for the comparison binary if the Python CLI is on your PATH.
 
 ## Build and test
 
@@ -10,8 +10,8 @@ From the repository root with Go 1.26 or later, Python 3.12, uv and Make install
 make go-build
 build/infinitum --help
 uv sync --frozen --extra dev --extra tokenizer
-.venv/bin/python -m pytest -q
-make go-check PYTHON=.venv/bin/python
+.venv/bin/python3 -m pytest -q
+make go-check PYTHON=.venv/bin/python3
 ```
 
 `make go-linux` cross-compiles single-file binaries for `build/linux-amd64/infinitum` and `build/linux-arm64/infinitum` with CGO disabled. The binaries include SQLite, XZ and the optional cl100k_base vocabulary. No Python installation is needed to run them. Dependency installation and the Python tokenizer's first vocabulary load may need network access. All model traffic in the test suite is scripted locally.
@@ -31,7 +31,7 @@ cat > "$work/input.jsonl" <<'JSON'
 JSON
 build/infinitum replay --snapshot "$work/check.db" --config config.example.yaml \
   --now 2026-12-24T18:00:00Z < "$work/input.jsonl"
-.venv/bin/python -m parity.compare --binary build/infinitum --snapshot "$work/check.db" \
+.venv/bin/python3 -m parity.compare --binary build/infinitum --snapshot "$work/check.db" \
   --input "$work/input.jsonl" --config config.example.yaml --now 2026-12-24T18:00:00Z
 ```
 
@@ -55,7 +55,7 @@ One JSON object per input line produces one JSON result. Any bad operation, miss
 
 `replay` reads the retrieval-related subset of the existing YAML from `--config` or `INFINITUM_CONFIG`. An explicit `--snapshot` is always required. No connection is made to endpoints in the YAML. With `embeddings.enabled` set, supply the recorded query embedding as `vector` on each search or compile that needs retrieval. Use `[]` to model an unavailable embedding. Use the same model, input truncation and vector as the Python request. Choose `--tokenizer fallback` (default) or `--tokenizer cl100k_base` to match the installation.
 
-`parity.compare` covers the first four operations. Use `parity.http_contract` for `prepare`. That independent standard-library harness launches a service on loopback with a disposable store, captures requests sent to a scripted upstream and compares their decoded JSON, including the exact injected string. It checks HTTP responses, reasoning, mixed-tool filtering and incomplete-stream learning behavior on the **service under test**. At this milestone the service is Python. Go only prepares the first request. The harness accepts `--server /path/to/infinitum` for a future executable that supports `serve --config`.
+`parity.compare` covers the first four operations. Run `.venv/bin/python3 -m parity.http_contract --binary build/infinitum` to compare `prepare` and both HTTP servers. The harness launches Python on loopback, seeds a disposable database and takes a backup for Go. It checks responses, reasoning, mixed-tool filtering and exact upstream request JSON against scripted endpoints. Python must retain its learning behavior for complete and incomplete streams. Go must leave the backup unchanged and create no sidecars.
 
 ## Reference material and tests
 
@@ -68,6 +68,7 @@ The pinned baseline is [Python v0.7.0 at 0464bbc](https://github.com/aspotton/in
 | Candidate union, evidence and temporal views | [retrieval.py](../src/infinitum/retrieval.py), [text.py](../src/infinitum/text.py) | [retrieval](../internal/recall/search.go), [lexical scoring](../internal/recall/text.go) |
 | Session pinning, injection and token budget | [compiler.py](../src/infinitum/compiler.py), [tokenizer.py](../src/infinitum/tokenizer.py) | [compiler](../internal/recall/compile.go), [tokens](../internal/recall/tokens.go) |
 | Tool names, collision handling and hint | [memory_tools.py](../src/infinitum/memory_tools.py), [OpenAI route](../src/infinitum/routes/openai.py) | [request preparation](../internal/chat/prepare.go) |
+| HTTP forwarding, streaming and private tool calls | [OpenAI route](../src/infinitum/routes/openai.py), [tool tests](../tests/test_memory_tools.py) | [proxy](../internal/proxy), [HTTP comparisons](../parity/http_contract.py) |
 
 - [Corpus checks](../parity/corpus.py) replay the [16 scenarios](../benchmarks/scenarios) on separate Python stores. Both languages then read each checkpoint under one clock. Search order, evidence fields, injected IDs, text bytes, message structure and token counts must match. Each numeric score has an absolute tolerance of 0.000001. A ranking reversal always fails.
 - [Boundary checks](../parity/edges.py) exercise 500, 501 and 5,001 active memories, semantic overflow, 3,072-dimensional vectors, ties, a shared session across two projects, compressed events, interrupted jobs and invalid data. The [HTTP checks](../parity/http_contract.py) can be kept after retiring the Python service.
@@ -77,7 +78,7 @@ The pinned baseline is [Python v0.7.0 at 0464bbc](https://github.com/aspotton/in
 ## Before switching a writer
 
 1. Compare a representative private backup and recorded query vectors locally. Measure warm and cold latency separately from embedding and model time. The synthetic suite does not establish production speed or complete compatibility.
-2. Port HTTP controls, streaming, cancellation and the private tool loop. Retain the [memory-tool tests](../tests/test_memory_tools.py) and independent HTTP checks. Preserve client fields, hide internal calls, and skip learning on incomplete streams.
+2. Exercise HTTP controls, streaming, cancellation and the private tool loop with real clients and models. Retain the [memory-tool tests](../tests/test_memory_tools.py) and independent HTTP checks. Preserve client fields, hide internal calls, and skip learning on incomplete streams.
 3. Port the [learner](../src/infinitum/learning.py), [consolidation](../src/infinitum/consolidation.py), maintenance and [job recovery](../tests/test_job_recovery.py) using separate writable test copies. Keep events immutable, preserve identifiers and deduplicate replayed evidence. Compare database changes after each turn and rehearse Python reopening a Go-written copy.
 4. Only after these checks, stop the Python writer for one trial instance, take a fresh backup and run a single Go writer. Keep the Python implementation available through the rollback trial. Retire the old runtime separately.
 
