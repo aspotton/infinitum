@@ -1,5 +1,4 @@
-// Command infinitum is the offline Go migration tool. Only snapshot creates
-// a file. There are no service, network or background worker entry points.
+// Command infinitum runs offline comparisons or the read-only Go proxy.
 package main
 
 import (
@@ -13,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/aspotton/infinitum/internal/chat"
@@ -21,7 +21,8 @@ import (
 	"github.com/aspotton/infinitum/internal/store"
 )
 
-const usage = `Infinitum • Go comparison tool
+const usage = `Infinitum • Go snapshot tools and read-only proxy
+  infinitum serve --snapshot FILE [--config YAML] [--listen 127.0.0.1:8789] [--timings]
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
@@ -29,7 +30,7 @@ Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event
 See docs/GO_PORT.md. The Python service remains the only runtime writer.`
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:], os.Stdin, os.Stdout)
 	stop()
 	if err != nil && !errors.Is(err, flag.ErrHelp) {
@@ -47,6 +48,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "--help", "-h", "help":
 		_, err := fmt.Fprintln(out, usage)
 		return err
+	case "serve":
+		return serve(ctx, args[1:], os.Stderr)
 	case "snapshot":
 		src := fs.String("source", "", "source SQLite database")
 		dst := fs.String("out", "", "new standalone snapshot")

@@ -1,0 +1,301 @@
+// Package proxy serves chat completions against a single immutable snapshot.
+// There is no background worker, database initialization or upstream write API.
+package proxy
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/recall"
+	"github.com/aspotton/infinitum/internal/store"
+)
+
+const maxBody = 64 << 20
+
+type object = map[string]json.RawMessage
+type fields = map[string]any
+
+type Server struct {
+	cfg                                        config.Config
+	db                                         *store.Snapshot
+	base                                       *recall.Engine
+	http                                       *http.Client
+	mux                                        *http.ServeMux
+	timings                                    bool
+	tokenizer, version                         string
+	active                                     atomic.Int64
+	completed, scans, fallbacks, embedFailures atomic.Uint64
+}
+
+func validate(base string, seconds float64) error {
+	u, err := url.Parse(base)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("expected an HTTP(S) base URL without credentials, query or fragment")
+	}
+	if !(seconds > 0 && seconds <= 86400) {
+		return errors.New("invalid timeout_seconds")
+	}
+	return nil
+}
+func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timings bool) (*Server, error) {
+	if err := validate(cfg.Upstream.BaseURL, cfg.Upstream.Timeout); err != nil {
+		return nil, fmt.Errorf("upstream: %w", err)
+	}
+	if cfg.Embeddings.Enabled {
+		if err := validate(cfg.Embeddings.BaseURL, cfg.Embeddings.Timeout); err != nil {
+			return nil, fmt.Errorf("embeddings: %w", err)
+		}
+		if cfg.Embeddings.MaxInput < 0 || cfg.Embeddings.Model == "" {
+			return nil, errors.New("invalid embedding model or input limit")
+		}
+	}
+	if cfg.Memory.StreamReasoning != "live" && cfg.Memory.StreamReasoning != "buffered" {
+		return nil, errors.New("invalid stream_reasoning")
+	}
+	base, err := recall.New(db, cfg, time.Now(), tokenizer)
+	if err != nil {
+		return nil, err
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	s := &Server{db: db, cfg: cfg, base: base, timings: timings, tokenizer: tokenizer, version: version,
+		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		mux:  http.NewServeMux()}
+	s.mux.HandleFunc("GET /health", s.health)
+	s.mux.HandleFunc("GET /status", s.health)
+	s.mux.HandleFunc("GET /memory/{id}", s.memory)
+	s.mux.HandleFunc("POST /memory/search", s.search)
+	s.mux.HandleFunc("GET /v1/models", s.models)
+	s.mux.HandleFunc("POST /v1/chat/completions", s.completion)
+	return s, nil
+}
+func (s *Server) Close() { s.http.CloseIdleConnections() }
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Infinitum-Mode", "snapshot")
+	if r.Method == "POST" || r.Method == "DELETE" || r.Method == "PATCH" || r.Method == "PUT" {
+		if r.URL.Path == "/memory" || strings.HasPrefix(r.URL.Path, "/memory/") && r.URL.Path != "/memory/search" {
+			problem(w, 405, "snapshot is read-only")
+			return
+		}
+	}
+	s.mux.ServeHTTP(w, r)
+}
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func problem(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, fields{"error": fields{"message": msg, "type": "infinitum_error"}})
+}
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	var large *http.MaxBytesError
+	switch {
+	case errors.As(err, &large):
+		problem(w, 413, "request exceeds 64 MiB")
+	case err != nil || json.Unmarshal(data, v) != nil:
+		problem(w, 400, "invalid JSON request")
+	default:
+		return true
+	}
+	return false
+}
+func (s *Server) health(w http.ResponseWriter, r *http.Request) {
+	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": true, "learning_enabled": false, "fts_enabled": s.db.FTS,
+		"embeddings_enabled": s.cfg.Embeddings.Enabled, "tokenizer": s.tokenizer}
+	if r.URL.Path == "/status" {
+		count, err := s.db.ActiveCount()
+		if err != nil {
+			problem(w, 500, "snapshot query failed")
+			return
+		}
+		h["active_memories"] = count
+		h["active_requests"] = s.active.Load()
+		h["finished_requests"] = s.completed.Load()
+		h["full_scans"] = s.scans.Load()
+		h["retrieval_fallbacks"] = s.fallbacks.Load()
+		h["embedding_failures"] = s.embedFailures.Load()
+	}
+	writeJSON(w, 200, h)
+}
+func (s *Server) memory(w http.ResponseWriter, r *http.Request) {
+	m, err := s.db.Detail(r.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		problem(w, 404, "memory not found")
+		return
+	}
+	if err != nil {
+		problem(w, 500, "snapshot query failed")
+		return
+	}
+	writeJSON(w, 200, m)
+}
+func (s *Server) search(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query *string `json:"query"`
+		Limit int     `json:"limit"`
+		View  string  `json:"temporal_view"`
+		AsOf  string  `json:"as_of"`
+	}
+	req.Limit, req.View = 20, "current"
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if req.Query == nil || req.Limit < 1 || req.Limit > 200 {
+		problem(w, 400, "query and limit 1-200 required")
+		return
+	}
+	t := s.start(w, r)
+	defer t.end()
+	result, err := t.engine.Search(recall.Query{Input: recall.Input{Context: t.identity}, Query: *req.Query, Limit: req.Limit, View: req.View, AsOf: req.AsOf})
+	if err != nil {
+		if strings.Contains(err.Error(), "as_of") || strings.Contains(err.Error(), "temporal_view") {
+			problem(w, 400, "invalid temporal_view or as_of")
+			return
+		}
+		problem(w, 500, "memory search failed")
+		return
+	}
+	t.debugHeaders(w.Header())
+	writeJSON(w, 200, result.Hits)
+}
+
+type turn struct {
+	*Server
+	r                                                  *http.Request
+	engine                                             *recall.Engine
+	identity                                           store.Context
+	derived, debug                                     bool
+	id                                                 string
+	startTime                                          time.Time
+	embedding, retrieval, compile, upstream, firstByte time.Duration
+	trace                                              recall.Trace
+	embedState                                         string
+	rounds, rejected                                   int
+	injected                                           []string
+	client                                             map[string]bool
+	guard                                              bool
+	results                                            []string
+	streamStarted                                      bool
+}
+
+func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
+	s.active.Add(1)
+	user, derived := resolve(r.Header, s.cfg.Affinity)
+	t := &turn{Server: s, r: r, identity: user, derived: derived, id: fmt.Sprintf("req_%x", randKey()), startTime: time.Now(), embedState: "unused", debug: strings.EqualFold(r.Header.Get("X-Infinitum-Debug"), "true")}
+	t.engine = s.base.ForRequest(r.Context(), t.embed, func(tr recall.Trace, elapsed time.Duration) {
+		t.retrieval += elapsed
+		t.trace = tr
+		if tr.Mode == "full" {
+			s.scans.Add(1)
+		}
+		if tr.Fallback != "" {
+			s.fallbacks.Add(1)
+		}
+	})
+	w.Header().Set("X-Infinitum-Request-Id", t.id)
+	return t
+}
+func randKey() (key [16]byte)    { rand.Read(key[:]); return }
+func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+func (t *turn) end() {
+	t.active.Add(-1)
+	t.completed.Add(1)
+	if t.timings {
+		log.Printf("id=%s total_ms=%.2f embedding_ms=%.2f retrieval_ms=%.2f compile_ms=%.2f upstream_ms=%.2f upstream_headers_ms=%.2f mode=%s fallback=%s candidates=%d embedding=%s tool_rounds=%d rejected=%d canceled=%t",
+			t.id, ms(time.Since(t.startTime)), ms(t.embedding), ms(t.retrieval), ms(t.compile), ms(t.upstream), ms(t.firstByte), t.trace.Mode, t.trace.Fallback, t.trace.Candidates, t.embedState, t.rounds, t.rejected, t.r.Context().Err() != nil)
+	}
+}
+func (t *turn) debugHeaders(h http.Header) {
+	if !t.debug {
+		return
+	}
+	h.Set("Server-Timing", fmt.Sprintf("embedding;dur=%.2f, retrieval;dur=%.2f, compile;dur=%.2f, upstream_headers;dur=%.2f", ms(t.embedding), ms(t.retrieval), ms(t.compile), ms(t.firstByte)))
+	h.Set("X-Infinitum-Embedding", t.embedState)
+	h.Set("X-Infinitum-Retrieval", t.trace.Mode)
+	h.Set("X-Infinitum-Candidates", strconv.Itoa(t.trace.Candidates))
+	h.Set("X-Infinitum-Project-Derived-From-Cwd", strconv.FormatBool(t.derived))
+	if t.trace.Fallback != "" {
+		h.Set("X-Infinitum-Fallback", t.trace.Fallback)
+	}
+	if t.trace.Capped {
+		h.Set("X-Infinitum-Scan-Cap-Reached", "true")
+	}
+	for k, v := range map[string]string{"User": t.identity.User, "Project": t.identity.Project} {
+		if v != "" {
+			h.Set("X-Infinitum-Resolved-"+k+"-Id", strings.Map(func(r rune) rune {
+				if r < 32 || r > 126 {
+					return '?'
+				}
+				return r
+			}, v))
+		}
+	}
+}
+
+func duration(sec float64) time.Duration { return time.Duration(sec * float64(time.Second)) }
+func (t *turn) embed(text string) []float32 {
+	cfg := t.cfg.Embeddings
+	start := time.Now()
+	t.embedState = "unavailable"
+	defer func() {
+		t.embedding += time.Since(start)
+		if t.embedState == "unavailable" {
+			t.embedFailures.Add(1)
+		}
+	}()
+	if cfg.MaxInput > 0 {
+		text = clip(text, cfg.MaxInput)
+	}
+	body, _ := json.Marshal(fields{"model": cfg.Model, "input": text})
+	ctx, cancel := context.WithTimeout(t.r.Context(), duration(cfg.Timeout))
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.BaseURL, "/")+"/embeddings", strings.NewReader(string(body)))
+	if err != nil {
+		return []float32{}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	}
+	resp, err := t.http.Do(req)
+	if err != nil {
+		return []float32{}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return []float32{}
+	}
+	var out struct {
+		Data []struct {
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out) != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+		return []float32{}
+	}
+	v := out.Data[0].Embedding
+	for _, x := range v {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return []float32{}
+		}
+	}
+	t.embedState = "ok"
+	return v
+}

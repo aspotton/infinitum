@@ -1,7 +1,8 @@
-# Offline Go evaluation only. The existing Python build and release remain independent.
+# Read-only Go runtime. The existing Python build and release remain independent.
 GO ?= go
-PYTHON ?= python
-GOFLAGS_BUILD = -trimpath -buildvcs=false -ldflags="-s -w"
+PYTHON ?= python3
+VERSION := $(shell sed -n 's/^__version__ = "\(.*\)"/\1/p' src/infinitum/__init__.py)
+GOFLAGS_BUILD = -trimpath -buildvcs=false -ldflags="-s -w -X main.version=$(VERSION)"
 
 .PHONY: go-build go-linux go-test go-parity go-check
 
