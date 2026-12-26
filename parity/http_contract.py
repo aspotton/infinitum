@@ -102,7 +102,7 @@ def request(port, route, body=None, headers=None):
 
 
 @contextmanager
-def service(command, tmp):
+def service(command, tmp, snapshot=None):
     with ThreadingHTTPServer((HOST, 0), Scripted) as mock:
         mock.seen = Queue()
         with socket.socket() as sock:
@@ -126,7 +126,10 @@ def service(command, tmp):
         thread = threading.Thread(target=mock.serve_forever, daemon=True)
         thread.start()
         try:
-            with subprocess.Popen([*command, "serve", "--config", str(cfg)], env=env) as child:
+            argv = [*command, "serve", "--config", str(cfg)]
+            if snapshot:
+                argv.extend(["--listen", f"{HOST}:{port}", "--snapshot", str(snapshot)])
+            with subprocess.Popen(argv, env=env) as child:
                 try:
                     deadline = time.monotonic() + 30
                     while True:
@@ -154,8 +157,8 @@ def service(command, tmp):
             thread.join()
 
 
-def exercise(port, seen, tmp, binary):
-    memory = json.loads(
+def exercise(port, seen, tmp, binary, *, seeded=None):
+    memory = seeded or json.loads(
         request(
             port,
             "/memory",
@@ -171,7 +174,7 @@ def exercise(port, seen, tmp, binary):
     hits = json.loads(request(port, "/memory/search", {"query": "reports"}))
     check(hits[0]["memory"]["id"] == memory["id"], "manual memory not retrievable")
     snapshot = tmp / "snapshot.db"
-    if binary:
+    if binary and not seeded:
         subprocess.run(
             [binary, "snapshot", "--source", tmp / "service.db", "--out", snapshot],
             check=True,
@@ -234,7 +237,10 @@ def exercise(port, seen, tmp, binary):
             check(b"infinitum_" not in raw and [c["id"] for c in calls] == ["b"], "mixed call leak")
         else:
             check(raw == upstream_response(case)[1], f"changed response bytes for {case}")
-        if body["stream"]:
+        if seeded:
+            status = json.loads(request(port, "/status"))
+            check(status["read_only"] and not status["learning_enabled"], "unexpected writer")
+        elif body["stream"]:
             pending = json.loads(request(port, "/status"))["jobs"]["pending"]
             check(pending == int(case == "stream"), "learning requires a complete stream")
         batch.append(
@@ -254,7 +260,9 @@ def exercise(port, seen, tmp, binary):
         replies = [json.loads(line) for line in out.stdout.splitlines()]
         for case, want, got in zip(cases, expected, replies, strict=True):
             check(want == got, f"{case}: Go and HTTP upstream request differ")
-    print(f"PASS {len(cases)} HTTP cases, {len(batch) if binary else 0} Go request comparisons")
+    if not seeded:
+        print(f"PASS {len(cases)} HTTP cases, {len(batch) if binary else 0} Go request comparisons")
+    return memory, expected
 
 
 if __name__ == "__main__":
@@ -265,5 +273,17 @@ if __name__ == "__main__":
     command = [args.server.resolve()] if args.server else [sys.executable, "-m", "infinitum"]
     with TemporaryDirectory() as directory:
         tmp = Path(directory)
+        binary = args.binary.resolve() if args.binary else None
         with service(command, tmp) as (port, seen):
-            exercise(port, seen, tmp, args.binary.resolve() if args.binary else None)
+            memory, expected = exercise(port, seen, tmp, binary)
+        if binary and not args.server:
+            # Run the live Go proxy on the exact backup seeded by the Python fixture.
+            # The Python learning assertions above stay mandatory.
+            snapshot = tmp / "snapshot.db"
+            before = snapshot.read_bytes()
+            with service([binary], tmp, snapshot) as (port, seen):
+                _, actual = exercise(port, seen, tmp, None, seeded=memory)
+                check(actual == expected, "live Go HTTP upstream requests differ from Python")
+            check(before == snapshot.read_bytes(), "Go HTTP service changed the snapshot")
+            check(not list(tmp.glob("snapshot.db-*")), "Go HTTP service created sidecars")
+            print("PASS live Go proxy versus Python on the same read-only snapshot")
