@@ -85,3 +85,45 @@ func TestSessionCacheIsolation(t *testing.T) {
 		t.Fatal("over-budget block retained")
 	}
 }
+
+func TestRecordingFields(t *testing.T) {
+	var messages []Message
+	if err := json.Unmarshal([]byte(`[{"role":"user","content":"first"},{"role":"user","content":[{"type":"text","text":"latest<infinitum_memory>hidden</infinitum_memory>"},"next",{"type":"image","text":"omit"}]},{"role":"tool","content":"result"}]`), &messages); err != nil {
+		t.Fatal(err)
+	}
+	if got := LatestUser(messages); got != "latest\nnext" {
+		t.Fatal(got)
+	}
+	if LatestUser(messages[2:]) != "" {
+		t.Fatal("used a tool as user text")
+	}
+	footer := "\n\nDeeper detail is available via the a and b tools using the memory ids above. Never invent another memory tool name."
+	if got := StripMemoryBlock("answer" + footer + openBlock + "truncated"); got != "answer" {
+		t.Fatal(got)
+	}
+	if got := StripMemoryBlock("literal <infinitum_memory>"); got != "literal <infinitum_memory>" {
+		t.Fatal(got)
+	}
+
+	scorer := Engine{cfg: config.Defaults(), tokens: approximate}
+	b := Block{Available: 1000}
+	hit := Hit{Score: .67, Memory: store.Memory{ID: "a", Type: "fact", Topic: "t", Content: "abc", Confidence: .6, Importance: .8}}
+	if err := scorer.render(&b, analyze("abc"), nil, []Hit{hit, hit}); err != nil {
+		t.Fatal(err)
+	}
+	tokens, _ := approximate("[fact | topic=t | confidence=0.60 | importance=0.80 | memory=a]\nabc")
+	expected := store.Injection{ID: "a", Score: .67, Tokens: tokens}
+	var cache sessionCache
+	cache.put(key{}, b)
+	if len(b.Injections) != 1 || b.Injections[0] != expected {
+		t.Fatal(b.Injections)
+	}
+	b.Injections[0].ID = "mutated"
+	for range 2 {
+		got, ok := cache.take(key{}, 1000)
+		if !ok || len(got.Injections) != 1 || got.Injections[0] != expected {
+			t.Fatal(got)
+		}
+		got.Injections[0].Tokens = 0
+	}
+}
