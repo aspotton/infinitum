@@ -307,9 +307,13 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 	return false, nil
 }
 
+// recent mirrors the reference retirement check: a memory counts as recent
+// when either valid timestamp meets the cutoff. Missing (SQL NULL), empty and
+// unparsable values are three independent not-recent cases; last_accessed_at
+// is *string and must never be dereferenced unguarded (PR #69 defect 1).
 func recent(m store.Memory, cutoff time.Time) bool {
 	for _, value := range []*string{&m.Updated, m.Accessed} {
-		if *value == "" {
+		if value == nil || *value == "" {
 			continue
 		}
 		if t, ok := parseISO(*value); ok && !t.Before(cutoff) {

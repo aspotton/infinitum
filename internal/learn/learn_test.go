@@ -599,6 +599,53 @@ func TestDuplicateGuards(t *testing.T) {
 	})
 }
 
+// TestRecentTimestampShapes covers PR #69 defect 1: an old episodic memory
+// whose last_accessed_at is SQL NULL used to panic the worker inside the
+// duplicate guard. Missing, empty and unparsable timestamps are independent
+// not-recent cases, while either valid timestamp meeting the cutoff makes the
+// memory recent. Every shape must leave the process alive for later requests.
+func TestRecentTimestampShapes(t *testing.T) {
+	const twin = "Pipeline failed on 2026-11-30 with a network timeout while draining."
+	unparsable, empty := "not-a-date", ""
+	recent := store.ISOTime(time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
+	for _, tc := range []struct {
+		name    string
+		updated time.Time
+		access  *string
+		wantNew bool
+	}{
+		{name: "old update, null access", updated: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), wantNew: true},
+		{name: "old update, empty access", updated: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), access: &empty, wantNew: true},
+		{name: "old update, unparsable access", updated: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), access: &unparsable, wantNew: true},
+		{name: "old update, recent access", updated: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), access: &recent},
+		{name: "recent update, null access", updated: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, false, func(fx *fixture, s *scripted) {
+				seedMemoryTimes(t, fx.db, "mem-episode", "episodic", "incident", twin, tc.updated, tc.access)
+				s.chats = []reply{{200, extractionResponse(
+					map[string]any{"memory_type": "episodic", "topic": "incident-notes", "content": twin},
+				)}}
+			})
+			res, err := f.learner.Learn(t.Context(), payload("q", "answer", []string{"u-1"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			counters := f.learner.Counters()
+			if tc.wantNew && (len(res.Writes) != 1 || counters.Duplicate != 0 || counters.EpisodicSkips != 0) {
+				t.Fatalf("not-recent shape skipped the row: %+v %+v", res.Writes, counters)
+			}
+			if !tc.wantNew && (len(res.Writes) != 0 || counters.EpisodicSkips != 1) {
+				t.Fatalf("recent shape created a duplicate: %+v %+v", res.Writes, counters)
+			}
+			// A later request must still succeed: the guard never kills the worker.
+			if _, err = f.learner.Learn(t.Context(), payload("q", "answer", []string{"u-1"})); err != nil {
+				t.Fatalf("later request failed after the retirement shape: %v", err)
+			}
+		})
+	}
+}
+
 func TestTopicCanonicalization(t *testing.T) {
 	f := newFixture(t, false, func(fx *fixture, s *scripted) {
 		seedMemory(t, fx.db, "mem-a", "fact", "deploy-notes", "First canonical note with plenty of shared words about deployment.")
@@ -697,6 +744,19 @@ func seedMemoryAt(t *testing.T, s *store.Snapshot, id, kind, topic, content stri
 		`INSERT INTO memories(id,memory_type,topic,content,status,importance,confidence,observation_count,
 		created_at,updated_at,metadata_json) VALUES(? ,?,? ,?,'active',.5,.7,1,?,?,'{}')`,
 		id, kind, topic, content, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// seedMemoryTimes also controls last_accessed_at exactly, including SQL NULL,
+// empty and unparsable shapes the retirement guard must survive.
+func seedMemoryTimes(t *testing.T, s *store.Snapshot, id, kind, topic, content string, updated time.Time, accessed *string) {
+	t.Helper()
+	stamp := store.ISOTime(updated)
+	if _, err := s.ExecForTest(t.Context(),
+		`INSERT INTO memories(id,memory_type,topic,content,status,importance,confidence,observation_count,
+		created_at,updated_at,last_accessed_at,metadata_json) VALUES(?, ?, ?, ?,'active',.5,.7,1,?,?,?,'{}')`,
+		id, kind, topic, content, stamp, stamp, accessed); err != nil {
 		t.Fatal(err)
 	}
 }
