@@ -39,7 +39,7 @@ func DecodeEvent(plain string, blob []byte) (string, error) {
 	return plain, nil
 }
 
-// EncodeEvent is a codec only. The comparison tool has no writer.
+// EncodeEvent uses the Python event format and its 2,048-character threshold.
 func EncodeEvent(text string) (string, []byte, error) {
 	if !utf8.ValidString(text) || len(text) > maxEventBytes {
 		return "", nil, errors.New("invalid or oversized event")

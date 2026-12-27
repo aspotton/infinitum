@@ -1,4 +1,4 @@
-// Package store reads Infinitum's existing SQLite format. It never boots a
+// Package store reads Infinitum SQLite databases and optionally appends interactions. It never boots a
 // service, runs migrations, touches memories, recovers jobs or rebuilds FTS.
 package store
 
@@ -15,8 +15,9 @@ import (
 )
 
 type Snapshot struct {
-	db  *sql.DB
-	FTS bool
+	db        *sql.DB
+	FTS       bool
+	recording bool
 }
 
 func (s *Snapshot) Close() error { return s.db.Close() }
@@ -69,11 +70,36 @@ func Open(path string) (*Snapshot, error) {
 	if err = noSidecars(abs); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", uri(abs, "mode=ro&immutable=1&_pragma=query_only(1)&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)"))
+	return openStore(abs, false)
+}
+
+// OpenRecorder requires a dedicated, existing copy. A single exclusive SQLite
+// connection keeps the memory corpus stable for the lifetime of the caches.
+// Unlike immutable snapshots, the writer must honor WAL and crash recovery.
+func OpenRecorder(path string) (*Snapshot, error) {
+	abs, err := existing(path)
+	if err != nil {
+		return nil, err
+	}
+	return openStore(abs, true)
+}
+
+func openStore(abs string, recording bool) (*Snapshot, error) {
+	mode := "mode=ro&immutable=1&_pragma=query_only(1)"
+	if recording {
+		mode = "mode=rw&_pragma=locking_mode(EXCLUSIVE)&_pragma=synchronous(FULL)&_pragma=busy_timeout(1000)"
+	}
+	db, err := sql.Open("sqlite", uri(abs, mode+"&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)"))
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	if recording {
+		if err := checkWriter(db); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("cannot open dedicated recording copy: %w", err)
+		}
+	}
 	var fts bool
 	// Force schema resolution now, including additive columns, without DDL.
 	err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='memories_fts'),
@@ -84,7 +110,7 @@ func Open(path string) (*Snapshot, error) {
 		db.Close()
 		return nil, fmt.Errorf("incompatible Infinitum snapshot: %w", err)
 	}
-	return &Snapshot{db: db, FTS: fts}, nil
+	return &Snapshot{db: db, FTS: fts, recording: recording}, nil
 }
 
 // Backup uses SQLite's online backup API with a read-only source (including
