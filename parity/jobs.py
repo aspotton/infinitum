@@ -6,6 +6,7 @@ import json
 import sqlite3
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -150,6 +151,50 @@ async def consume(recorded, expected):
         await db.close()
 
 
+def concurrent(binary, tmp):
+    """Exercise normal clocks and IDs while workers and the recorder share SQLite."""
+    path = tmp / "live.db"
+    asyncio.run(seed(path))
+    count = 16
+    settings = {
+        "poll_interval_seconds": 0.02, "skip_when_upstream_busy": False,
+        "skip_subsessions": False, "max_attempts": 2,
+    }
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO jobs VALUES('bad','go_prepare_interaction','staged','{}',"
+                   "'','',0,NULL,NULL)")
+    with service([binary], tmp, record_db=path, serve_args=("--job-workers", "3"),
+                 learning=settings) as (port, _):
+        with httpx.Client(base_url=f"http://{HOST}:{port}", trust_env=False, timeout=15) as client:
+            def send(i):
+                headers = {"X-Infinitum-Memory": "off", "X-Parent-Session-ID": "parent"}
+                body = {"model": "fixture", "fixture": "default",
+                        "messages": [{"role": "user", "content": f"turn {i}"}]}
+                reply = client.post(CHAT, json=body, headers=headers)
+                reply.raise_for_status()
+                return reply.headers["X-Infinitum-Request-Id"], f"turn {i}"
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                expected = dict(pool.map(send, range(count)))
+            deadline = time.monotonic() + 15
+            while True:
+                state = client.get("/status").json()
+                stats = state["jobs"]
+                if stats["published"] == count and stats["failures"] == 1:
+                    break
+                require(time.monotonic() < deadline, f"concurrent queue stalled: {stats}")
+                time.sleep(0.05)
+            require(stats["retries"] == 1 and stats["store_errors"] == state["recording_failures"] == 0,
+                    "invalid retry or storage error")
+    rows = job_rows(path)
+    pending = [r["payload_json"] for r in rows if r["status"] == "pending"]
+    require(len(rows) == count + 1 and len(pending) == len(expected) == count, "lost or duplicate job")
+    require({r["request_id"]: r["user_text"] for r in pending} == expected, "crossed request content")
+    bad = next(r for r in rows if r["id"] == "bad")
+    require(bad["status"] == "prepare_failed" and bad["attempts"] == 2, "invalid retry ceiling")
+    print("PASS 16 concurrent chats with 3 workers, isolated retry and terminal failure")
+
+
 def run(binary, tmp):
     source, recorded = tmp / "python.db", tmp / "go.db"
     asyncio.run(seed(source))
@@ -170,6 +215,7 @@ def run(binary, tmp):
         require(before.tables[name] == after.tables[name], f"Go changed {name}")
     asyncio.run(consume(recorded, expected))
     print("PASS all 7 learning rows match Python, including IDs, context, tool results and first claims")
+    concurrent(binary, tmp)
 
 
 if __name__ == "__main__":
