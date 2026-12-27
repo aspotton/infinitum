@@ -8,7 +8,11 @@ answers without waiting for extraction, the Go worker learns the fact, links
 it to the recorded evidence, and a fresh session B on the same still-running
 process sees it injected. The two stores are then compared row by row with the
 db_diff normalization, and the Go process alone is driven through the
-eligibility, fault, cache and control matrices.
+eligibility, fault, cache and control matrices plus the PR #69 repair
+matrices: a true-overlap twin with both jobs in flight together, crafted
+payload rejection shapes, committed-count truth through a forced rollback,
+provider-marker privacy in the process log, and SIGTERM over a held
+embedding at both interrupt points.
 
 Everything is scripted loopback: no real model endpoint, no live database and
 no credentials are contacted. Machinery reused from the existing lanes:
@@ -198,6 +202,16 @@ class Control:
         self.faults: list[dict] = []
         self.assistant: str | None = None
         self.embed_fail = False
+        # Embedding gate: every embed input is logged in order (the defect-5
+        # matrices route on it), and one may be armed to park a matching call
+        # until the phase releases it. A true-overlap stint reads the learn
+        # peak to prove two extractions were in flight at the same instant.
+        self.embed_seen: list[str] = []
+        self.embed_gate: tuple[object, threading.Event] | None = None
+        self.embed_parked: str | None = None
+        self.embed_park_learn = -1
+        self.learn_inflight = 0
+        self.learn_peak = 0
 
     def hold_learner(self) -> threading.Event:
         self.hold = threading.Event()
@@ -208,6 +222,12 @@ class Control:
         self.hold = None
         event.set()
 
+    def arm_embed(self, matches) -> threading.Event:
+        """Park the next embedding whose input text matches, until released."""
+        require(self.embed_gate is None, "an embedding gate is already armed")
+        self.embed_gate = (matches, threading.Event())
+        return self.embed_gate[1]
+
     def fault(self, **action):
         """Queue one behavior for the next extraction call."""
         self.faults.append(action)
@@ -215,33 +235,40 @@ class Control:
     def learn(self, body: dict):
         """Answer one extraction call: the scenario's answer, or the queued fault.
 
-        A fault names one transport: an HTTP status, raw (possibly malformed)
-        content, a whole payload, content delivered only as schema-shaped tool
-        call arguments, or a reasoning-only reply with no final content.
+        A fault names one transport: an HTTP status (optionally with a
+        provider body), raw (possibly malformed) content, a whole payload,
+        content delivered only as schema-shaped tool call arguments, or a
+        reasoning-only reply with no final content.
         """
-        if self.hold is not None:
-            require(self.hold.wait(30), "held learner response never released")
-        fault = self.faults.pop(0) if self.faults else None
-        if fault:
-            if fault.get("status"):
-                raise Status(fault["status"])
-            if "raw" in fault:
-                return "application/json", str(fault["raw"]).encode()
-            if "delay" in fault:
-                time.sleep(fault["delay"])
-                return db_diff._chat_body(self.scenario, body)
-            if "payload" in fault:
-                return fault["payload"]
-            if "text" in fault:
-                return db_diff._envelope(fault["text"])
-            if "tool_calls" in fault:
-                return {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
-                    "role": "assistant", "content": fault.get("content"),
-                    "tool_calls": fault["tool_calls"]}}]}
-            if "reasoning" in fault:
-                return {"choices": [{"index": 0, "finish_reason": "stop", "message": {
-                    "role": "assistant", "content": None, "reasoning_content": fault["reasoning"]}}]}
-        return db_diff._chat_body(self.scenario, body)
+        self.learn_inflight += 1
+        self.learn_peak = max(self.learn_peak, self.learn_inflight)
+        try:
+            if self.hold is not None:
+                require(self.hold.wait(30), "held learner response never released")
+            fault = self.faults.pop(0) if self.faults else None
+            if fault:
+                if fault.get("status"):
+                    raise Status(fault["status"], fault.get("body"))
+                if "raw" in fault:
+                    return "application/json", str(fault["raw"]).encode()
+                if "delay" in fault:
+                    time.sleep(fault["delay"])
+                    return db_diff._chat_body(self.scenario, body)
+                if "payload" in fault:
+                    return fault["payload"]
+                if "text" in fault:
+                    return db_diff._envelope(fault["text"])
+                if "tool_calls" in fault:
+                    return {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                        "role": "assistant", "content": fault.get("content"),
+                        "tool_calls": fault["tool_calls"]}}]}
+                if "reasoning" in fault:
+                    return {"choices": [{"index": 0, "finish_reason": "stop", "message": {
+                        "role": "assistant", "content": None,
+                        "reasoning_content": fault["reasoning"]}}]}
+            return db_diff._chat_body(self.scenario, body)
+        finally:
+            self.learn_inflight -= 1
 
 
 def scripted_handler(control: Control):
@@ -271,7 +298,10 @@ def scripted_handler(control: Control):
             try:
                 return self._answer(kind, body)
             except Status as status:
-                self._send(status.args[0], "application/json", b'{"error":{"message":"scripted"}}')
+                provided = status.args[1] if len(status.args) > 1 else None
+                error = (str(provided) if provided else
+                         '{"error":{"message":"scripted"}}').encode()
+                self._send(status.args[0], "application/json", error)
             except AssertionError as failure:
                 self._send(500, "application/json", b"{}")
                 raise failure
@@ -280,10 +310,21 @@ def scripted_handler(control: Control):
 
         def _answer(self, kind: str, body: dict):
             if kind == "embed":
+                text = str(body.get("input", ""))
+                control.embed_seen.append(text)
+                gate = control.embed_gate
+                if gate is not None and gate[0](text):
+                    # One armed match parks this thread with the response
+                    # unwritten, so the caller's client side sees an
+                    # in-flight call the phase can interrupt with SIGTERM.
+                    control.embed_gate = None
+                    control.embed_parked = text
+                    control.embed_park_learn = control.calls["learn"]
+                    gate[1].wait(30)
                 if control.embed_fail:
                     raise Status(503)
                 payload = {"data": [{"index": 0, "object": "embedding",
-                                     "embedding": db_diff._vector(str(body.get("input", "")))}]}
+                                     "embedding": db_diff._vector(text)}]}
                 return self._send(200, "application/json", json.dumps(payload).encode())
             if kind == "summary":
                 raise AssertionError("topic work reached the loopback; both lanes must stay create-only")
@@ -334,8 +375,14 @@ def scripted(control: Control):
 
 @contextlib.contextmanager
 def recorder(binary: Path, tmp: Path, database: Path, control: Control, *, learn=True,
-             learning=None, shortlist=False, workers=2, extra=()):
-    """Serve the Go recorder on ``database`` against the scripted endpoint pair."""
+             learning=None, shortlist=False, workers=2, extra=(), logs=None, embed_seconds=None):
+    """Serve the Go recorder on ``database`` against the scripted endpoint pair.
+
+    ``logs`` captures the process log for the marker-privacy matrix, and
+    ``embed_seconds`` raises the embedding client timeout above the shutdown
+    grace so the embedding-interrupt matrix is ended by cancellation rather
+    than by the client's own deadline.
+    """
     flags = [*FLAGS, "--job-workers", str(workers), *extra]
     if learn:
         flags.append(LEARN)
@@ -344,6 +391,7 @@ def recorder(binary: Path, tmp: Path, database: Path, control: Control, *, learn
     with service(
         [binary], tmp, record_db=database, serve_args=flags, learning=settings, embeddings=MODEL,
         handler=scripted_handler(control), extra_config={"memory": {"full_scan_threshold": 1}} if shortlist else None,
+        logs=logs, embed_settings={"timeout_seconds": embed_seconds} if embed_seconds else None,
     ) as (port, seen):
         yield port, seen
 
@@ -630,6 +678,42 @@ def _created(database: Path) -> list[tuple[str, str]]:
 
 def _created_contents(database: Path) -> list[str]:
     return [content for _id, content in _created(database)]
+
+
+def _created_live(port: int) -> int:
+    """The /status created counter, read while the serving process holds the store."""
+    return status(port)["jobs"]["learning"]["created"]
+
+
+def _counts_match(created: int, database: Path, label: str) -> None:
+    """/status created counts committed rows only: it must equal the store."""
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        rows = db.execute(
+            "SELECT count(*) FROM memories WHERE id NOT LIKE 'seed-%'").fetchone()[0]
+    require(created == rows, f"{label}: /status created {created} but {rows} committed rows")
+
+
+def _write_set(database: Path, label: str, *, memories: int, observations: int,
+               sources: int, links: int, fts: int, vectors: int) -> None:
+    """Per-table residue of created rows: a skipped candidate writes zero anywhere."""
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        got = (
+            db.execute("SELECT count(*) FROM memories WHERE id NOT LIKE 'seed-%'").fetchone()[0],
+            db.execute("SELECT count(*) FROM memory_observations"
+                       " WHERE memory_id NOT LIKE 'seed-%'").fetchone()[0],
+            db.execute("SELECT count(*) FROM memory_sources"
+                       " WHERE memory_id NOT LIKE 'seed-%'").fetchone()[0],
+            db.execute("SELECT count(*) FROM memory_observation_sources s"
+                       " JOIN memory_observations o ON o.id=s.observation_id"
+                       " WHERE o.memory_id NOT LIKE 'seed-%'").fetchone()[0],
+            db.execute("SELECT count(*) FROM memories_fts"
+                       " WHERE memory_id NOT LIKE 'seed-%'").fetchone()[0],
+            db.execute("SELECT count(*) FROM memory_embeddings"
+                       " WHERE memory_id NOT LIKE 'seed-%'").fetchone()[0],
+        )
+    want = (memories, observations, sources, links, fts, vectors)
+    require(got == want, f"{label}: created write-set {got} != {want}"
+                         f" (memory, observation, source, observation-source, fts, vector)")
 
 
 def only_chat(seen) -> dict:
@@ -1463,6 +1547,423 @@ def _concurrency(binary: Path, tmp: Path) -> None:
             f" {twins} twins")
     print("PASS competing workers converge: the twin is created once across two jobs, four racing"
           " creates all land, and readers never tripped over a commit")
+    _overlap(binary, tmp)
+
+
+def _overlap(binary: Path, tmp: Path) -> None:
+    """The twin with the _settled serialization removed: both jobs decide at once.
+
+    The rounds above wait for each other, which the PR #69 review called out
+    as unable to prove cross-job safety: two serial jobs cannot both pass the
+    duplicate check against the same corpus. Here both extraction calls are
+    parked inside the endpoint until the pair is provably in flight together,
+    so after release both workers run the content duplicate checks against
+    the same fresh-empty state and race into the commit fence. Exactly one
+    create may survive, and the loser must leave zero rows in every table.
+    """
+    database = fresh(tmp, "overlap")
+    control = Control()
+    twin = candidate("Juniper staging restores rehearse on the last weekday.", "juniper-rehearse")
+    event = control.hold_learner()
+    with recorder(binary, tmp, database, control, workers=2) as (port, _seen):
+        before = view(port, control)
+        with ThreadPoolExecutor(max_workers=2) as pump:
+            futures = []
+            for round_ in (1, 2):
+                control.fault(payload=answer(twin))
+                futures.append(pump.submit(
+                    chat, port, f"Please note for overlap round {round_}: Juniper staging"
+                                " restores rehearse on the last weekday."))
+        for round_, future in enumerate(futures, 1):
+            require(future.result().status_code == 200,
+                    f"overlap round {round_}: chat request failed")
+        # Both learners sit parked inside the endpoint at the same instant:
+        # the peak is the non-vacuity proof that this is not the serial twin
+        # in disguise. Releasing sends both on from the very same mark.
+        wait_for("twin learns in flight together", lambda: control.learn_peak,
+                 lambda peak: peak >= 2, deadline=15)
+        control.release(event)
+        _settled(port, control, before, {"enqueued": 2, "published": 2, "done": 2,
+                                         "created": 1, "duplicate": 1, "learn_calls": 2},
+                 "true-overlap twin")
+        require(not control.faults, "an overlap extraction call was never served")
+        created = _created_live(port)
+    _counts_match(created, database, "true-overlap twin")
+    _write_set(database, "true-overlap twin", memories=1, observations=1, sources=2, links=2,
+               fts=1, vectors=1)
+
+    # Positive control, same concurrency: genuinely distinct facts filed on
+    # one topic must BOTH survive the overlap; suppression is for duplicates,
+    # not for neighbours.
+    database = fresh(tmp, "overlap-dual")
+    control = Control()
+    left = candidate("Juniper staging rollouts pause during the change freeze.", "juniper-window")
+    right = candidate("Juniper staging rollback drills run on the last weekday.", "juniper-window")
+    event = control.hold_learner()
+    with recorder(binary, tmp, database, control, workers=2) as (port, _seen):
+        before = view(port, control)
+        control.fault(payload=answer(left))
+        control.fault(payload=answer(right))
+        with ThreadPoolExecutor(max_workers=2) as pump:
+            futures = [pump.submit(chat, port, "Please note the first staging window rule."),
+                       pump.submit(chat, port, "Please note the second staging window rule.")]
+        for index, future in enumerate(futures, 1):
+            require(future.result().status_code == 200, f"dual round {index}: chat request failed")
+        wait_for("dual learns in flight together", lambda: control.learn_peak,
+                 lambda peak: peak >= 2, deadline=15)
+        control.release(event)
+        _settled(port, control, before, {"enqueued": 2, "published": 2, "done": 2,
+                                         "created": 2, "learn_calls": 2},
+                 "distinct-facts control")
+        created = _created_live(port)
+    _counts_match(created, database, "distinct-facts control")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        facts = [row[0] for row in db.execute(
+            "SELECT content FROM memories WHERE id NOT LIKE 'seed-%' ORDER BY rowid")]
+        topics = {row[0] for row in db.execute(
+            "SELECT topic FROM memories WHERE id NOT LIKE 'seed-%'")}
+    require(sorted(facts) == sorted([left["content"], right["content"]]),
+            f"the distinct-facts control diverged: {facts}")
+    require(topics == {"juniper-window"}, f"the distinct facts left the shared topic: {topics}")
+    _write_set(database, "distinct-facts control", memories=2, observations=2, sources=4,
+               links=4, fts=2, vectors=2)
+    print("PASS true-overlap twin: two jobs in flight together created one memory with the"
+          " loser writing zero rows anywhere, and the distinct-facts control created both")
+
+
+# --- PR #69 repair matrices ------------------------------------------------
+# The nine operator-reproduced defects each get a process-level phase at the
+# layer they were hit: the true-overlap twin extends _concurrency, and the
+# matrices below cover payload integrity, committed-count truth, marker
+# privacy and embedding-interrupt shutdown. Every phase fails loudly if the
+# mechanism under test never ran, and each keeps the seeded foreign rows
+# byte-identical while it works.
+
+
+def repairs(binary: Path, tmp: Path) -> None:
+    """Process-level regressions for the PR #69 repair set."""
+    _provenance_matrix(binary, tmp)
+    _counts(binary, tmp)
+    _privacy(binary, tmp)
+    _shutdown_interrupts(binary, tmp)
+
+
+PROV = "prov"  # crafted-row id prefix; legacy-prefix rows stay foreign
+
+
+def _provenance_row(db, job: str, session: str, request_id: str, user_text: str,
+                    assistant_text: str, sources: list[str]) -> None:
+    """One owned, pending learn row crafted to violate exactly one rule."""
+    payload = {"model": LEARN_CHAT, "request_id": request_id, "session_id": session,
+               "user_text": user_text, "assistant_text": assistant_text,
+               "tool_results": "", "source_event_ids": sources, "request_context": {}}
+    db.execute("INSERT INTO jobs(id,job_type,status,payload_json,created_at,run_after,attempts)"
+               " VALUES(?,'learn_interaction','pending',?,?,?,0)",
+               (job, json.dumps(payload), CLOCK.isoformat(), ""))
+    db.execute("INSERT INTO meta(key,value) VALUES('go_learn_eligible|' || ?, '1')", (job,))
+
+
+def _provenance_matrix(binary: Path, tmp: Path) -> None:
+    """Every crafted owned payload shape fails closed with zero outbound calls.
+
+    The ghost phase above covers nonexistent source ids; the operator's
+    companion matrix names four more: a missing request row, an empty source
+    list, duplicated source ids, and swapped or cross-request ids. Each must
+    end the job terminal failed with the fixed reason on the first attempt
+    (a static row never self-heals via retry), touch no model or embedding
+    endpoint, create no rows, and leave later valid work flowing.
+    """
+    database = fresh(tmp, "provenance")
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO jobs VALUES('legacy-pending','learn_interaction','pending','{}',"
+                   "'','',0,NULL,NULL)")
+        db.execute("INSERT INTO jobs VALUES('legacy-running','learn_interaction','running','{}',"
+                   "'','',2,'old-lock','old-error')")
+        for rid, session in (("req-prov-ok", "prov-ok"), ("req-prov-c", "prov-cross"),
+                             ("req-prov-d", "prov-cross"), ("req-prov-s", "prov-swap")):
+            db.execute("INSERT INTO requests(id,session_id,query,model,created_at)"
+                       " VALUES(?,?,'crafted',?,?)", (rid, session, LEARN_CHAT,
+                                                       CLOCK.isoformat()))
+        # (id, session, request, type, text): req-prov-gone deliberately has
+        # events but no requests row; req-prov-d is a second complete answer
+        # that belongs to another request.
+        evidence = [
+            ("evt-prov-gone-user", "prov-gone", "req-prov-gone", "message.user",
+             "A Juniper staging fact from a vanished request."),
+            ("evt-prov-gone-answer", "prov-gone", "req-prov-gone", "message.assistant",
+             "Answered although the request row is gone."),
+            ("evt-prov-ok-user", "prov-ok", "req-prov-ok", "message.user",
+             "A Juniper staging fact with complete evidence."),
+            ("evt-prov-ok-answer", "prov-ok", "req-prov-ok", "message.assistant",
+             "Recorded the complete one."),
+            ("evt-prov-c-user", "prov-cross", "req-prov-c", "message.user",
+             "A Juniper staging question split across requests."),
+            ("evt-prov-d-answer", "prov-cross", "req-prov-d", "message.assistant",
+             "An answer owned by a different request."),
+            ("evt-prov-s-user", "prov-swap", "req-prov-s", "message.user",
+             "Stated by the user here."),
+            ("evt-prov-s-answer", "prov-swap", "req-prov-s", "message.assistant",
+             "Answered by the model here."),
+        ]
+        for eid, session, rid, kind, text in evidence:
+            db.execute("INSERT INTO events(id,session_id,request_id,event_type,role,content,"
+                       "metadata_json,created_at) VALUES(?,?,?,?,?,?, '{}', ?)",
+                       (eid, session, rid, kind, kind.split(".")[1], text,
+                        CLOCK.isoformat()))
+        _provenance_row(db, "prov-gone", "prov-gone", "req-prov-gone",
+                        "A Juniper staging fact from a vanished request.",
+                        "Answered although the request row is gone.",
+                        ["evt-prov-gone-user", "evt-prov-gone-answer"])
+        _provenance_row(db, "prov-empty", "prov-ok", "req-prov-ok",
+                        "A Juniper staging fact with complete evidence.",
+                        "Recorded the complete one.", [])
+        _provenance_row(db, "prov-dup", "prov-ok", "req-prov-ok",
+                        "A Juniper staging fact with complete evidence.",
+                        "Recorded the complete one.",
+                        ["evt-prov-ok-user", "evt-prov-ok-user", "evt-prov-ok-answer"])
+        _provenance_row(db, "prov-cross", "prov-cross", "req-prov-c",
+                        "A Juniper staging question split across requests.",
+                        "An answer owned by a different request.",
+                        ["evt-prov-c-user", "evt-prov-d-answer"])
+        _provenance_row(db, "prov-swap", "prov-swap", "req-prov-s",
+                        "Answered by the model here.", "Stated by the user here.",
+                        ["evt-prov-s-user", "evt-prov-s-answer"])
+    foreign = _foreign(database)
+    control = Control()
+    with recorder(binary, tmp, database, control, learning={"max_attempts": 2}) as (port, _seen):
+        # Absolute counters from a fresh process: five rejections must cost
+        # zero outbound calls, and each row must already be terminal.
+        wait_for("the crafted payloads ending failed", lambda: view(port, control),
+                 lambda seen: seen["learn_failures"] == 5)
+        require(not control.calls["learn"] and not control.calls["embed"],
+                "a rejected payload reached an outbound endpoint")
+        stats = status(port)["jobs"]
+        require(not stats["store_errors"] and stats["queue"]["pending_eligible_learn_interaction"]
+                == 0, f"provenance terminal shape: {stats}")
+        require(not stats["learning"]["created"] and not stats["learning"]["done"],
+                f"a rejected payload moved a result counter: {stats['learning']}")
+        control.fault(payload=answer(candidate(
+            "Juniper staging learns normally after rejecting crafted rows.", "juniper-after")))
+        before = view(port, control)
+        reply = chat(port, "A valid chat must still learn after the rejections.")
+        require(reply.status_code == 200, f"work after rejections: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                         "created": 1, "learn_calls": 1},
+                 "valid work after rejections")
+        created = _created_live(port)
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        rows = {row[0]: row[1:] for row in db.execute(
+            "SELECT id, status, attempts, last_error FROM jobs WHERE id LIKE 'prov-%'")}
+    require(set(rows) == {f"{PROV}-gone", f"{PROV}-empty", f"{PROV}-dup", f"{PROV}-cross",
+                          f"{PROV}-swap"}, f"crafted rows missing: {sorted(rows)}")
+    require(all(state == ("failed", 1, "learn payload provenance failed")
+                for state in rows.values()), f"crafted terminals: {rows}")
+    _counts_match(created, database, "valid work after rejections")
+    _write_set(database, "valid work after rejections", memories=1, observations=1, sources=2,
+               links=2, fts=1, vectors=1)
+    require(_foreign(database) == foreign, "go consumed a foreign learning row")
+    print("PASS provenance matrix: five crafted payload shapes (missing request row, empty"
+          " source list, duplicated ids, cross-request ids, swapped texts) each ended failed"
+          " with a fixed reason on the first attempt and zero outbound calls; foreign rows"
+          " stayed byte-identical and later valid work flowed")
+
+
+def _counts(binary: Path, tmp: Path) -> None:
+    """/status created only ever counts rows the fenced commit kept.
+
+    The forced rollback aborts a real commit the way the unit regressions do:
+    a unique-topic index on a disposable copy makes the create insert inside
+    the fenced transaction fail, so a counter moved at proposal time (the
+    defect) would report a memory that does not exist. Stale-claim commits
+    after a takeover are only reachable mid-run with the derived lease
+    (timeout+60s) and are proven in internal/jobs; what the lane adds is the
+    after-restart retry of that same job reaching committed-count truth.
+    """
+    database = fresh(tmp, "counts")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        db.execute("CREATE UNIQUE INDEX ux_topic ON memories(topic)")
+        db.commit()
+    control = Control()
+    with recorder(binary, tmp, database, control, learning={"max_attempts": 2}) as (port, _seen):
+        # One fault per attempt: both must propose the row whose insert aborts.
+        for _attempt in (1, 2):
+            control.fault(payload=answer(candidate(
+                "Juniper staging rollbacks are rehearsed twice quarterly.", "reports-storage")))
+        before = view(port, control)
+        reply = chat(port, "Please note the Juniper staging rollback rehearsal cadence.")
+        require(reply.status_code == 200, f"rollback chat: HTTP {reply.status_code}")
+        # Two attempts, both aborting inside the fenced commit, then the
+        # attempt ceiling: store_errors here is the injected constraint, not
+        # a worker storage fault, so the movement is pinned exactly.
+        wait_for("the forced rollback ending bounded",
+                 lambda: delta(before, view(port, control)),
+                 lambda seen: seen == {"enqueued": 1, "published": 1, "learn_calls": 2,
+                                       "learn_retries": 1, "learn_failures": 1,
+                                       "store_errors": 2})
+        queue = status(port)["jobs"]["queue"]
+        require(queue["staged"] == 0 and queue["preparing"] == 0
+                and queue["pending_eligible_learn_interaction"] == 0, f"rollback queue: {queue}")
+        created = _created_live(port)
+        require(not created, f"a rolled-back create counted: {created}")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        residue = db.execute("SELECT count(*) FROM memories WHERE id NOT LIKE 'seed-%'"
+                             ).fetchone()[0]
+    require(residue == 0, f"the aborted commit left {residue} rows behind")
+    _counts_match(created, database, "forced rollback")
+    # The fix the retry needs is external: drop the injected constraint and
+    # return the failed row to pending between process lifetimes.
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("DROP INDEX ux_topic")
+        db.execute("UPDATE jobs SET status='pending', attempts=0, run_after='', last_error=NULL,"
+                   " locked_at=NULL WHERE job_type='learn_interaction' AND status='failed'")
+    control = Control()
+    # Queued before the process starts: the requeued row is claimable at
+    # startup, so the answer must be in place before the first poll.
+    control.fault(payload=answer(candidate(
+        "Juniper staging rollbacks are rehearsed twice quarterly.", "reports-storage")))
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        wait_done(port, "requeued retry", done=1, created=1)
+        require(not control.faults, "the requeued learn was never called")
+        retried = _created_live(port)
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        failed = db.execute("SELECT count(*) FROM jobs WHERE job_type='learn_interaction'"
+                            " AND status='failed'").fetchone()[0]
+    require(failed == 0, "the retried job did not converge")
+    _counts_match(retried, database, "requeued retry")
+    _write_set(database, "requeued retry", memories=1, observations=1, sources=2, links=2,
+               fts=1, vectors=1)
+    print("PASS committed-count matrix: created stayed zero through a forced commit rollback"
+          " and equaled the memories row count at every checkpoint, including the requeued"
+          " attempt that finally committed (stale claims are proven in-process by the unit"
+          " regressions)")
+
+
+MARKER = "PRIVMARKER-7f3d9a"
+
+
+def _privacy(binary: Path, tmp: Path) -> None:
+    """Provider-supplied strings never reach the process log, /status or reasons."""
+    database = fresh(tmp, "privacy")
+    control = Control()
+    log = tmp / "privacy.log"
+    with recorder(binary, tmp, database, control, logs=log) as (port, _seen):
+        control.fault(content=None, tool_calls=[{"id": "call_1", "type": "function", "function": {
+            "name": f"{MARKER}-fn", "arguments": '{"noise": 1}'}}])
+        before = view(port, control)
+        reply = chat(port, "An empty answer hiding behind a private tool name.")
+        require(reply.status_code == 200, f"tool-name chat: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                         "empty_final": 1, "learn_calls": 1}, "tool-name answer")
+        require(not control.faults, "the marker tool call was never served")
+        control.fault(payload={"choices": [{"index": 0, "finish_reason": f"{MARKER}-finish",
+                                            "message": {"role": "assistant", "content": ""}}],
+                               "usage": {"completion_tokens": f"{MARKER}-tokens",
+                                         "prompt_tokens": 3}})
+        before = view(port, control)
+        reply = chat(port, "A wild finish reason and a usage field full of strings.")
+        require(reply.status_code == 200, f"finish chat: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                         "empty_final": 1, "learn_calls": 1}, "wild finish")
+        require(not control.faults, "the marker finish payload was never served")
+        control.fault(status=503, body=f'{{"error":{{"message":"{MARKER}-body"}}}}')
+        control.fault(payload=answer(candidate(
+            "Juniper staging keeps flowing with content-free reasons.", "juniper-reasons")))
+        before = view(port, control)
+        reply = chat(port, "A provider error body that must stay provider-only.")
+        require(reply.status_code == 200, f"error-body chat: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                         "created": 1, "learn_retries": 1, "learn_calls": 2},
+                 "provider error")
+        require(not control.faults, "the marker error body was never served")
+        text = log.read_text(errors="replace") if log.exists() else ""
+        require("no usable final content" in text,
+                "the empty-answer diagnostics never logged: the marker check would be vacuous")
+        require(MARKER not in text, "a provider-supplied marker reached the process log")
+        require("finish_reason=other" in text and "tool_calls=1" in text,
+                "the diagnostics line did not map provider values to constants")
+        require(MARKER not in json.dumps(status(port)), "a marker reached /status output")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        errors = {(row[0] or "") for row in db.execute(
+            "SELECT DISTINCT last_error FROM jobs")}
+    require(errors <= REASONS, f"persisted error reasons left the fixed set: {errors}")
+    print("PASS marker privacy: tool names, finish reasons, usage values and a provider error"
+          " body all carrying the synthetic marker stayed out of the process log, /status and"
+          " persisted reasons; diagnostics printed counts and constant categories only")
+
+
+def _interrupt_one(binary: Path, tmp: Path, name: str, turn: Turn, matches,
+                   calls_before: int) -> None:
+    """Park one embedding call type, SIGTERM the process, then restart it."""
+    database = fresh(tmp, f"interrupt-{name}")
+    control = Control()
+    event = control.arm_embed(matches)
+    with recorder(binary, tmp, database, control, learning={"timeout_seconds": 30},
+                  embed_seconds=30) as (port, _seen):
+        before = view(port, control)
+        reply = post(port, turn.user, headers=headers(turn, 2))
+        require(reply.status_code == 200, f"{name} chat: HTTP {reply.status_code}")
+        wait_for(f"{name} embedding held", lambda: control.embed_parked,
+                 lambda parked: parked is not None)
+        # Non-vacuity: the call that parked is the one this point claims to
+        # interrupt, on the right side of the model call.
+        require(control.embed_park_learn == calls_before,
+                f"{name}: parked at learn_calls={control.embed_park_learn}, wanted"
+                f" {calls_before} (embed sequence {control.embed_seen})")
+        require(delta(before, view(port, control)) == {"enqueued": 1, "published": 1,
+                                                       **({"learn_calls": 1} if calls_before
+                                                          else {})},
+                f"{name}: the held job already moved a result counter")
+        started = time.monotonic()
+    elapsed = time.monotonic() - started
+    event.set()  # free the parked loopback thread; the process is already gone
+    require(elapsed < 8.5, f"{name}: the process outlived the shutdown grace ({elapsed:.1f}s:"
+                           " the held embedding ignored cancellation)")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        claim = [row[0] for row in db.execute(
+            "SELECT status FROM jobs WHERE job_type='learn_interaction'")]
+        residue = db.execute("SELECT count(*) FROM memories WHERE id NOT LIKE 'seed-%'"). \
+            fetchone()[0]
+    require(claim == ["running"], f"{name}: the held claim was not left for recovery: {claim}")
+    require(residue == 0, f"{name}: the interrupted learn wrote rows before dying")
+    control = Control()
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        require(status(port)["jobs"]["learn_recovered"] == 1,
+                f"{name}: startup did not requeue the claim cancelled over a held embedding")
+        wait_done(port, f"{name} restart", done=1, created=1)
+        stats = status(port)["jobs"]["learning"]
+        require(not stats["embedding_degraded"] and not stats["lost_claims"],
+                f"{name}: the recovery cost a degradation or a claim: {stats}")
+        require(control.calls["learn"] == 1, f"{name}: the restart made extra model calls")
+    _write_set(database, f"{name} restart", memories=1, observations=1, sources=2, links=2,
+               fts=1, vectors=1)
+    print(f"PASS {name}: SIGTERM interrupted the held embedding and the process exited in"
+          f" {elapsed:.1f}s; the claim recovered exactly once")
+
+
+def _shutdown_interrupts(binary: Path, tmp: Path) -> None:
+    """SIGTERM with an embedding held open: bounded exit, then one exact write.
+
+    Both interrupt points PR #69 flagged get their own stint, distinguished
+    deterministically on the scripted endpoint: the learner's search-time
+    query embed carries the combined turn text and arrives before the model
+    call, the final memory embed carries the fact text and is the second
+    time that exact text arrives. The embedding client timeout is raised
+    above the shutdown grace so a cancellation, not the client's own
+    deadline, is what ends the call. A plain embedding outage already has
+    its lexical-fallback stint in _embedding_outage.
+    """
+    turn = SCENARIO.turns[1]
+    _interrupt_one(binary, tmp, "search-embed", turn,
+                   lambda text: text == turn.user + "\n" + turn.assistant, 0)
+    content_seen = {"n": 0}
+
+    def held_final(text: str) -> bool:
+        if text == turn.memories[0].content:
+            content_seen["n"] += 1
+            return content_seen["n"] >= 2
+        return False
+
+    _interrupt_one(binary, tmp, "final-embed", turn, held_final, 1)
 
 
 def caches(binary: Path, tmp: Path) -> None:
@@ -1637,6 +2138,7 @@ def run(binary: Path, tmp: Path) -> None:
     lanes(binary, tmp)
     isolation(binary, tmp)
     faults(binary, tmp)
+    repairs(binary, tmp)
     caches(binary, tmp)
 
 

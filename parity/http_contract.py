@@ -108,14 +108,19 @@ def request(port, route, body=None, headers=None):
 
 @contextmanager
 def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learning=None,
-            embeddings=None, handler=Scripted, extra_config=None):
+            embeddings=None, handler=Scripted, extra_config=None, logs=None,
+            embed_settings=None):
     """Run one service against a scripted loopback upstream.
 
     ``handler`` may replace the scripted endpoint pair (parity.learning routes
     embeddings and marker-matched extraction calls through it too),
     ``embeddings`` names a model so the same loopback also serves vectors, and
-    ``extra_config`` merges further top-level YAML sections. All three default
-    to the previous behaviour, so every existing lane stays exactly as it was.
+    ``extra_config`` merges further top-level YAML sections. ``logs`` redirects
+    the child's stdout and stderr into one file so a lane can grep the real
+    process log, and ``embed_settings`` overrides embedding-client keys
+    (parity.learning raises the embedding timeout so a cancellation, not a
+    client timeout, is what interrupts a held call). Both default to the
+    previous behaviour, so every existing lane stays exactly as it was.
     """
     with ThreadingHTTPServer((HOST, 0), handler) as mock:
         mock.seen = Queue()
@@ -137,13 +142,14 @@ def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learn
         if embeddings:
             document["embeddings"] = {
                 "enabled": True, "base_url": f"http://{HOST}:{mock.server_port}/v1",
-                "model": embeddings, "timeout_seconds": 5,
+                "model": embeddings, "timeout_seconds": 5, **(embed_settings or {}),
             }
         document.update(extra_config or {})
         cfg.write_bytes(encode(document))
         env = dict(os.environ, NO_PROXY=HOST, no_proxy=HOST)
         thread = threading.Thread(target=mock.serve_forever, daemon=True)
         thread.start()
+        logfile = logs.open("wb") if logs is not None else None
         try:
             argv = [*command, "serve", "--config", str(cfg), *serve_args]
             if snapshot or record_db:
@@ -152,7 +158,8 @@ def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learn
                     argv.extend(["--record-db", str(record_db)])
                 else:
                     argv.extend(["--snapshot", str(snapshot)])
-            with subprocess.Popen(argv, env=env) as child:
+            with subprocess.Popen(argv, env=env, stdout=logfile,
+                                   stderr=subprocess.STDOUT if logfile else None) as child:
                 try:
                     deadline = time.monotonic() + 30
                     while True:
@@ -178,6 +185,8 @@ def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learn
         finally:
             mock.shutdown()
             thread.join()
+            if logfile is not None:
+                logfile.close()
 
 
 def exercise(port, seen, tmp, binary, *, seeded=None):
