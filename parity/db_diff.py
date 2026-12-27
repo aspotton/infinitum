@@ -53,6 +53,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import lzma
 import re
 import shutil
 import sqlite3
@@ -61,6 +62,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import zip_longest
 from pathlib import Path
 from tempfile import mkdtemp
 from unittest.mock import patch
@@ -453,15 +455,19 @@ def dump(db_path: Path) -> Checkpoint:
     """Every compared row, decoded and id-remapped, keyed by primary key."""
     with contextlib.closing(sqlite3.connect(db_path, timeout=10)) as conn:
         conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")  # One read snapshot for IDs, evidence links and rows.
         conn.row_factory = sqlite3.Row
         remap = _id_map(conn)
-        sources = _observation_sources(conn, remap)
+        sources = _observation_sources(conn)
         tables: dict[str, dict[tuple, dict[str, object]]] = {}
         for table in TABLES:
             columns = conn.execute(f"PRAGMA table_info({table})").fetchall()
             if not columns:
                 continue
-            names = [row[1] for row in columns]
+            names = [
+                row[1] for row in columns
+                if (table, row[1]) != ("events", "content_blob")
+            ]
             keys = [row[1] for row in columns if row[5]] or names[:1]
             rows = {}
             try:
@@ -472,26 +478,45 @@ def dump(db_path: Path) -> Checkpoint:
                 raise RuntimeError(f"{table}: unreadable row data ({exc})") from exc
             for row in fetched:
                 values = {name: _value(table, name, row, remap, sources) for name in names}
-                rows[tuple(values[key] for key in keys)] = values
+                key = tuple(values[name] for name in keys)
+                if key in rows:
+                    raise ValueError(f"{table}: duplicate normalized key {key!r}")
+                rows[key] = values
             tables[table] = rows
     return Checkpoint("", tables)
 
 
-def _observation_sources(conn, remap) -> dict[str, str]:
-    """observation id -> canonical digest of its remapped evidence set."""
+def _observation_sources(conn) -> dict[str, list[str]]:
+    """Keep raw IDs until the stored fingerprint has been verified."""
     grouped: dict[str, list[str]] = {}
-    for observation_id, event_id in conn.execute(
-        "SELECT observation_id, event_id FROM memory_observation_sources ORDER BY observation_id, event_id"
-    ):
-        grouped.setdefault(observation_id, []).append(_remap(event_id, remap))
-    canonical = {}
-    for observation_id, memory_id, evidence in conn.execute(
-        "SELECT id, memory_id, evidence_type FROM memory_observations"
-    ):
-        sources = sorted(grouped.get(observation_id, []))
-        canonical[observation_id] = hashlib.sha256(
-            f"{_remap(memory_id, remap)}|{evidence}|{'|'.join(sources)}".encode()
-        ).hexdigest()
+    if conn.execute("PRAGMA table_info(memory_observation_sources)").fetchone():
+        for observation_id, event_id in conn.execute(
+            "SELECT observation_id, event_id FROM memory_observation_sources"
+        ):
+            grouped.setdefault(observation_id, []).append(event_id)
+    return grouped
+
+
+@dataclass(frozen=True)
+class InvalidFingerprint:
+    stored: str
+    expected: str
+
+
+def _fingerprint(row, remap, sources):
+    memory, kind = row["memory_id"], row["evidence_type"]
+    events = sources.get(row["id"], [])
+    if kind == "legacy":
+        # Backfilled observations can have links, but their identity is memory-only.
+        expected = database._legacy_fingerprint(memory)
+        canonical = database._legacy_fingerprint(_remap(memory, remap))
+    else:
+        expected = database._observation_fingerprint(memory, kind, events)
+        canonical = database._observation_fingerprint(
+            _remap(memory, remap), kind, [_remap(event, remap) for event in events]
+        )
+    if row["fingerprint"] != expected:
+        return InvalidFingerprint(row["fingerprint"], expected)
     return canonical
 
 
@@ -531,17 +556,10 @@ def _remap(value, remap: dict[str, str]):
 
 def _value(table: str, column: str, row, remap, sources):
     value = row[column]
-    if table == "events" and column == "content_blob":
-        # Compression is a storage detail: the column reports only the storage
-        # form, because the text it decodes to is compared as `content` below.
-        return None if value is None else "compressed"
     if table == "events" and column == "content":
-        return _decoded_text(row, remap)
+        return _remap(_decoded_text(row), remap)
     if table == "memory_observations" and column == "fingerprint":
-        # The stored digest hashes minted ids, so compare the digest recomputed
-        # over this row's remapped evidence set instead of the opaque hex. A
-        # fingerprint no observation-source set explains stays compared as-is.
-        return sources.get(row["id"], _remap(value, remap))
+        return _fingerprint(row, remap, sources)
     if column in JSON_COLUMNS:
         return _canonical_json(value, remap)
     if column in TIMESTAMP_COLUMNS:
@@ -551,15 +569,30 @@ def _value(table: str, column: str, row, remap, sources):
     return _remap(value, remap)
 
 
-def _decoded_text(row, remap):
+def _decoded_text(row) -> str:
     blob = row["content_blob"] if "content_blob" in row.keys() else None
     if blob is None:
-        return _remap(row["content"], remap)
+        return row["content"]
     try:
-        # Reuse the runtime's own codec so the harness can never drift from it.
-        return "decoded:" + database._decode_event_content(blob)
-    except (ValueError, IndexError):
-        return "corrupt:" + bytes(blob).hex()
+        return database._decode_event_content(blob)
+    except (ValueError, TypeError, lzma.LZMAError) as exc:
+        raise ValueError(f"events[{row['id']}]: invalid content_blob") from exc
+
+
+def validate_event_storage(db_path: Path) -> int:
+    """Check the writer's storage contract separately from logical equality."""
+    compressed = 0
+    with contextlib.closing(sqlite3.connect(db_path, timeout=10)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.row_factory = sqlite3.Row
+        for row in conn.execute("SELECT id, content, content_blob FROM events"):
+            text = _decoded_text(row)
+            blob = row["content_blob"] is not None
+            expected = len(text) > database._EVENT_CONTENT_COMPRESS_THRESHOLD
+            if blob != expected or (blob and row["content"] != ""):
+                raise ValueError(f"events[{row['id']}]: incorrect event storage")
+            compressed += blob
+    return compressed
 
 
 def _canonical_json(value, remap):
@@ -604,21 +637,38 @@ class Divergence:
     right: object
 
     def __str__(self) -> str:
-        return (
-            f"{self.checkpoint}: {self.table}{self.key} column {self.column}: "
-            f"{self.left!r} != {self.right!r}"
-        )
+        location = f"{self.checkpoint}: {self.table}{self.key} column {self.column}"
+        if self.left == self.right:
+            return f"{location}: invalid in both lanes ({self.left!r})"
+        return f"{location}: {self.left!r} != {self.right!r}"
 
 
 def diff(left: list[Checkpoint], right: list[Checkpoint], limit: int = 25) -> list[Divergence]:
     found: list[Divergence] = []
-    labels = [item.label for item in left] + [f"extra#{index}" for index in range(len(left), len(right))]
-    for index, label in enumerate(labels):
-        a = left[index].tables if index < len(left) else {}
-        b = right[index].tables if index < len(right) else {}
+    for a, b in zip_longest(left, right):
+        if a is None or b is None or a.label != b.label:
+            found.append(
+                Divergence(
+                    "scenario", "<checkpoint>", (), "label",
+                    a.label if a else None, b.label if b else None,
+                )
+            )
+            break
+        label = a.label
         for table in TABLES:
-            a_rows, b_rows = a.get(table, {}), b.get(table, {})
+            if table not in a.tables or table not in b.tables:
+                found.append(
+                    Divergence(
+                        label, table, (), "<table>",
+                        "present" if table in a.tables else "missing",
+                        "present" if table in b.tables else "missing",
+                    )
+                )
+                continue
+            a_rows, b_rows = a.tables[table], b.tables[table]
             for key in sorted(set(a_rows) | set(b_rows), key=repr):
+                if len(found) >= limit:
+                    return found[:limit]
                 if key not in a_rows or key not in b_rows:
                     found.append(
                         Divergence(
@@ -631,11 +681,12 @@ def diff(left: list[Checkpoint], right: list[Checkpoint], limit: int = 25) -> li
                 for column in columns:
                     a_value = a_rows[key].get(column, "<absent>")
                     b_value = b_rows[key].get(column, "<absent>")
-                    if a_value != b_value:
+                    # Even two identical corrupt fingerprints must fail the gate.
+                    if a_value != b_value or isinstance(a_value, InvalidFingerprint):
                         found.append(Divergence(label, table, key, column, a_value, b_value))
         if len(found) >= limit:
             break
-    return found
+    return found[:limit]
 
 
 def run_python_lane(scenario: Scenario, lane_dir: Path, *, mutate=None) -> list[Checkpoint]:
@@ -705,6 +756,10 @@ def selftest(keep: bool = False) -> int:
     try:
         left = run_python_lane(SCENARIO, root / "left")
         right = run_python_lane(SCENARIO, root / "right")
+        for lane in ("left", "right"):
+            if not validate_event_storage(root / lane / "lane.db"):
+                raise RuntimeError(f"{lane}: scenario never exercised event compression")
+        print("PASS event storage and compressed content checked in both lanes")
         diffs = diff(left, right)
         compared = sum(len(checkpoint.tables[table]) for checkpoint in left for table in checkpoint.tables)
         if diffs:
