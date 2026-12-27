@@ -107,7 +107,7 @@ def request(port, route, body=None, headers=None):
 
 
 @contextmanager
-def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None):
+def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learning=None):
     with ThreadingHTTPServer((HOST, 0), Scripted) as mock:
         mock.seen = Queue()
         with socket.socket() as sock:
@@ -123,7 +123,9 @@ def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None):
                         "base_url": f"http://{HOST}:{mock.server_port}/v1",
                         "timeout_seconds": 5,
                     },
-                    "learning": {"enabled": True, "upstream_idle_grace_seconds": 600},
+                    "learning": {
+                        "enabled": True, "upstream_idle_grace_seconds": 600, **(learning or {}),
+                    },
                 }
             )
         )

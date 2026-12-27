@@ -25,5 +25,6 @@ go-parity: go-build
 	$(PYTHON) -m parity.http_contract --binary build/infinitum
 	$(PYTHON) -m parity.db_diff --binary build/infinitum
 	$(PYTHON) -m parity.record --binary build/infinitum --both-tokenizers
+	$(PYTHON) -m parity.jobs --binary build/infinitum
 
 go-check: go-test go-parity go-linux
