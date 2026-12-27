@@ -683,9 +683,13 @@ def diff(left: list[Checkpoint], right: list[Checkpoint], limit: int = 25) -> li
             )
             break
         label = a.label
-        # Whatever the two dumps actually carry, so a caller that compared an
-        # extra table (parity.learning adds the FTS rows) diffs those too.
-        for table in sorted(set(a.tables) | set(b.tables)):
+        # TABLES' declared order first, so every existing lane's first-
+        # divergence contract stands exactly as before; any extra table a
+        # caller compared (parity.learning adds the FTS rows) diffs after.
+        # A declared table missing from both dumps stays simply unlisted.
+        tables = set(a.tables) | set(b.tables)
+        for table in (*[t for t in TABLES if t in tables],
+                      *sorted(tables.difference(TABLES))):
             if table not in a.tables or table not in b.tables:
                 found.append(
                     Divergence(
