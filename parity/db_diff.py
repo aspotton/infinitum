@@ -152,6 +152,11 @@ class MemorySpec:
     operation: str = "new"
     target: str | None = None
     correction: bool = False
+    # Optional temporal bounds, carried in the schema fields the reference
+    # prompt names. Unset in every existing scenario, so the answer stays
+    # byte-identical there.
+    valid_from: str | None = None
+    valid_until: str | None = None
 
 
 @dataclass
@@ -344,6 +349,9 @@ def _extraction_content(scenario: Scenario, prompt: str, turn: Turn | None) -> s
                 "reason": "scripted",
             }
         )
+    for entry, spec in zip(entries, (turn.memories if turn else []), strict=True):
+        if spec.valid_from or spec.valid_until:
+            entry["valid_from"], entry["valid_until"] = spec.valid_from, spec.valid_until
     return json.dumps({"memories": entries}, ensure_ascii=False)
 
 
@@ -460,16 +468,23 @@ def snapshot(db_path: Path) -> Checkpoint:
     return dump(db_path)
 
 
-def dump(db_path: Path) -> Checkpoint:
-    """Every compared row, decoded and id-remapped, keyed by primary key."""
+def dump(db_path: Path, *, wanted: tuple[str, ...] = TABLES, align: dict[str, str] | None = None) -> Checkpoint:
+    """Every compared row, decoded and id-remapped, keyed by primary key.
+
+    ``wanted`` lets a caller extend the compared set (parity.learning also reads
+    the FTS rows); ``align`` injects id tokens for ids this module's minting
+    scheme cannot name, and wins over the ones derived here.
+    """
     with contextlib.closing(sqlite3.connect(db_path, timeout=10)) as conn:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("BEGIN")  # One read snapshot for IDs, evidence links and rows.
         conn.row_factory = sqlite3.Row
         remap = _id_map(conn)
+        if align:
+            remap.update(align)
         sources = _observation_sources(conn)
-        tables: dict[str, dict[tuple, dict[str, object]]] = {}
-        for table in TABLES:
+        by_table: dict[str, dict[tuple, dict[str, object]]] = {}
+        for table in wanted:
             columns = conn.execute(f"PRAGMA table_info({table})").fetchall()
             if not columns:
                 continue
@@ -491,8 +506,8 @@ def dump(db_path: Path) -> Checkpoint:
                 if key in rows:
                     raise ValueError(f"{table}: duplicate normalized key {key!r}")
                 rows[key] = values
-            tables[table] = rows
-    return Checkpoint("", tables)
+            by_table[table] = rows
+    return Checkpoint("", by_table)
 
 
 def _observation_sources(conn) -> dict[str, list[str]]:
@@ -668,7 +683,9 @@ def diff(left: list[Checkpoint], right: list[Checkpoint], limit: int = 25) -> li
             )
             break
         label = a.label
-        for table in TABLES:
+        # Whatever the two dumps actually carry, so a caller that compared an
+        # extra table (parity.learning adds the FTS rows) diffs those too.
+        for table in sorted(set(a.tables) | set(b.tables)):
             if table not in a.tables or table not in b.tables:
                 found.append(
                     Divergence(

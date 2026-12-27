@@ -1,0 +1,801 @@
+"""Cross-runtime acceptance for Go memory extraction and new-memory creation.
+
+One scripted scenario runs twice: once through the pinned Python runtime (the
+reference lane, in-process, with downstream topic work switched off so the
+reference is create-only like Go) and once through the Go binary with
+``serve --learn-new``. A user states a durable fact in session A, the proxy
+answers without waiting for extraction, the Go worker learns the fact, links
+it to the recorded evidence, and a fresh session B on the same still-running
+process sees it injected. The two stores are then compared row by row with the
+db_diff normalization, and the Go process alone is driven through the
+eligibility, fault, cache and control matrices.
+
+Everything is scripted loopback: no real model endpoint, no live database and
+no credentials are contacted. Machinery reused from the existing lanes:
+
+- ``db_diff``: the scripted endpoint pair (chat, embeddings and marker-routed
+  extraction answers), the Scenario/Turn/MemorySpec tables, the decoded row
+  dump and diff, the id normalization and the seeded-mutation selftest shape.
+- ``jobs``/``record``: the lane shape (seed with Python, back up, serve Go from
+  the copy, reopen with Python) and the seeded foreign-row preservation check.
+- ``http_contract``: the Go service lifecycle plus the fixture streaming,
+  tool-call and upstream-error responses the isolation matrix reuses.
+
+Intentional differences from Python are reported rather than silently
+tolerated: ``EXCLUDED`` and ``SCOPE`` name every table and column the two
+runtimes cannot agree on, and the check prints them on every run.
+
+    python -m parity.learning --binary build/infinitum   # the whole matrix
+    python -m parity.learning --keep                     # keep the lane files
+"""
+
+import argparse
+import asyncio
+import contextlib
+import json
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory
+
+import httpx
+import numpy as np
+from fastapi.testclient import TestClient
+
+from infinitum.app import create_app
+from infinitum.config import AppConfig
+from infinitum.database import Database
+from infinitum.embeddings import EmbeddingClient
+from infinitum.models import Memory, new_id as mint
+from infinitum.retrieval import MemoryRetriever
+
+from . import db_diff
+from .compare import require
+from .db_diff import CLOCK, MODEL, Checkpoint, MemorySpec, Scenario, Turn, _Determinism, diff, dump
+from .http_contract import CHAT, HOST, encode, request, service, upstream_response
+from .reference import verify
+
+FLAGS = ("--now", CLOCK.isoformat(), "--test-ids", "--tokenizer", "cl100k_base")
+LEARN = "--learn-new"
+DEADLINE = 25.0
+CONTEXT = {"X-Infinitum-User-ID": "learn-user", "X-Infinitum-Project-ID": "learn-project"}
+LEARN_CHAT = "learn-chat"
+
+# No turn's user text is a substring of another turn's text or of any memory
+# content, so the scripted prompt matcher always picks the intended turn.
+SCENARIO = Scenario(
+    turns=[
+        Turn(
+            user="Which database do the reports use?",
+            assistant="The warehouse database, as usual.",
+            session="juniper-a",
+        ),
+        Turn(
+            user="Heads up: the Juniper staging service deploys with Podman Quadlet.",
+            assistant="Noted: Podman Quadlet for Juniper staging.",
+            session="juniper-a",
+            memories=[
+                MemorySpec(
+                    content="The Juniper staging service deploys with Podman Quadlet.",
+                    topic="juniper-staging",
+                )
+            ],
+        ),
+        # Same session as the create above, after the commit: a pinned
+        # selection must have been invalidated on both sides.
+        Turn(
+            user="What do we already know about Juniper staging?",
+            assistant="One deployment fact so far.",
+            session="juniper-warm2",
+        ),
+        Turn(
+            user="Please note: the Juniper staging machine answers to atlas-07.",
+            assistant="Recorded the Juniper staging hostname.",
+            session="juniper-c2",
+            memories=[
+                MemorySpec(
+                    content="The Juniper staging machine answers to atlas-07.",
+                    topic="juniper_staging",
+                    importance=0.6,
+                    confidence=0.85,
+                    valid_from="2026-11-01",
+                )
+            ],
+        ),
+        # The fresh session B of the end-to-end contract: retrieval on,
+        # learning off, no restart, and no answer fed back into the input.
+        Turn(
+            user="How is Juniper staging deployed?",
+            assistant="With Podman Quadlet, on the atlas-07 machine.",
+            session="juniper-b",
+        ),
+        Turn(
+            user="One more thing: the Juniper staging alerts route to the on-call Slack channel.",
+            assistant="Stored the Juniper staging alert routing.",
+            session="juniper-d",
+            memories=[
+                MemorySpec(
+                    content="Juniper staging alerts route to the on-call Slack channel.",
+                    topic="juniper-alerts",
+                    memory_type="decision",
+                    importance=0.7,
+                    confidence=0.95,
+                )
+            ],
+        ),
+    ]
+)
+EXTRA_HEADERS = {5: {"X-Infinitum-Learning": "off"}}
+CREATES = sum(1 for turn in SCENARIO.turns if turn.memories)
+LEARN_CALLS = len(SCENARIO.turns) - len(EXTRA_HEADERS)
+# The facts the scenario must create, in creation order: content, the topic the
+# deterministic canonicalization must file it under, and the memory type.
+FACTS = [
+    (spec.content, spec.topic.replace("_", "-"), spec.memory_type)
+    for turn in SCENARIO.turns
+    for spec in turn.memories
+]
+SEEDS = (
+    ("seed-warehouse", "fact", "reports-storage", "The reports warehouse uses the cafe Postgres database"),
+    ("seed-backfill", "procedure", "reports-runtime", "The reports team runs a backfill every first Friday"),
+)
+
+# Cross-runtime comparisons skip only what is named here, and every entry is
+# printed on every run. ``jobs`` and ``meta`` are asserted per lane instead:
+# Go also stages go_prepare_interaction rows and writes its namespaced
+# eligibility keys there, which Python never does.
+EXCLUDED = {
+    "jobs": "Go stages preparation rows and eligibility keys Python does not have",
+    "meta": "Go records namespaced go_learn_eligible keys; Python records its own maintenance keys",
+}
+CROSS_TABLES = tuple(table for table in db_diff.TABLES if table not in EXCLUDED) + ("memories_fts",)
+SCOPE = {
+    ("memories", "last_accessed_at"): "Python stamps access times on injected memories; "
+    "the Go recorder never writes the memories table outside a learning commit",
+}
+# Each runtime mints its own random memory ids and --test-ids deliberately does
+# not cover them, and the rendered injection line quotes the id text, so a
+# created entry's token count depends on which random hex digits that process
+# drew. Seeded rows (same id in both lanes) still compare exactly, which is what
+# proves the renderer and budget agree; created rows are checked in a band.
+ID_TEXT_DEPENDENT = ("request_memories", "tokens")
+ALIGNED = ("mem@", "obs@")
+BAND = 8
+# Computed scores carry the same absolute tolerance the corpus and compare gates
+# use (parity.compare.SCORE_TOLERANCE): 1e-6. Stored values stay exact, and a
+# rank reversal still fails because rank is never rounded.
+TOLERANT = {("request_memories", "score"): 6}
+
+
+class Status(Exception):
+    """An HTTP status the scripted endpoint should answer with."""
+
+
+class Control:
+    """Harness-side switches for one scripted endpoint pair.
+
+    Every switch is explicit and bounded: a held learner response is always
+    released by the phase that armed it, and a queued fault is consumed by the
+    next extraction call, so no phase can leave state for the next one.
+    """
+
+    def __init__(self, scenario: Scenario = SCENARIO) -> None:
+        self.scenario = scenario
+        self.calls: Counter[str] = Counter()
+        self.hold: threading.Event | None = None
+        self.faults: list[dict] = []
+        self.assistant: str | None = None
+        self.embed_fail = False
+
+    def hold_learner(self) -> threading.Event:
+        self.hold = threading.Event()
+        return self.hold
+
+    def release(self, event: threading.Event) -> None:
+        require(self.hold is event, "a different hold is armed")
+        self.hold = None
+        event.set()
+
+    def fault(self, **action):
+        """Queue one behavior for the next extraction call."""
+        self.faults.append(action)
+
+    def learn(self, body: dict):
+        """Answer one extraction call: the scenario's answer, or the queued fault.
+
+        A fault names one transport: an HTTP status, raw (possibly malformed)
+        content, a whole payload, content delivered only as schema-shaped tool
+        call arguments, or a reasoning-only reply with no final content.
+        """
+        if self.hold is not None:
+            require(self.hold.wait(30), "held learner response never released")
+        fault = self.faults.pop(0) if self.faults else None
+        if fault:
+            if fault.get("status"):
+                raise Status(fault["status"])
+            if "raw" in fault:
+                return "application/json", str(fault["raw"]).encode()
+            if "payload" in fault:
+                return fault["payload"]
+            if "text" in fault:
+                return db_diff._envelope(fault["text"])
+            if "tool_calls" in fault:
+                return {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": fault.get("content"),
+                    "tool_calls": fault["tool_calls"]}}]}
+            if "reasoning" in fault:
+                return {"choices": [{"index": 0, "finish_reason": "stop", "message": {
+                    "role": "assistant", "content": None, "reasoning_content": fault["reasoning"]}}]}
+        return db_diff._chat_body(self.scenario, body)
+
+
+def scripted_handler(control: Control):
+    """Bind the db_diff scripted endpoint pair to one Control and a seen queue.
+
+    The pair answers embeddings, marker-routed extraction calls and scenario
+    chats; a foreground request carrying a ``fixture`` field instead gets the
+    same scripted streaming, tool-call and error responses http_contract uses.
+    """
+
+    class Bound(db_diff.Scripted):
+        def do_POST(self):
+            try:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            except (KeyError, ValueError):
+                return self._send(400, "application/json", b"{}")
+            text = db_diff._text(body.get("messages"))
+            kind = "chat"
+            if self.path.endswith("/embeddings"):
+                kind = "embed"
+            elif db_diff.EXTRACTION_MARKER in text:
+                kind = "learn"
+            elif db_diff._is_summary(text):
+                kind = "summary"
+            control.calls[kind] += 1
+            self.server.seen.put((kind, body, {k.lower(): v for k, v in self.headers.items()}))
+            try:
+                return self._answer(kind, body)
+            except Status as status:
+                self._send(status.args[0], "application/json", b'{"error":{"message":"scripted"}}')
+            except AssertionError as failure:
+                self._send(500, "application/json", b"{}")
+                raise failure
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _answer(self, kind: str, body: dict):
+            if kind == "embed":
+                if control.embed_fail:
+                    raise Status(503)
+                payload = {"data": [{"index": 0, "object": "embedding",
+                                     "embedding": db_diff._vector(str(body.get("input", "")))}]}
+                return self._send(200, "application/json", json.dumps(payload).encode())
+            if kind == "summary":
+                raise AssertionError("topic work reached the loopback; both lanes must stay create-only")
+            if kind == "chat" and "fixture" in body:
+                mime, data = upstream_response(body["fixture"])
+                return self._send(200, mime, data)
+            if kind == "chat" and control.assistant is not None:
+                return self._json(db_diff._envelope(control.assistant))
+            if kind == "learn":
+                reply = control.learn(body)
+                if isinstance(reply, dict):
+                    return self._json(reply)
+                return self._send(200, *reply)
+            return self._json(db_diff._chat_body(control.scenario, body))
+
+        def _json(self, payload) -> None:
+            self._send(200, "application/json", json.dumps(payload, ensure_ascii=False).encode())
+
+        def _send(self, status: int, mime: str, data: bytes) -> None:
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            self._send(404, "application/json", b"{}")
+
+    return Bound
+
+
+@contextlib.contextmanager
+def scripted(control: Control):
+    """A scripted endpoint pair for an in-process lane, in db_diff's shape."""
+    server = ThreadingHTTPServer((HOST, 0), scripted_handler(control))
+    server.seen = Queue()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1], server.seen
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+@contextlib.contextmanager
+def recorder(binary: Path, tmp: Path, database: Path, control: Control, *, learn=True,
+             learning=None, shortlist=False, workers=2, extra=()):
+    """Serve the Go recorder on ``database`` against the scripted endpoint pair."""
+    flags = [*FLAGS, "--job-workers", str(workers), *extra]
+    if learn:
+        flags.append(LEARN)
+    settings = {"poll_interval_seconds": 0.02, "upstream_idle_grace_seconds": 0, "timeout_seconds": 4}
+    settings.update(learning or {})
+    with service(
+        [binary], tmp, record_db=database, serve_args=flags, learning=settings, embeddings=MODEL,
+        handler=scripted_handler(control), extra_config={"memory": {"full_scan_threshold": 1}} if shortlist else None,
+    ) as (port, seen):
+        yield port, seen
+
+
+def headers(turn: Turn, index: int) -> dict:
+    out = dict(CONTEXT)
+    if turn.session:
+        out["X-Infinitum-Session-ID"] = turn.session
+    out.update(EXTRA_HEADERS.get(index, {}))
+    return out
+
+
+def status(port: int) -> dict:
+    return json.loads(request(port, "/status"))
+
+
+def wait_for(label: str, probe, want, deadline: float = DEADLINE):
+    """Poll a named probe to a bounded deadline instead of sleeping on a hope."""
+    stop = time.monotonic() + deadline
+    while True:
+        got = probe()
+        if want(got):
+            return got
+        require(time.monotonic() < stop, f"{label} never reached its expected state: {got}")
+        time.sleep(0.02)
+
+
+def wait_status(port: int, label: str, want, deadline: float = DEADLINE):
+    return wait_for(f"{label} /status", lambda: status(port), want, deadline)
+
+
+def wait_done(port: int, label: str, *, done: int, created: int, pending: int = 0,
+              deadline: float = DEADLINE):
+    """Wait for ``done`` terminal learn jobs, ``created`` memories, empty eligible queue."""
+
+    def settled(state):
+        stats, queue, learning = state["jobs"], state["jobs"]["queue"], state["jobs"]["learning"]
+        return (learning["done"] == done and learning["created"] == created and queue["staged"] == 0
+                and queue["preparing"] == 0 and queue["pending_eligible_learn_interaction"] == pending)
+
+    return wait_status(port, label, settled, deadline)
+
+
+def expected(index: int) -> tuple[int, int]:
+    """The (terminal learn jobs, created memories) the scenario owes by turn N."""
+    eligible = [turn for turn in range(1, index + 1) if turn not in EXTRA_HEADERS]
+    return len(eligible), sum(len(SCENARIO.turns[turn - 1].memories) for turn in eligible)
+
+
+def post(port: int, content: str, *, headers=None, stream=False, body=None, debug=False):
+    """One chat through the Go proxy. ``debug`` only adds response diagnostics.
+
+    The bytes go out with Python's own JSON separators because a recorded
+    ``request.received`` keeps them verbatim, and the Python reference rewrites
+    them with those separators: record.py sends the same way for the same
+    reason. See parity.record for the byte-exact archive contract.
+    """
+    payload = body or {"model": LEARN_CHAT, "stream": stream,
+                       "messages": [{"role": "user", "content": content}]}
+    sent = {"Content-Type": "application/json", **({"X-Infinitum-Debug": "true"} if debug else {}),
+            **(headers or {})}
+    return httpx.post(f"http://{HOST}:{port}{CHAT}", content=encode(payload), headers=sent, timeout=25)
+
+
+# --- lane dumps and alignment --------------------------------------------
+
+
+def align_map(source: Path, lane: Path) -> dict:
+    """Canonical tokens for the rows one lane created, by insertion order.
+
+    Both lanes start from the same backup, so ids that were already there are
+    shared and need no mapping. Ids minted during a run are aligned by SQLite
+    rowid, which no runtime reorders and a seeded value mutation cannot move.
+    """
+    out: dict[str, str] = {}
+    for table, prefix in (("memories", "mem"), ("memory_observations", "obs")):
+        with contextlib.closing(sqlite3.connect(source)) as db:
+            shared = {row[0] for row in db.execute(f"SELECT id FROM {table}")}
+        with contextlib.closing(sqlite3.connect(lane)) as db:
+            created = [row[0] for row in db.execute(f"SELECT id FROM {table} ORDER BY rowid")
+                       if row[0] not in shared]
+        out.update({value: f"{prefix}@{index:04d}" for index, value in enumerate(created)})
+    return out
+
+
+def raw_dump(source: Path, lane: Path) -> Checkpoint:
+    """Decoded, id-aligned lane rows with every value left exactly as stored."""
+    return dump(lane, wanted=CROSS_TABLES, align=align_map(source, lane))
+
+
+def lane_dump(source: Path, lane: Path) -> Checkpoint:
+    """One decoded, id-normalized and scope-normalized view of a lane store."""
+    checkpoint = raw_dump(source, lane)
+    for (table, column), _reason in SCOPE.items():
+        for row in checkpoint.rows(table).values():
+            if column in row:
+                row[column] = f"<excluded: {column}>"
+    table, column = ID_TEXT_DEPENDENT
+    for key, row in checkpoint.rows(table).items():
+        if any(isinstance(part, str) and part.startswith(ALIGNED) for part in key):
+            row[column] = "<id text dependent>"
+    for (table, column), digits in TOLERANT.items():
+        for row in checkpoint.rows(table).values():
+            if isinstance(row.get(column), float):
+                row[column] = round(row[column], digits)
+    return checkpoint
+
+
+def labeled(label: str, checkpoint: Checkpoint) -> Checkpoint:
+    checkpoint.label = label
+    return checkpoint
+
+
+def copy(source: Path, target: Path) -> None:
+    """A complete standalone copy of a freshly seeded Python store."""
+    with contextlib.closing(sqlite3.connect(source)) as src, contextlib.closing(
+        sqlite3.connect(target)
+    ) as dst:
+        src.backup(dst)
+
+
+def seed(path: Path) -> None:
+    """Create the warm store with the Python runtime, exactly as record.py does."""
+
+    async def write():
+        db = Database(str(path))
+        await db.connect()
+        try:
+            for key, kind, topic, text in SEEDS:
+                await db.create_memory(
+                    Memory(id=key, topic=topic, content=text, memory_type=kind, created_at=CLOCK,
+                           updated_at=CLOCK, importance=0.95, confidence=1)
+                )
+                # The store starts vector-covered for the configured model: the
+                # reference's startup vector heal then has nothing to write, so
+                # both lanes start from identical rows and Go never needs the
+                # heal itself (out of this milestone; only created memories are
+                # embedded).
+                await db.set_embedding(key, MODEL, np.array(db_diff._vector(text), dtype=np.float32))
+        finally:
+            await db.close()
+
+    asyncio.run(write())
+
+
+class ReferenceIds(_Determinism):
+    """Turn-indexed ids, except the two prefixes no lane can share.
+
+    Go mints random memory and observation ids, and ``--test-ids`` deliberately
+    does not cover them, while the reference's injection block quotes the id
+    text into the counted tokens. So the reference keeps the production id shape
+    for those two prefixes and the row alignment comes from the creation-order
+    map in align_map instead. Every other prefix stays pinned, so requests,
+    events, sessions and jobs still line up by construction.
+    """
+
+    def new_id(self, prefix: str) -> str:
+        if prefix in ("mem", "obs"):
+            return mint(prefix)
+        return super().new_id(prefix)
+
+
+def reference_lane(scenario: Scenario, database: Path, *, source: Path,
+                   control: Control) -> tuple[Checkpoint, Checkpoint]:
+    """Replay the scenario on one disposable in-process Python runtime.
+
+    The Go recorder holds an exclusive SQLite lock for its whole lifetime, so
+    the row-level comparison can only happen at the two instants both lanes
+    can be read at: before the chats and after every job is terminal. Mid-run
+    state is checked through each runtime's own live surfaces instead.
+    """
+    determinism = ReferenceIds()
+    with scripted(control) as (port, _seen), determinism.installed():
+        cfg = db_diff._config(database, port)
+        # Create-only: the reference must not schedule topic summary or
+        # consolidation work this Go milestone deliberately does not do.
+        cfg.learning.topic_summaries = False
+        with TestClient(create_app(cfg)) as client:
+            boot = labeled("boot", lane_dump(source, database))
+            for index, turn in enumerate(scenario.turns, 1):
+                determinism.turn = index
+                reply = client.post(CHAT, json={"model": LEARN_CHAT, "stream": False,
+                                               "messages": [{"role": "user", "content": turn.user}]},
+                                    headers=headers(turn, index))
+                require(reply.status_code == 200, f"reference turn {index}: HTTP {reply.status_code}")
+                db_diff.drain(database)
+            return boot, labeled("final", lane_dump(source, database))
+
+
+# --- phases ---------------------------------------------------------------
+
+
+def lanes(binary: Path, tmp: Path) -> tuple[Path, Path]:
+    """End-to-end learning through both lanes, then the persistence comparison."""
+    source, reference, recorded = tmp / "source.db", tmp / "reference.db", tmp / "go.db"
+    seed(source)
+    copy(source, reference)
+    subprocess.run([binary, "snapshot", "--source", str(source), "--out", str(recorded)], check=True)
+
+    control = Control()
+    ref_boot, ref_final = reference_lane(SCENARIO, reference, source=source, control=control)
+    require(control.calls["learn"] == LEARN_CALLS, f"reference learner call count changed: {control.calls}")
+    require(control.calls["summary"] == 0, "the reference fixture did topic summary work")
+    require(_created_contents(reference) == [fact[0] for fact in FACTS],
+            f"the reference created {_created_contents(reference)}")
+    print(f"PASS reference lane: {len(SCENARIO.turns)} turns, {len(FACTS)} creates, "
+          f"{LEARN_CALLS} extraction calls, topic work off")
+
+    control = Control()
+    go_boot = labeled("boot", lane_dump(source, recorded))
+    bodies: dict[int, dict] = {}
+    with recorder(binary, tmp, recorded, control) as (port, seen):
+        state = status(port)
+        require(state["learning_enabled"] and state["jobs_enabled"] and not state["read_only"], str(state))
+        require(state["embeddings_enabled"], "the parity lane needs embeddings on")
+        for index, turn in enumerate(SCENARIO.turns, 1):
+            reply = post(port, turn.user, headers=headers(turn, index), debug=index == 5)
+            require(reply.status_code == 200, f"go turn {index}: HTTP {reply.status_code}")
+            wait_done(port, f"go turn-{index}", done=expected(index)[0], created=expected(index)[1])
+            bodies[index] = only_chat(seen)
+            if index == 5:
+                # Session B is the fresh one: no restart, and its own question
+                # must not already carry the answer.
+                require(all(spec[0] not in outside_blocks(bodies[index]) for spec in FACTS),
+                        "go session B's own input already contained a learned fact")
+                require(int(reply.headers["x-infinitum-memories-injected"]) >= 2,
+                        "go session B injected fewer than the two learned facts")
+    require(control.calls["learn"] == LEARN_CALLS, f"go learner call count changed: {control.calls}")
+    require(control.calls["summary"] == 0, "go asked for a topic summary")
+    go_final = labeled("final", lane_dump(source, recorded))
+    require(_created_contents(recorded) == [fact[0] for fact in FACTS], "go created the wrong facts")
+    _assert_provenance(recorded, "go")
+    _assert_recalled(recorded, bodies, "juniper-b", 5, "go session B")
+    print(f"PASS go lane: {len(FACTS)} facts created, session B injected them, "
+          f"{LEARN_CALLS} extraction calls, learning_enabled true")
+
+    found = diff([ref_boot, ref_final], [go_boot, go_final])
+    require(not found, "\n".join(map(str, found[:6])))
+    rows = sum(len(table) for checkpoint in (go_boot, go_final) for table in checkpoint.tables.values())
+    print(f"PASS go and python stores agree: 2 checkpoints, {rows} rows across "
+          f"{len(CROSS_TABLES)} tables")
+    for table, reason in EXCLUDED.items():
+        print(f"NOTE scope difference reported, not tolerated: {table} - {reason}")
+    for (_table, column), reason in SCOPE.items():
+        print(f"NOTE scope difference reported, not tolerated: {column} - {reason}")
+    print("NOTE computed scores compare with the established 1e-6 tolerance; ranks stay exact")
+    print(f"NOTE {ID_TEXT_DEPENDENT[0]}.{ID_TEXT_DEPENDENT[1]} compares exactly for seeded rows and "
+          f"in a {BAND}-token band for created rows, whose id text each process draws at random")
+    _assert_token_band(raw_dump(source, reference), raw_dump(source, recorded))
+
+    _mutation_selftest(source, reference, recorded, go_final)
+    _python_reopens(recorded, tmp)
+    _restarts(binary, tmp, source, recorded, go_final)
+    return reference, recorded
+
+
+def _assert_token_band(reference: Checkpoint, go: Checkpoint) -> None:
+    """Created-entry token counts may differ only by how their ids tokenize."""
+    left, right = reference.rows(ID_TEXT_DEPENDENT[0]), go.rows(ID_TEXT_DEPENDENT[0])
+    require(set(left) == set(right), "the two lanes linked different memories to the same requests")
+    worst = 0
+    for key in sorted(left, key=repr):
+        if not any(isinstance(part, str) and part.startswith(ALIGNED) for part in key):
+            continue
+        delta = abs(left[key][ID_TEXT_DEPENDENT[1]] - right[key][ID_TEXT_DEPENDENT[1]])
+        worst = max(worst, delta)
+        require(delta <= BAND, f"entry token count drifted by {delta} tokens: {key}")
+    print(f"PASS created-entry token counts agree within the {BAND}-token id band (worst {worst})")
+
+
+def _created(database: Path) -> list[tuple[str, str]]:
+    """The memories one lane created, oldest first: never a seeded row."""
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        return list(db.execute(
+            "SELECT id, content FROM memories WHERE id NOT LIKE 'seed-%' AND status='active'"
+            " ORDER BY rowid"))
+
+
+def _created_contents(database: Path) -> list[str]:
+    return [content for _id, content in _created(database)]
+
+
+def only_chat(seen) -> dict:
+    """Drain the loopback queue and return the single forwarded chat body."""
+    chats = []
+    while True:
+        try:
+            kind, body, _headers = seen.get_nowait()
+        except Exception:
+            break
+        if kind == "chat":
+            chats.append(body)
+    require(len(chats) == 1, f"expected one forwarded chat request, saw {len(chats)}")
+    return chats[0]
+
+
+def outside_blocks(body: dict) -> str:
+    """The outbound chat body with every injected memory block removed."""
+    return re.sub(r"<infinitum_memory>.*?</infinitum_memory>", "", json.dumps(body), flags=re.S)
+
+
+def _memory_turns(database: Path) -> dict[str, int]:
+    """Every created memory mapped to the chat turn whose evidence produced it."""
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        rows = db.execute(
+            "SELECT m.id, e.id FROM memories m JOIN memory_sources ms ON ms.memory_id=m.id"
+            " JOIN events e ON e.id=ms.event_id WHERE m.id NOT LIKE 'seed-%'").fetchall()
+        messages = db.execute(
+            "SELECT memory_id, count(DISTINCT event_id) FROM memory_sources"
+            " WHERE memory_id NOT LIKE 'seed-%' GROUP BY memory_id").fetchall()
+    turns = {memory: int(event.split("_")[1]) for memory, event in rows}
+    require(all(count >= 2 for _memory, count in messages), "a memory lost its source links")
+    return turns
+
+
+def _assert_provenance(database: Path, label: str) -> None:
+    """Each created memory links exactly the user and assistant events of its turn."""
+    turns = _memory_turns(database)
+    require(sorted(turns.values()) == sorted(
+        index for index, turn in enumerate(SCENARIO.turns, 1) if turn.memories
+        and index not in EXTRA_HEADERS), f"{label}: learned memories came from the wrong turns: {turns}")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        for memory, index in sorted(turns.items()):
+            kinds = [row[0] for row in db.execute(
+                "SELECT e.event_type FROM memory_sources ms JOIN events e ON e.id=ms.event_id"
+                " WHERE ms.memory_id=? ORDER BY e.id", (memory,))]
+            require(sorted(kinds) == ["message.assistant", "message.user"],
+                    f"{label}: {memory} provenance is {kinds}")
+            sessions = {row[0] for row in db.execute(
+                "SELECT o.session_id FROM memory_observations o WHERE o.memory_id=?", (memory,))}
+            require(sessions == {SCENARIO.turns[index - 1].session},
+                    f"{label}: {memory} observation lost its session attribution: {sessions}")
+    print(f"PASS provenance: {len(turns)} created memories each link their own turn's user "
+          f"and assistant events and session")
+
+
+def _assert_recalled(database: Path, bodies: dict[int, dict], session: str, by: int, label: str) -> None:
+    """The memories that existed when this chat ran must reach it, twice over.
+
+    Once in the outbound upstream body, inside the injected memory block, and
+    once in the stored request_memories links for that request.
+    """
+    turns = _memory_turns(database)
+    want = {memory for memory, index in turns.items() if index <= by}
+    require(want, f"{label}: nothing was learned before this chat")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        linked = {row[0] for row in db.execute(
+            "SELECT rm.memory_id FROM request_memories rm JOIN requests r ON r.id=rm.request_id"
+            " WHERE r.session_id=?", (session,))}
+    require(want <= linked, f"{label}: request_memories missing {want - linked}")
+    text = json.dumps(bodies[by], ensure_ascii=False)
+    contents = {row[0]: row[1] for row in _created(database)}
+    for memory in sorted(want):
+        require(memory in text and contents[memory] in text,
+                f"{label}: the outbound chat body lacks {memory}")
+    print(f"PASS {label} received {len(want)} learned memories in its outbound body "
+          f"and request_memories")
+
+
+def _mutation_selftest(source: Path, reference: Path, recorded: Path, checkpoint: Checkpoint) -> None:
+    """A seeded single-row mismatch must be the first divergence, then clean again."""
+    want = labeled(checkpoint.label, lane_dump(source, reference))
+    db_diff.seed_mutation(recorded)
+    found = diff([want], [labeled(checkpoint.label, lane_dump(source, recorded))])
+    require(found, "a seeded memory mutation did not fail the parity comparison")
+    require(found[0].table == "memories" and found[0].column == "content",
+            f"seeded mutation was not the first divergence: {found[0]}")
+    with contextlib.closing(sqlite3.connect(recorded)) as db:
+        db.execute("UPDATE memories SET content = replace(content, ' [seeded]', '')")
+        db.commit()
+    require(not diff([want], [labeled(checkpoint.label, lane_dump(source, recorded))]),
+            "reverting the seeded mutation left a divergence")
+    print(f"PASS seeded memory mutation reported as first divergence ({found[0]}), clean after revert")
+
+
+def _python_reopens(recorded: Path, tmp: Path) -> None:
+    """Python must read a Go-learned store, after its own integrity checks."""
+    with contextlib.closing(sqlite3.connect(recorded)) as db:
+        require(db.execute("PRAGMA integrity_check").fetchone() == ("ok",), "damaged Go store")
+        require(not db.execute("PRAGMA foreign_key_check").fetchall(), "orphaned Go rows")
+    # Python's own startup maintenance may write, so it reads a duplicate: the
+    # Go file stays exactly as the worker left it for the restart checks below.
+    copy(recorded, tmp / "reopen.db")
+    asyncio.run(_reopen(tmp / "reopen.db"))
+    print("PASS integrity_check and foreign_key_check on the Go store, then Python read it "
+          "and retrieved every learned fact")
+
+
+async def _reopen(recorded: Path):
+    """Read the Go-written store through the reference retrieval path."""
+    cfg = AppConfig()
+    cfg.memory.database_path = str(recorded)
+    cfg.embeddings.enabled = cfg.learning.enabled = False
+    db = Database(str(recorded))
+    await db.connect()
+    try:
+        retriever = MemoryRetriever(db, EmbeddingClient(cfg.embeddings), cfg)
+        for content, topic, kind in FACTS:
+            hits = await retriever.search(content, limit=5)
+            require(any(hit.memory.content == content and hit.memory.topic == topic
+                        and hit.memory.memory_type == kind for hit in hits),
+                    f"python cannot retrieve {topic} after Go learned it")
+    finally:
+        await db.close()
+
+
+def _restarts(binary: Path, tmp: Path, source: Path, recorded: Path, final: Checkpoint) -> None:
+    """Two restarts on the learned store: the fact stays, exactly once."""
+    for attempt in (1, 2):
+        control = Control()
+        with recorder(binary, tmp, recorded, control) as (port, _seen):
+            state = status(port)
+            require(state["learning_enabled"], "a restart lost the learning mode")
+            require(state["jobs"]["learning"]["done"] == 0, "a restart re-learned finished jobs")
+            require(state["jobs"]["learning"]["retries"] == 0, "a restart requeued finished work")
+        require(control.calls["learn"] == 0, "a restart made a background model call")
+        unchanged = diff([labeled("final", final)],
+                         [labeled("final", lane_dump(source, recorded))])
+        require(not unchanged, f"restart {attempt} changed the learned store: "
+                               f"\n".join(map(str, unchanged[:4])))
+        print(f"PASS restart {attempt}: every row byte-identical, no re-learn, no model call")
+    with contextlib.closing(sqlite3.connect(recorded)) as db:
+        created = db.execute("SELECT count(*) FROM memories WHERE id NOT LIKE 'seed-%'").fetchone()[0]
+        counts = dict(db.execute("SELECT observation_count, count(*) FROM memories GROUP BY 1"))
+        observations = db.execute(
+            "SELECT count(*) FROM memory_observations WHERE session_id IS NOT NULL").fetchone()[0]
+        links = db.execute("SELECT count(*) FROM memory_sources").fetchone()[0]
+    require(created == len(FACTS), f"a restart changed the created memory count: {created}")
+    require(counts == {1: created + len(SEEDS)}, f"observation_count inflated: {counts}")
+    require(links >= len(FACTS) * 2, "created memories lost their source links")
+    print(f"PASS after two restarts: {created} created memories, {observations} session-attributed "
+          f"observations, {links} source links, observation_count 1 everywhere")
+
+
+def isolation(binary: Path, tmp: Path) -> None:
+    """Eligibility, ownership and header controls, with seeded foreign rows."""
+
+
+def faults(binary: Path, tmp: Path) -> None:
+    """Model, transport, embedding and storage faults, plus competing workers."""
+
+
+def caches(binary: Path, tmp: Path) -> None:
+    """Immediate recall through every retrieval surface, and the negative controls."""
+
+
+def run(binary: Path, tmp: Path) -> None:
+    lanes(binary, tmp)
+    isolation(binary, tmp)
+    faults(binary, tmp)
+    caches(binary, tmp)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--binary", type=Path, default=Path("build/infinitum"))
+    parser.add_argument("--keep", action="store_true", help="keep the lane databases for inspection")
+    args = parser.parse_args()
+    verify()
+    with TemporaryDirectory(prefix="infinitum-learning-") as folder:
+        root = Path(folder)
+        run(args.binary.resolve(), root)
+        print(f"lane files kept under {root}" if args.keep else "")

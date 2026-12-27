@@ -107,28 +107,40 @@ def request(port, route, body=None, headers=None):
 
 
 @contextmanager
-def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learning=None):
-    with ThreadingHTTPServer((HOST, 0), Scripted) as mock:
+def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learning=None,
+            embeddings=None, handler=Scripted, extra_config=None):
+    """Run one service against a scripted loopback upstream.
+
+    ``handler`` may replace the scripted endpoint pair (parity.learning routes
+    embeddings and marker-matched extraction calls through it too),
+    ``embeddings`` names a model so the same loopback also serves vectors, and
+    ``extra_config`` merges further top-level YAML sections. All three default
+    to the previous behaviour, so every existing lane stays exactly as it was.
+    """
+    with ThreadingHTTPServer((HOST, 0), handler) as mock:
         mock.seen = Queue()
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             port = sock.getsockname()[1]
         cfg = tmp / "test.yaml"
-        cfg.write_bytes(
-            encode(
-                {
-                    "server": {"host": HOST, "port": port, "log_level": "warning"},
-                    "memory": {"database_path": str(tmp / "service.db")},
-                    "upstream": {
-                        "base_url": f"http://{HOST}:{mock.server_port}/v1",
-                        "timeout_seconds": 5,
-                    },
-                    "learning": {
-                        "enabled": True, "upstream_idle_grace_seconds": 600, **(learning or {}),
-                    },
-                }
-            )
-        )
+        document = {
+            "server": {"host": HOST, "port": port, "log_level": "warning"},
+            "memory": {"database_path": str(tmp / "service.db")},
+            "upstream": {
+                "base_url": f"http://{HOST}:{mock.server_port}/v1",
+                "timeout_seconds": 5,
+            },
+            "learning": {
+                "enabled": True, "upstream_idle_grace_seconds": 600, **(learning or {}),
+            },
+        }
+        if embeddings:
+            document["embeddings"] = {
+                "enabled": True, "base_url": f"http://{HOST}:{mock.server_port}/v1",
+                "model": embeddings, "timeout_seconds": 5,
+            }
+        document.update(extra_config or {})
+        cfg.write_bytes(encode(document))
         env = dict(os.environ, NO_PROXY=HOST, no_proxy=HOST)
         thread = threading.Thread(target=mock.serve_forever, daemon=True)
         thread.start()
