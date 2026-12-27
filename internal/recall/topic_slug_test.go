@@ -11,9 +11,9 @@ import (
 // reference (src/infinitum/text.py). They prove byte-parity of the learner
 // primitives before canonicalization is built on top (critic D15).
 type slugCase struct {
-	A, B  string
-	Sim   float64 `json:"sim"`
-	C     string  `json:"c"`
+	A, B string
+	Sim  float64 `json:"sim"`
+	C    string  `json:"c"`
 }
 
 func TestTopicSlugParity(t *testing.T) {

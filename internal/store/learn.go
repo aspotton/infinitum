@@ -32,8 +32,8 @@ const (
 	insertMemory = `INSERT INTO memories(id,memory_type,topic,content,status,importance,confidence,
         observation_count,created_at,updated_at,last_accessed_at,superseded_by,metadata_json,
         valid_from,valid_until,observed_at) VALUES(?,?,?,?,'active',?,?,?,?,?,NULL,NULL,?,?,?,?)`
-	insertMemorySource      = "INSERT OR IGNORE INTO memory_sources(memory_id,event_id) VALUES(?,?)"
-	insertObservation       = `INSERT OR IGNORE INTO memory_observations(id,memory_id,observed_at,session_id,
+	insertMemorySource = "INSERT OR IGNORE INTO memory_sources(memory_id,event_id) VALUES(?,?)"
+	insertObservation  = `INSERT OR IGNORE INTO memory_observations(id,memory_id,observed_at,session_id,
         evidence_type,evidence_weight,confidence,fingerprint,metadata_json)
         VALUES(?,?,?,?, 'user_assertion',1.0,?,?,?)`
 	insertObservationSource = "INSERT OR IGNORE INTO memory_observation_sources(observation_id,event_id) VALUES(?,?)"
@@ -255,8 +255,8 @@ func (q *Queue) IncrementMeta(ctx context.Context, key string) error {
 // shape. Vector is nil when embeddings are disabled, unavailable or invalid;
 // the memory then stays lexical. A malformed vector never recreates a row.
 type MemoryRow struct {
-	Type, Topic, Content  string
-	Meta                  string
+	Type, Topic, Content   string
+	Meta                   string
 	Importance, Confidence float64
 	From, Until, Observed  *string
 	Sources                []string

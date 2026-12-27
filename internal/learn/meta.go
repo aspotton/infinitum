@@ -90,4 +90,3 @@ func hex4(r rune) string {
 	out := []byte{digits[byte(r>>12)&0xf], digits[byte(r>>8)&0xf], digits[byte(r>>4)&0xf], digits[byte(r)&0xf]}
 	return string(out)
 }
-

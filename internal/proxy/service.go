@@ -293,9 +293,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 }
 
 type turn struct {
-	preparation      *store.InteractionJob
-	skipReason       string
-	ordinal          uint64
+	preparation *store.InteractionJob
+	skipReason  string
+	ordinal     uint64
 	*Server
 	r                                                  *http.Request
 	engine                                             *recall.Engine

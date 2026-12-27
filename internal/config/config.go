@@ -36,22 +36,22 @@ type Learning struct {
 }
 
 type Memory struct {
-	StreamReasoning string   `yaml:"stream_reasoning"`
-	ReasoningFields []string `yaml:"reasoning_delta_fields"`
-	Tools           bool     `yaml:"tools_enabled"`
-	Enabled         bool     `yaml:"enabled"`
-	Candidates      int      `yaml:"retrieve_candidates"`
-	Threshold       int      `yaml:"full_scan_threshold"`
-	Minimum         float64  `yaml:"minimum_retrieval_score"`
-	Relevance       float64  `yaml:"minimum_relevance_score"`
-	Inject          int      `yaml:"inject_max_memories"`
-	Dedup           float64  `yaml:"dedup_similarity"`
-	HalfLife        float64  `yaml:"freshness_half_life_days"`
-	Reinforce       float64  `yaml:"reinforce_similarity"`
-	ReinforceSemantic float64 `yaml:"reinforce_semantic_similarity"`
-	EpisodicDays    float64  `yaml:"episodic_retention_days"`
-	CanonicalFloor  float64  `yaml:"topic_canonical_floor"`
-	PromptTopics    int      `yaml:"topic_canonicalization_prompt_topics"`
+	StreamReasoning   string   `yaml:"stream_reasoning"`
+	ReasoningFields   []string `yaml:"reasoning_delta_fields"`
+	Tools             bool     `yaml:"tools_enabled"`
+	Enabled           bool     `yaml:"enabled"`
+	Candidates        int      `yaml:"retrieve_candidates"`
+	Threshold         int      `yaml:"full_scan_threshold"`
+	Minimum           float64  `yaml:"minimum_retrieval_score"`
+	Relevance         float64  `yaml:"minimum_relevance_score"`
+	Inject            int      `yaml:"inject_max_memories"`
+	Dedup             float64  `yaml:"dedup_similarity"`
+	HalfLife          float64  `yaml:"freshness_half_life_days"`
+	Reinforce         float64  `yaml:"reinforce_similarity"`
+	ReinforceSemantic float64  `yaml:"reinforce_semantic_similarity"`
+	EpisodicDays      float64  `yaml:"episodic_retention_days"`
+	CanonicalFloor    float64  `yaml:"topic_canonical_floor"`
+	PromptTopics      int      `yaml:"topic_canonicalization_prompt_topics"`
 }
 type Context struct {
 	Window    int    `yaml:"model_context_window"`

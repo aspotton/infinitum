@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	maxLearningResponse = 8 << 20
+	maxLearningResponse  = 8 << 20
 	maxEmbeddingResponse = 4 << 20
 )
 
@@ -30,8 +30,8 @@ type chatResponse struct {
 			Content          json.RawMessage `json:"content"`
 			ToolCalls        json.RawMessage `json:"tool_calls"`
 			FunctionCall     json.RawMessage `json:"function_call"`
-			ReasoningContent *string           `json:"reasoning_content"`
-			Reasoning        *string           `json:"reasoning"`
+			ReasoningContent *string         `json:"reasoning_content"`
+			Reasoning        *string         `json:"reasoning"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
