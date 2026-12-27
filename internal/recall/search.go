@@ -148,7 +148,7 @@ func cosine[T float32 | float64](a, b []float32) float64 {
 
 func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, error) {
 	tr := Trace{Mode: "full"}
-	count, err := e.cache.count()
+	count, err := e.cache.activeCount()
 	if err != nil {
 		return nil, tr, err
 	}
@@ -162,7 +162,7 @@ func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, err
 		terms[part] = true
 	}
 	var filters *store.ScanFilters
-	if index := e.cache.ready.Load(); index != nil {
+	if index := e.cache.fresh(); index != nil {
 		filters = index.filters
 	}
 	ids, reason, err := e.db.Shortlist(slices.Sorted(maps.Keys(terms)), string(f.normalized), ceiling, filters)

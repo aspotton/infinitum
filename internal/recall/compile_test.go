@@ -69,19 +69,19 @@ func TestSessionCacheIsolation(t *testing.T) {
 	c := new(sessionCache)
 	k := key{"chat", "adam", "one"}
 	b := Block{IDs: []string{"mem1"}, Tokens: 10}
-	c.put(k, b)
+	c.put(0, k, b)
 	b.IDs[0] = "other"
-	if _, ok := c.take(key{"chat", "adam", "two"}, 10); ok {
+	if _, ok := c.take(0, key{"chat", "adam", "two"}, 10); ok {
 		t.Fatal("cross-project cache hit")
 	}
-	got, ok := c.take(k, 10)
+	got, ok := c.take(0, k, 10)
 	if !ok || got.IDs[0] != "mem1" {
 		t.Fatal("lost session")
 	}
-	if _, ok = c.take(k, 9); ok {
+	if _, ok = c.take(0, k, 9); ok {
 		t.Fatal("cached block exceeds budget")
 	}
-	if _, ok = c.take(k, 10); ok {
+	if _, ok = c.take(0, k, 10); ok {
 		t.Fatal("over-budget block retained")
 	}
 }
@@ -114,13 +114,13 @@ func TestRecordingFields(t *testing.T) {
 	tokens, _ := approximate("[fact | topic=t | confidence=0.60 | importance=0.80 | memory=a]\nabc")
 	expected := store.Injection{ID: "a", Score: .67, Tokens: tokens}
 	var cache sessionCache
-	cache.put(key{}, b)
+	cache.put(0, key{}, b)
 	if len(b.Injections) != 1 || b.Injections[0] != expected {
 		t.Fatal(b.Injections)
 	}
 	b.Injections[0].ID = "mutated"
 	for range 2 {
-		got, ok := cache.take(key{}, 1000)
+		got, ok := cache.take(0, key{}, 1000)
 		if !ok || len(got.Injections) != 1 || got.Injections[0] != expected {
 			t.Fatal(got)
 		}

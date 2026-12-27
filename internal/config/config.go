@@ -17,15 +17,22 @@ type Upstream struct {
 	Timeout     float64 `yaml:"timeout_seconds"`
 }
 
-// Learning contains only the queue settings used by the opt-in Go workers.
+// Learning holds the queue settings used by the opt-in Go workers. The model
+// keys matter only while --learn-new extraction is enabled. ExtraBody stays
+// nil until YAML names it, so the reference's tool_choice default survives.
 type Learning struct {
-	Enabled         bool    `yaml:"enabled"`
-	SkipSubsessions bool    `yaml:"skip_subsessions"`
-	SkipBusy        bool    `yaml:"skip_when_upstream_busy"`
-	Grace           float64 `yaml:"upstream_idle_grace_seconds"`
-	Poll            float64 `yaml:"poll_interval_seconds"`
-	Timeout         float64 `yaml:"timeout_seconds"`
-	Attempts        int     `yaml:"max_attempts"`
+	Enabled         bool           `yaml:"enabled"`
+	SkipSubsessions bool           `yaml:"skip_subsessions"`
+	SkipBusy        bool           `yaml:"skip_when_upstream_busy"`
+	Grace           float64        `yaml:"upstream_idle_grace_seconds"`
+	Poll            float64        `yaml:"poll_interval_seconds"`
+	Timeout         float64        `yaml:"timeout_seconds"`
+	Attempts        int            `yaml:"max_attempts"`
+	Model           string         `yaml:"model"`
+	BaseURL         string         `yaml:"base_url"`
+	APIKey          string         `yaml:"api_key"`
+	MaxTokens       int            `yaml:"max_tokens"`
+	ExtraBody       map[string]any `yaml:"extra_body"`
 }
 
 type Memory struct {
@@ -40,6 +47,11 @@ type Memory struct {
 	Inject          int      `yaml:"inject_max_memories"`
 	Dedup           float64  `yaml:"dedup_similarity"`
 	HalfLife        float64  `yaml:"freshness_half_life_days"`
+	Reinforce       float64  `yaml:"reinforce_similarity"`
+	ReinforceSemantic float64 `yaml:"reinforce_semantic_similarity"`
+	EpisodicDays    float64  `yaml:"episodic_retention_days"`
+	CanonicalFloor  float64  `yaml:"topic_canonical_floor"`
+	PromptTopics    int      `yaml:"topic_canonicalization_prompt_topics"`
 }
 type Context struct {
 	Window    int    `yaml:"model_context_window"`
@@ -94,9 +106,9 @@ type Config struct {
 
 func Defaults() Config {
 	return Config{
-		Learning:   Learning{Enabled: true, SkipSubsessions: true, SkipBusy: true, Grace: 5, Poll: 1, Timeout: 600, Attempts: 5},
+		Learning:   Learning{Enabled: true, SkipSubsessions: true, SkipBusy: true, Grace: 5, Poll: 1, Timeout: 600, Attempts: 5, MaxTokens: 1024},
 		Upstream:   Upstream{BaseURL: "http://localhost:4000/v1", Timeout: 300, Passthrough: true},
-		Memory:     Memory{StreamReasoning: "live", ReasoningFields: []string{"reasoning_content", "reasoning"}, Enabled: true, Tools: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120},
+		Memory:     Memory{StreamReasoning: "live", ReasoningFields: []string{"reasoning_content", "reasoning"}, Enabled: true, Tools: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120, Reinforce: .86, ReinforceSemantic: .90, EpisodicDays: 30, CanonicalFloor: .85, PromptTopics: 40},
 		Context:    Context{Window: 262144, Output: 32768, Free: 16384, MaxMemory: 100000, Role: "system", Position: "suffix"},
 		Embeddings: Embeddings{BaseURL: "http://localhost:8000/v1", Timeout: 60, MaxInput: 4096, Model: "text-embedding-3-small"},
 		Affinity: Affinity{Enabled: true, DeriveProject: true,
@@ -152,6 +164,7 @@ func Load(path string) (Config, error) {
 	}
 	m, c := cfg.Memory, cfg.Context
 	if !(cfg.Weights.Total() > 0) || m.Candidates < 1 || m.Candidates > 1_000_000 || m.Threshold < 0 || m.Inject < 1 ||
+		m.EpisodicDays < 0 || !(m.CanonicalFloor >= 0 && m.CanonicalFloor <= 1) || m.PromptTopics < 0 || m.PromptTopics > 1000 ||
 		c.Window < 0 || c.Output < 0 || c.Free < 0 || c.MaxMemory < 0 ||
 		(c.Role != "developer" && c.Role != "system") || (c.Position != "suffix" && c.Position != "prefix") {
 		return Config{}, errors.New("invalid retrieval weights, limits or injection settings")

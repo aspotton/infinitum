@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"sync"
 	"time"
 
@@ -43,16 +44,19 @@ type Compiled struct {
 type key struct{ session, user, project string }
 type entry struct {
 	key
+	gen uint64
 	Block
 }
 
 // Never hold the cache lock during a database read, embedding or HTTP call.
+// Entries carry the corpus generation at pin time; a learning commit makes
+// every pin miss and recomputes, preserving warm hits otherwise.
 type sessionCache struct {
 	sync.Mutex
 	entries []entry
 }
 
-func (c *sessionCache) take(k key, budget int) (Block, bool) {
+func (c *sessionCache) take(gen uint64, k key, budget int) (Block, bool) {
 	c.Lock()
 	defer c.Unlock()
 	for i, v := range c.entries {
@@ -60,7 +64,7 @@ func (c *sessionCache) take(k key, budget int) (Block, bool) {
 			continue
 		}
 		c.entries = slices.Delete(c.entries, i, i+1)
-		if v.Tokens > budget {
+		if v.gen != gen || v.Tokens > budget {
 			break
 		}
 		c.entries = append(c.entries, v)
@@ -71,7 +75,7 @@ func (c *sessionCache) take(k key, budget int) (Block, bool) {
 	return Block{}, false
 }
 
-func (c *sessionCache) put(k key, b Block) {
+func (c *sessionCache) put(gen uint64, k key, b Block) {
 	c.Lock()
 	defer c.Unlock()
 	c.entries = slices.DeleteFunc(c.entries, func(v entry) bool { return v.key == k })
@@ -80,7 +84,39 @@ func (c *sessionCache) put(k key, b Block) {
 	}
 	b.IDs = slices.Clone(b.IDs)
 	b.Injections = slices.Clone(b.Injections)
-	c.entries = append(c.entries, entry{k, b})
+	c.entries = append(c.entries, entry{key: k, gen: gen, Block: b})
+}
+
+// vectorCache replaces the historical load-once memo. The immutable snapshot
+// never advances the generation, so recording keeps the build-once profile;
+// a learning commit forces exactly one reload at next use.
+type vectorCache struct {
+	db       *store.Snapshot
+	building sync.Mutex
+	cached   atomic.Pointer[vectorStamp]
+}
+
+type vectorStamp struct {
+	generation uint64
+	vectors    map[string][]float32
+}
+
+func (v *vectorCache) load(model string) (map[string][]float32, error) {
+	generation := v.db.Generation()
+	if s := v.cached.Load(); s != nil && s.generation == generation {
+		return s.vectors, nil
+	}
+	v.building.Lock()
+	defer v.building.Unlock()
+	if s := v.cached.Load(); s != nil && s.generation == v.db.Generation() {
+		return s.vectors, nil
+	}
+	vecs, err := v.db.ActiveVectors(model)
+	if err != nil {
+		return nil, err
+	}
+	v.cached.Store(&vectorStamp{generation, vecs})
+	return vecs, nil
 }
 
 func New(db *store.Snapshot, cfg config.Config, now time.Time, tokenizer string) (*Engine, error) {
@@ -90,9 +126,10 @@ func New(db *store.Snapshot, cfg config.Config, now time.Time, tokenizer string)
 	}
 	var mu sync.Mutex
 	safeCount := func(text string) (int, error) { mu.Lock(); defer mu.Unlock(); return count(text) }
+	vectors := &vectorCache{db: db}
 	return &Engine{db: db, cfg: cfg, now: now, tokens: safeCount, ctx: context.Background(), sessions: &sessionCache{},
-		cache:       &scanCache{count: sync.OnceValues(db.ActiveCount)},
-		loadVectors: sync.OnceValues(func() (map[string][]float32, error) { return db.ActiveVectors(cfg.Embeddings.Model) }),
+		cache:       &scanCache{db: db},
+		loadVectors: func() (map[string][]float32, error) { return vectors.load(cfg.Embeddings.Model) },
 	}, nil
 }
 
@@ -120,7 +157,7 @@ func (e *Engine) Compile(req CompileRequest) (Compiled, error) {
 	var ck key
 	if req.Session != nil {
 		ck = key{*req.Session, req.Context.User, req.Context.Project}
-		if block, ok := e.sessions.take(ck, out.Available); ok {
+		if block, ok := e.sessions.take(e.db.Generation(), ck, out.Available); ok {
 			out.Block = block
 			out.Trace.Mode = "session"
 			out.Messages = inject(req.Messages, block.Text, c)
@@ -140,7 +177,7 @@ func (e *Engine) Compile(req CompileRequest) (Compiled, error) {
 		return out, err
 	}
 	if req.Session != nil {
-		e.sessions.put(ck, out.Block)
+		e.sessions.put(e.db.Generation(), ck, out.Block)
 	}
 	out.Messages = inject(req.Messages, out.Text, c)
 	return out, nil

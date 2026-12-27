@@ -22,6 +22,9 @@ type InteractionJob struct {
 	Received  string `json:"received_event_id"`
 	User      string `json:"user_event_id"`
 	Assistant string `json:"assistant_event_id"`
+	// Learn marks enrollment under --learn-new. It never enters the payload:
+	// eligibility is the namespaced meta row written on this same transaction.
+	Learn bool `json:"-"`
 }
 
 func (j InteractionJob) stage(ctx context.Context, tx *sql.Tx, request string, events []NewEvent) error {
@@ -37,7 +40,12 @@ func (j InteractionJob) stage(ctx context.Context, tx *sql.Tx, request string, e
 		return err
 	}
 	_, err = tx.ExecContext(ctx, stageSQL, j.ID, string(data), answer.CreatedAt, answer.CreatedAt)
-	return err
+	if err != nil || !j.Learn {
+		return err
+	}
+	// Eligibility survives interruption before and after publication because
+	// it shares this terminal-answer transaction (critic D1).
+	return stageLearning(ctx, tx, j.ID)
 }
 
 type Queue struct{ store *Snapshot }
