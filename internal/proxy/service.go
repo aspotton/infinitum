@@ -1,5 +1,5 @@
 // Package proxy serves chat completions against a fixed memory corpus.
-// There is no background worker, database initialization or upstream write API.
+// A dedicated recorder can optionally queue learning inputs in the background.
 package proxy
 
 import (
@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/jobs"
 	"github.com/aspotton/infinitum/internal/recall"
 	"github.com/aspotton/infinitum/internal/store"
 )
@@ -31,6 +32,8 @@ type object = map[string]json.RawMessage
 type fields = map[string]any
 
 type Server struct {
+	jobs                                       *jobs.Pool
+	jobSequence                                atomic.Uint64
 	embeddingDimensions                        map[int]int
 	cfg                                        config.Config
 	db                                         *store.Snapshot
@@ -117,7 +120,31 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 	return s, nil
 }
 
-func (s *Server) Close() { s.http.CloseIdleConnections() }
+// StartJobs runs after binding the listener and before accepting requests.
+func (s *Server) StartJobs(ctx context.Context, n int) error {
+	if s.jobs != nil {
+		return errors.New("workers already running")
+	}
+	pool, err := jobs.Start(ctx, s.db, s.cfg.Learning, n, s.fixed, func() bool { return s.active.Load() > 0 })
+	if err != nil {
+		return err
+	}
+	s.jobs = pool
+	return nil
+}
+
+func (s *Server) StopClaiming() {
+	if s.jobs != nil {
+		s.jobs.StopClaiming()
+	}
+}
+
+func (s *Server) Close() {
+	if s.jobs != nil {
+		s.jobs.Close()
+	}
+	s.http.CloseIdleConnections()
+}
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -171,6 +198,15 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		h["active_memories"] = count
 		if s.cfg.Embeddings.Enabled {
 			h["active_vectors_by_dimension"] = s.embeddingDimensions
+		}
+		h["jobs_enabled"] = s.jobs != nil
+		if s.jobs != nil {
+			stats, err := s.jobs.Status(r.Context())
+			if err != nil {
+				problem(w, 500, "job status unavailable")
+				return
+			}
+			h["jobs"] = stats
 		}
 		h["active_requests"] = s.active.Load()
 		h["finished_requests"] = s.completed.Load()
@@ -232,7 +268,8 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 }
 
 type turn struct {
-	ordinal uint64
+	preparation *store.InteractionJob
+	ordinal     uint64
 	*Server
 	r                                                  *http.Request
 	engine                                             *recall.Engine
@@ -304,6 +341,9 @@ func (s *Server) stamp() time.Time {
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
 func (t *turn) end() {
+	if t.jobs != nil {
+		t.jobs.ForegroundFinished()
+	}
 	t.active.Add(-1)
 	t.completed.Add(1)
 	if t.timings {
