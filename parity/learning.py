@@ -225,6 +225,9 @@ class Control:
                 raise Status(fault["status"])
             if "raw" in fault:
                 return "application/json", str(fault["raw"]).encode()
+            if "delay" in fault:
+                time.sleep(fault["delay"])
+                return db_diff._chat_body(self.scenario, body)
             if "payload" in fault:
                 return fault["payload"]
             if "text" in fault:
@@ -802,7 +805,12 @@ def view(port: int, control: Control) -> dict:
     """Every learning-relevant counter in one snapshot, content-free by design."""
     state = status(port)
     stats = state["jobs"]
-    out = dict(stats["learning"])
+    # The learner's own retry and failure counts live under jobs.learning, the
+    # preparation counters at jobs top level: keep both, under distinct names.
+    out = {key: value for key, value in stats["learning"].items()
+           if key not in ("retries", "failures")}
+    out["learn_retries"] = stats["learning"]["retries"]
+    out["learn_failures"] = stats["learning"]["failures"]
     out.update({key: stats[key] for key in ("enqueued", "published", "retries", "failures",
                                             "store_errors", "recovered", "learn_recovered")})
     out["learn_calls"] = control.calls["learn"]
@@ -861,8 +869,7 @@ CASES = (
 
 def isolation(binary: Path, tmp: Path) -> None:
     """Eligibility, ownership and header controls, with seeded foreign rows."""
-    database = tmp / "isolation.db"
-    seed(database)
+    database = fresh(tmp, "isolation")
     # Two Python-shaped learning rows Go must never touch: one waiting and one
     # interrupted mid-flight, exactly what a copied backup can contain.
     with contextlib.closing(sqlite3.connect(database)) as db, db:
@@ -1001,6 +1008,195 @@ def _preparation_only(binary: Path, tmp: Path) -> None:
 
 def faults(binary: Path, tmp: Path) -> None:
     """Model, transport, embedding and storage faults, plus competing workers."""
+    _model_faults(binary, tmp)
+    _retry_recovery(binary, tmp)
+    _storage_faults(binary, tmp)
+    _concurrency(binary, tmp)
+
+
+def answer(*candidates: dict) -> dict:
+    """A scripted extraction answer: the schema payload inside a chat envelope."""
+    return db_diff._envelope(json.dumps({"memories": list(candidates)}, ensure_ascii=False))
+
+
+def text_answer(text: str) -> dict:
+    """A model answer whose assistant content is arbitrary, possibly invalid, text."""
+    return db_diff._envelope(text)
+
+
+def fenced(*candidates: dict) -> str:
+    """The same payload fenced as json, the way chat models often wrap it."""
+    return "```json\n" + json.dumps({"memories": list(candidates)}, ensure_ascii=False) + "\n```"
+
+
+def candidate(content: str, topic: str, **fields) -> dict:
+    """One candidate in the schema the extraction prompt declares."""
+    entry = {"memory_type": "fact", "topic": topic, "content": content, "importance": 0.8,
+             "confidence": 0.9, "operation_hint": "new", "reason": "scripted"}
+    entry.update(fields)
+    return entry
+
+
+# Model-output faults, all in one stint. Each entry names the scripted answer,
+# the exact counter movement it must cause, and the behavior it proves.
+OUTPUT_FAULTS = (
+    ("malformed output", {"payload": text_answer('I cannot produce JSON: {"memories" []')},
+     {"enqueued": 1, "published": 1, "done": 1, "invalid": 1, "learn_calls": 1},
+     "unparseable content is counted invalid, never retried"),
+    ("fenced json payload", {"payload": text_answer(fenced(candidate(
+        "Juniper staging keeps two off-site database copies.", "juniper-fenced")))},
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1},
+     "a fenced payload is unwrapped instead of dropped"),
+    ("payload with no memories", {"payload": db_diff._envelope('{"notes":"nothing durable"}')},
+     {"enqueued": 1, "published": 1, "done": 1, "learn_calls": 1},
+     "a well-formed object with no candidates creates nothing"),
+    # A candidate with only content is still valid: the reference's model gives
+    # it the default type and the general topic. Only a non-object sibling drops.
+    ("mixed valid and invalid siblings", {"payload": answer(
+        candidate("Juniper staging deploys only from a release tag.", "juniper-siblings"),
+        "not an object", {"content": "a fact with no type or topic named"})},
+     {"enqueued": 1, "published": 1, "done": 1, "created": 2, "empty": 1, "learn_calls": 1},
+     "valid siblings survive while a malformed one is dropped"),
+    ("duplicate inside one result", {"payload": answer(
+        candidate("Juniper staging backups run nightly at 02:00 UTC.", "juniper-twins"),
+        candidate("Juniper staging backups run nightly at 02:00 UTC.", "juniper-twins"))},
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "duplicate": 1, "learn_calls": 1},
+     "a repeated candidate in one answer mints exactly one memory"),
+    ("schema-shaped tool call", {"tool_calls": [{"id": "call_1", "type": "function", "function": {
+        "name": "extract_memories", "arguments": json.dumps({"memories": [candidate(
+            "Juniper staging certificates renew every ninety days.", "juniper-schema")]})}}]},
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1},
+     "arguments are another output transport, and no call is ever executed"),
+    ("reasoning-only reply", {"reasoning": "Considering what is durable here..."},
+     {"enqueued": 1, "published": 1, "done": 1, "empty_final": 1, "learn_calls": 1},
+     "an empty final answer ends the job instead of entering a retry loop"),
+)
+
+
+def _model_faults(binary: Path, tmp: Path) -> None:
+    """Untrusted model output: every shape ends terminal, never in a retry loop."""
+    database = fresh(tmp, "output")
+    control = Control()
+    created = 0
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        for name, answer, want, note in OUTPUT_FAULTS:
+            control.faults.clear()
+            control.fault(**answer)
+            before = view(port, control)
+            reply = chat(port, name)
+            require(reply.status_code == 200, f"{name}: HTTP {reply.status_code}")
+            _settled(port, control, before, want, name)
+            require(not control.faults, f"{name}: the scripted answer was never consumed")
+            created += want.get("created", 0)
+        stats = status(port)["jobs"]
+        require(not stats["learning"]["retries"] and not stats["learn_recovered"]
+                and not stats["failures"], f"output faults caused retries: {stats}")
+    rows = _created(database)
+    require(len(rows) == created, f"{len(rows)} memories after {created} expected")
+    for name, _answer, _want, note in OUTPUT_FAULTS:
+        print(f"PASS {name}: {note}")
+
+
+# Fixed terminal reasons Go may store; none of them can carry user content.
+REASONS = {"max attempts exceeded", "learning failed", "learning timed out",
+           "learning commit failed", "learning model rejected request configuration",
+           "interaction preparation failed", "job publication failed", ""}
+
+
+def fresh(tmp: Path, name: str) -> Path:
+    """A store of its own per stint: --test-ids repeat across process starts."""
+    path = tmp / f"{name}.db"
+    seed(path)
+    return path
+
+
+def _retry_recovery(binary: Path, tmp: Path) -> None:
+    """Transport failures keep the reference backoff and never block traffic."""
+    database = fresh(tmp, "transport")
+    control = Control()
+    with recorder(binary, tmp, database, control, learning={"timeout_seconds": 10}) as (port, _seen):
+        # Invariant 5, measured: while the model holds the learner open, a
+        # foreground chat on the same process still finishes promptly.
+        control.fault(payload=answer(candidate(
+            "Juniper staging prefers Podman over Docker Compose.", "juniper-runtime")))
+        event = control.hold_learner()
+        before = view(port, control)
+        reply = chat(port, "Please note: Juniper staging prefers Podman over Docker.")
+        require(reply.status_code == 200, f"held learner chat: HTTP {reply.status_code}")
+        wait_for("held learner call", lambda: control.calls["learn"], lambda calls: calls >= 1)
+        started = time.monotonic()
+        reply = chat(port, "Which database do the reports use?", learning="off")
+        elapsed = time.monotonic() - started
+        require(reply.status_code == 200, f"foreground during hold: HTTP {reply.status_code}")
+        require(elapsed < 3, f"a held learner delayed the foreground path: {elapsed:.2f}s")
+        control.release(event)
+        # skip_learning_off belongs to the control chat sent during the hold.
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                         "created": 1, "learn_calls": 1,
+                                         "skip_learning_off": 1}, "held learner")
+
+        for name, fault, want in (
+            ("http 5xx then success", {"status": 503}, 2),
+            ("unreadable body then success", {"raw": "<html>502 from the proxy</html>"}, 2),
+        ):
+            control.faults.clear()
+            control.fault(**fault)
+            control.fault(payload=answer(candidate(
+                f"Juniper staging lesson learned from {name.replace(' ', '_')}.",
+                "juniper-" + name.split()[0])))
+            before = view(port, control)
+            reply = chat(port, name)
+            require(reply.status_code == 200, f"{name}: HTTP {reply.status_code}")
+            _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                             "created": 1, "learn_retries": 1,
+                                             "learn_calls": want}, name)
+            require(not control.faults, f"{name}: the retry never reached the endpoint")
+        print("PASS a held learner never delays the foreground chat, and one transport failure"
+              " retries into a create")
+
+    database = fresh(tmp, "slow-model")
+    control = Control()
+    with recorder(binary, tmp, database, control, learning={"timeout_seconds": 1}) as (port, _seen):
+        control.faults.clear()
+        control.fault(delay=2.0)
+        control.fault(payload=answer(candidate(
+            "Juniper staging keeps its secrets in Vault.", "juniper-vault")))
+        before = view(port, control)
+        reply = chat(port, "A slow model answer should time out and retry.")
+        require(reply.status_code == 200, f"slow model: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1, "created": 1,
+                                         "learn_retries": 1, "learn_calls": 2}, "slow model")
+    print("PASS a model call past learning.timeout_seconds is retried with the capped backoff")
+
+    database = fresh(tmp, "exhausted")
+    control = Control()
+    with recorder(binary, tmp, database, control,
+                  learning={"timeout_seconds": 10, "max_attempts": 2}) as (port, _seen):
+        control.faults.clear()
+        control.fault(status=503)
+        control.fault(status=503)
+        before = view(port, control)
+        reply = chat(port, "An endpoint that stays broken must stop being retried.")
+        require(reply.status_code == 200, f"exhausted retries: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "learn_failures": 1,
+                                         "learn_retries": 1, "learn_calls": 2}, "exhausted retries")
+        control.faults.clear()
+        before = view(port, control)
+        reply = chat(port, "Valid work must still flow after an exhausted retry.")
+        require(reply.status_code == 200, "work after exhausted retries")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1, "created": 1,
+                                         "learn_calls": 1}, "work after exhausted retries")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        failed = db.execute("SELECT count(*), min(attempts), max(attempts),"
+                            " group_concat(DISTINCT last_error) FROM jobs"
+                            " WHERE job_type='learn_interaction' AND status='failed'").fetchone()
+        settled = db.execute("SELECT count(*) FROM jobs WHERE job_type='learn_interaction'"
+                             " AND status='done'").fetchone()[0]
+    require(failed[0] == 1 and failed[1] == failed[2] == 2 and failed[3] in REASONS,
+            f"exhausted retries did not end in a bounded, content-free failure: {failed}")
+    require(settled == 1, f"valid work did not flow after the exhausted retries: {settled}")
+    print("PASS exhausted retries end the job failed at the attempt ceiling with a fixed"
+          f" reason ({failed[3]!r}), and valid work still flows afterwards")
 
 
 def caches(binary: Path, tmp: Path) -> None:
