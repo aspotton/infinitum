@@ -274,7 +274,7 @@ func (t *turn) stream(w http.ResponseWriter, resp *http.Response, forced bool, m
 	t.rejected += len(hidden)
 	terminal = true
 	if forced && s.done && (onlyPrivate || len(s.calls) == 0 && strings.TrimSpace(s.content.String()) == "") {
-		if err := t.recordAnswer(t.synthesizedContent(), fields{"stream_complete": true}, nil); err != nil {
+		if err := t.recordAnswer(t.synthesizedContent(), fields{"stream_complete": true}, nil, true); err != nil {
 			return nil, err
 		}
 		if err := send(t.synthesize(model, true)); err != nil {

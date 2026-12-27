@@ -1,5 +1,5 @@
 // Package store reads Infinitum SQLite databases and optionally appends interactions. It never boots a
-// service, runs migrations, touches memories, recovers jobs or rebuilds FTS.
+// service, runs migrations, touches memories, claims Python jobs or rebuilds FTS.
 package store
 
 import (

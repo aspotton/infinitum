@@ -204,7 +204,7 @@ func (t *turn) classify(data []byte, forced bool, model string) (object, []byte,
 		kept := slices.DeleteFunc(slices.Clone(calls), func(c json.RawMessage) bool { return t.private(chat.ToolName(c)) })
 		if len(choices) == 1 && len(kept) == 0 {
 			if forced && (len(calls) > 0 || strings.TrimSpace(read[string](msg["content"])) == "") {
-				return nil, t.synthesize(model, false), t.recordAnswer(t.synthesizedContent(), fields{}, nil)
+				return nil, t.synthesize(model, false), t.recordAnswer(t.synthesizedContent(), fields{}, nil, true)
 			}
 			if len(calls) > 0 {
 				return msg, nil, nil

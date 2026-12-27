@@ -17,6 +17,17 @@ type Upstream struct {
 	Timeout     float64 `yaml:"timeout_seconds"`
 }
 
+// Learning contains only the queue settings used by the opt-in Go workers.
+type Learning struct {
+	Enabled         bool    `yaml:"enabled"`
+	SkipSubsessions bool    `yaml:"skip_subsessions"`
+	SkipBusy        bool    `yaml:"skip_when_upstream_busy"`
+	Grace           float64 `yaml:"upstream_idle_grace_seconds"`
+	Poll            float64 `yaml:"poll_interval_seconds"`
+	Timeout         float64 `yaml:"timeout_seconds"`
+	Attempts        int     `yaml:"max_attempts"`
+}
+
 type Memory struct {
 	StreamReasoning string   `yaml:"stream_reasoning"`
 	ReasoningFields []string `yaml:"reasoning_delta_fields"`
@@ -72,6 +83,7 @@ func (w Weights) Total() float64 {
 }
 
 type Config struct {
+	Learning   Learning   `yaml:"learning"`
 	Upstream   Upstream   `yaml:"upstream"`
 	Memory     Memory     `yaml:"memory"`
 	Context    Context    `yaml:"context"`
@@ -82,6 +94,7 @@ type Config struct {
 
 func Defaults() Config {
 	return Config{
+		Learning:   Learning{Enabled: true, SkipSubsessions: true, SkipBusy: true, Grace: 5, Poll: 1, Timeout: 600, Attempts: 5},
 		Upstream:   Upstream{BaseURL: "http://localhost:4000/v1", Timeout: 300, Passthrough: true},
 		Memory:     Memory{StreamReasoning: "live", ReasoningFields: []string{"reasoning_content", "reasoning"}, Enabled: true, Tools: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120},
 		Context:    Context{Window: 262144, Output: 32768, Free: 16384, MaxMemory: 100000, Role: "system", Position: "suffix"},

@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aspotton/infinitum/internal/jobs"
 	"github.com/aspotton/infinitum/internal/recall"
 	"github.com/aspotton/infinitum/internal/store"
 )
@@ -36,12 +37,7 @@ func (t *turn) recordID(prefix string, counter *atomic.Uint64) string {
 }
 
 func (t *turn) timestamp() string {
-	// Match Python's UTC datetime.isoformat() for lexical ordering in SQLite.
-	now := t.stamp().UTC().Truncate(time.Microsecond)
-	if now.Nanosecond() == 0 {
-		return now.Format("2006-01-02T15:04:05-07:00")
-	}
-	return now.Format("2006-01-02T15:04:05.000000-07:00")
+	return store.ISOTime(t.stamp())
 }
 
 func (t *turn) event(kind, role, text string, metadata fields) store.NewEvent {
@@ -86,6 +82,9 @@ func (t *turn) recordStart(body object, messages []recall.Message, session *stri
 	if err := t.db.RecordRequest(t.r.Context(), req, received, user, links); err != nil {
 		return t.recordingError(err)
 	}
+	if t.jobs != nil && jobs.Eligible(t.r.Header.Get("X-Infinitum-Learning"), parent != "", t.cfg.Learning.SkipSubsessions) {
+		t.preparation = &store.InteractionJob{Request: t.id, Received: received.ID, User: user.ID}
+	}
 	t.recordedEvents.Add(2)
 	t.recordedLinks.Add(uint64(len(links)))
 	t.recorded.Add(1)
@@ -96,24 +95,40 @@ func (t *turn) recordStart(body object, messages []recall.Message, session *stri
 // shutdown indefinitely. Each call commits before a terminal response or
 // the next private tool round is sent.
 func (t *turn) appendRecords(events []store.NewEvent) error {
+	return t.commitRecords(events, nil)
+}
+
+func (t *turn) commitRecords(events []store.NewEvent, job *store.InteractionJob) error {
 	if len(events) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.r.Context()), 5*time.Second)
 	defer cancel()
-	if err := t.db.AppendEvents(ctx, t.id, events...); err != nil {
+	var err error
+	if job != nil {
+		err = t.jobs.AppendAnswer(ctx, t.id, events, *job)
+	} else {
+		err = t.db.AppendEvents(ctx, t.id, events...)
+	}
+	if err != nil {
 		return t.recordingError(err)
 	}
 	t.recordedEvents.Add(uint64(len(events)))
 	return nil
 }
 
-func (t *turn) recordAnswer(text string, meta fields, events []store.NewEvent) error {
+func (t *turn) recordAnswer(text string, meta fields, events []store.NewEvent, complete bool) error {
 	if !t.db.Recording() {
 		return nil
 	}
 	answer := t.event("message.assistant", "assistant", recall.StripMemoryBlock(text), meta)
-	if err := t.appendRecords(append(events, answer)); err != nil {
+	var job *store.InteractionJob
+	if complete && t.preparation != nil {
+		job = t.preparation
+		job.ID = t.recordID("job", &t.jobSequence)
+		job.Assistant = answer.ID
+	}
+	if err := t.commitRecords(append(events, answer), job); err != nil {
 		return err
 	}
 	t.answers.Add(1)
@@ -199,7 +214,7 @@ func (t *turn) recordJSON(msg object) error {
 			meta[k] = v
 		}
 	}
-	return t.recordAnswer(assistantText(msg["content"]), meta, events)
+	return t.recordAnswer(assistantText(msg["content"]), meta, events, msg != nil)
 }
 
 func (t *turn) recordStream(s *streamRound, complete bool) error {
@@ -215,5 +230,5 @@ func (t *turn) recordStream(s *streamRound, complete bool) error {
 	if err != nil {
 		return err
 	}
-	return t.recordAnswer(s.content.String(), meta, events)
+	return t.recordAnswer(s.content.String(), meta, events, complete)
 }

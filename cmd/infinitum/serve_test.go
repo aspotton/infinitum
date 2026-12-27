@@ -109,3 +109,12 @@ func TestTrialUsesPrivateSnapshot(t *testing.T) {
 		t.Fatal("source changed", n, err)
 	}
 }
+
+func TestWorkersRequireRecorder(t *testing.T) {
+	for _, mode := range []string{"--snapshot", "--source"} {
+		err := serve(t.Context(), []string{mode, "does-not-exist", "--job-workers", "1"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "--job-workers requires --record-db") {
+			t.Fatal(mode, err)
+		}
+	}
+}

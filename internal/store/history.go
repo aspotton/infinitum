@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -22,11 +23,15 @@ type Event struct {
 }
 
 func (s *Snapshot) Event(id string) (Event, error) {
+	return s.EventContext(context.Background(), id)
+}
+
+func (s *Snapshot) EventContext(ctx context.Context, id string) (Event, error) {
 	var e Event
 	var blob []byte
 	var meta string
 	var compressed bool
-	err := s.db.QueryRow(`SELECT id, session_id, user_id, project_id, cwd, request_id, event_type,
+	err := s.db.QueryRowContext(ctx, `SELECT id, session_id, user_id, project_id, cwd, request_id, event_type,
         role, content, metadata_json, created_at, content_blob, content_blob IS NOT NULL
         FROM events WHERE id=?`, id).Scan(&e.ID, &e.SessionID, &e.UserID, &e.ProjectID, &e.CWD, &e.RequestID, &e.Type, &e.Role, &e.Content, &meta, &e.CreatedAt, &blob, &compressed)
 	if err != nil {

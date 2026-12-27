@@ -1,6 +1,6 @@
 # Try the Go proxy alongside Python
 
-Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go reads a fixed memory corpus in all modes. Learning, consolidation, memory management and job processing stay disabled. Choose exactly one input.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go reads a fixed memory corpus in all modes. Only the recorder can [prepare learning jobs](#prepare-learning-jobs), and only when explicitly enabled. Memory extraction, consolidation and memory management stay disabled. Choose exactly one input.
 
 | Serve option | Database | Chat history |
 | --- | --- | --- |
@@ -21,7 +21,7 @@ Use the **host paths** to your SQLite file and YAML. Export any variables the YA
 
 - `--source` opens the source in SQLite read-only mode, takes an online backup including committed WAL data and closes the source before listening. Normal SQLite WAL coordination files can appear beside the source. Allow space for the database in a private local temporary filesystem with hard-link support. Set `TMPDIR` if needed. Progress appears every ten seconds while copying.
 - To reuse a stable, complete backup, replace `--source` with `--snapshot /path/to/backup.db`. Never pass a live database to this option. The file must stay unchanged and have no WAL, SHM or journal sidecars. Go leaves this file in place.
-- `--config` takes precedence over `INFINITUM_CONFIG`. Without either, the upstream defaults to `http://localhost:4000/v1` and embeddings are off. Go ignores the YAML server address, database path and learning options. The default tokenizer is `fallback`. Use `--tokenizer cl100k_base` to match Python installations using that vocabulary.
+- `--config` takes precedence over `INFINITUM_CONFIG`. Without either, the upstream defaults to `http://localhost:4000/v1` and embeddings are off. Go ignores the YAML server address and database path. Queue settings take effect only with `--job-workers`. The default tokenizer is `fallback`. Use `--tokenizer cl100k_base` to match Python installations using that vocabulary.
 - Keep the default `--listen 127.0.0.1:8789` on a trusted host. This trial has no client authentication or TLS. A container's loopback address belongs to the container. Start with a client running on the host. Requests can send queries to the embedding provider and retrieved memory to the upstream model. Use only approved endpoints.
 
 For scripted comparisons only, `--now 2026-12-24T18:00:00Z` freezes retrieval time and locally generated timestamps. Add `--test-ids` to assign deterministic request IDs. The first scripted chat gets `req_0001_00001`. Searches and model listings use a separate counter. Leave both options off for normal trials.
@@ -65,7 +65,41 @@ Press Ctrl+C to release the database. Check the persisted totals without printin
 ./build/infinitum inspect --snapshot "$HOME/infinitum-go-trial/history.db"
 ```
 
-These totals include the original backup. To return to Python, restore the client's original URL. Go trial records stay in the copy. There is no automatic import, synchronization or deferred learning pass.
+These totals include the original backup. To return to Python, restore the client's original URL. Go trial records stay in the copy. No history or jobs are synchronized to the live database.
+
+## Prepare learning jobs
+
+Stop the earlier Go recorder and reuse the same dedicated trial copy. Add `--job-workers 1` to enable background preparation. The default is zero workers. The flag accepts up to 16 workers, requires `--record-db` and refuses to start if the YAML sets `learning.enabled: false`. Read-only modes never queue work. Start with one worker because the recorder shares a single SQLite connection.
+
+```sh
+./build/infinitum serve --record-db "$HOME/infinitum-go-trial/history.db" \
+  --config "$HOME/infinitum.yaml" --timings --job-workers 1
+```
+
+Send one [complete chat](#test-recall-and-streaming) without a parent session. Let the proxy sit idle for about seven seconds with the default settings. Check the local counters.
+
+```sh
+curl -fsS http://127.0.0.1:8789/status | python3 -m json.tool
+```
+
+Expect `jobs_enabled=true` and `learning_enabled=false`. An eligible chat adds one to `jobs.enqueued`. When preparation finishes, `jobs.published` and `jobs.queue.pending_learn_interaction` increase by one. The latter includes pending jobs from the original backup. **Pending is the expected endpoint.** Go makes no background model calls and creates no memories. Previous chats recorded with workers off are never backfilled.
+
+| Field under `jobs` | Meaning |
+| --- | --- |
+| `workers` | Number of preparation workers |
+| `enqueued`, `published` | New staged jobs and completed preparations since launch. A restart can publish more jobs than it enqueued. |
+| `recovered` | Interrupted preparations returned to the queue at startup |
+| `retries`, `failures`, `store_errors` | Retries scheduled, terminal preparation failures and worker storage errors this run. Expect zero on a healthy copy. |
+| `queue.staged`, `queue.preparing`, `queue.prepare_failed` | Stored preparation rows waiting, in progress or out of retries |
+| `queue.pending_learn_interaction` | Stored complete learning inputs waiting for a learner |
+
+**Controls.** A failed upstream request or incomplete stream creates no learning job. `X-Infinitum-Learning: off` skips job creation while keeping history. By default `learning.skip_subsessions` skips requests carrying `X-Infinitum-Parent-Session-ID` or `X-Parent-Session-ID`. Explicit `X-Infinitum-Learning: on` overrides that skip when workers are enabled. `X-Infinitum-Memory: off` affects retrieval independently. The prepared payload includes sanitized user and assistant text, event IDs, session and request context, plus current-turn tool results when present. Tool entries are capped at 1,200 characters each and 4,000 total. Treat the database as sensitive.
+
+**Scheduling.** The default `learning.skip_when_upstream_busy: true` pauses new claims during foreground traffic and for `learning.upstream_idle_grace_seconds` (default 5) after launch or the most recent activity. Deferral consumes no attempts. Workers poll every `learning.poll_interval_seconds` (default 1) when idle. A failed attempt retries after 2, 4, 8 and 16 seconds with the default `learning.max_attempts: 5`. Higher limits cap delays at 60 seconds. `learning.timeout_seconds` defaults to 600. Workers can reclaim a stale lease after that timeout plus 60 seconds.
+
+**Restart.** The final assistant event and the staged references commit together in the existing schema. Only Go processes `go_prepare_interaction` rows. It replaces each successful preparation in place with one pending `learn_interaction` and a fresh attempt count. Ctrl+C stops claims and allows five seconds for active work before cancellation. Restart with the same worker flag to resume unfinished preparations. Omitting the flag leaves those rows untouched. Existing Python jobs keep their status.
+
+Before opening the trial copy with Python, let `staged` and `preparing` reach zero and check `prepare_failed`. Stop Go. A Python service with learning enabled can process **all** pending learning jobs on this copy, including ones from the original backup, and send their contents to its configured learner. To return your client to the original Python service, simply restore the original URL and leave the trial database separate.
 
 ## Check the connection
 

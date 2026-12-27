@@ -23,6 +23,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	path := fs.String("snapshot", "", "existing standalone backup from infinitum snapshot")
 	record := fs.String("record-db", "", "append chat history to a dedicated writable database copy (learning disabled)")
+	workers := fs.Int("job-workers", 0, "prepare learning jobs on --record-db (1-16 workers, default off, no extraction)")
 	source := fs.String("source", "", "take a temporary online backup from this live SQLite file")
 	settings := fs.String("config", os.Getenv("INFINITUM_CONFIG"), "Infinitum YAML settings")
 	addr := fs.String("listen", "127.0.0.1:8789", "HTTP listen address (independent of Python server settings)")
@@ -41,6 +42,9 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	}
 	if fs.NArg() != 0 || inputs != 1 {
 		return errors.New("serve requires exactly one of --source FILE, --snapshot FILE or --record-db FILE")
+	}
+	if *workers != 0 && *record == "" {
+		return errors.New("--job-workers requires --record-db")
 	}
 	if *testIDs && *clock == "" {
 		return errors.New("--test-ids requires --now so minted ids share one frozen instant")
@@ -116,6 +120,13 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if *workers != 0 {
+		if err := proxyServer.StartJobs(ctx, *workers); err != nil {
+			_ = ln.Close()
+			return err
+		}
+		mode += fmt.Sprintf(", preparing jobs with %d worker(s)", *workers)
+	}
 	srv := &http.Server{Handler: proxyServer, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 90 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	done := make(chan error, 1)
@@ -123,6 +134,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	go func() { done <- srv.Serve(ln) }()
 	select {
 	case <-ctx.Done():
+		proxyServer.StopClaiming()
 		grace, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(grace); err != nil {
