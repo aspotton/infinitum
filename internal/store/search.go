@@ -176,12 +176,8 @@ func (s *Snapshot) Shortlist(terms []string, norm string, limit int, cached *Sca
 
 func placeholders(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
 
-// scanLimit is the single ceiling for one full reference scan, so a pathological
-// store cannot turn one request into an unbounded read. It sits an order of
-// magnitude above the scale fixtures, where a whole-corpus scan still measures
-// tens of milliseconds warm; a store beyond it is truncation territory and says
-// so instead of silently dropping rows. The Python runtime keeps the same
-// ceiling in database.ACTIVE_SCAN_LIMIT.
+// Keep the full-scan ceiling aligned with database.ACTIVE_SCAN_LIMIT.
+// parity.edges exercises both the last included row and the first omitted row.
 const scanLimit = 50000
 
 // Candidates takes nil for the capped reference scan. An empty non-nil

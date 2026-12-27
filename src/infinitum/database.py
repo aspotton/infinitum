@@ -69,13 +69,8 @@ _CONSOLIDATION_META_PREFIX = "consolidation:last:"
 # consolidation.py so churn ranking matches the run-time churn floor.
 _CONSOLIDATION_EPOCH = "0001-01-01T00:00:00+00:00"
 
-# Ceiling for one full active-memory scan. Single home for the cap: the
-# retriever's whole-corpus path passes it explicitly and every other caller
-# takes it as the list_active_memories default. An order of magnitude above the
-# parity scale fixtures, where a complete scan still costs tens of milliseconds
-# warm (see parity/scan_bench.py), so hitting it means a store is genuinely past
-# what a per-request scan should read. Mirrored by scanLimit in
-# internal/store/search.go so both runtimes truncate at the same row.
+# Keep the full-scan ceiling aligned with scanLimit in internal/store/search.go.
+# parity.edges exercises both the last included row and the first omitted row.
 ACTIVE_SCAN_LIMIT = 50000
 
 
@@ -838,9 +833,9 @@ class Database:
         result = rows[:limit]
         if len(result) == limit:
             log.warning(
-                "active memory scan hit limit=%d; results are truncated past the cap"
-                " - see N2 candidate retrieval",
+                "active memory scan hit limit=%d, truncated=%s",
                 limit,
+                truncated,
             )
         return result, truncated
 
