@@ -297,3 +297,6 @@ func (work *matcher) ratio(a, b []rune, positions map[rune][]int) float64 {
 	work.generation = generation
 	return float64(2*matches) / float64(len(a)+len(b))
 }
+
+// Lower applies the full Unicode lowercase mapping, matching str.lower().
+func Lower(text string) string { return cases.Lower(language.Und).String(text) }

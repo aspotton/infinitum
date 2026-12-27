@@ -62,6 +62,7 @@ func (t *turn) recordStart(body object, messages []recall.Message, session *stri
 		Model: read[string](body["model"]), CreatedAt: t.timestamp(),
 	}
 	parent := first(t.r.Header, []string{"X-Infinitum-Parent-Session-Id", "X-Parent-Session-Id"}, 2048)
+	t.streamWanted = stream
 	compact := fields{}
 	for key, v := range map[string]string{"user_id": t.identity.User, "project_id": t.identity.Project, "cwd": t.identity.CWD} {
 		if v != "" {
@@ -82,8 +83,13 @@ func (t *turn) recordStart(body object, messages []recall.Message, session *stri
 	if err := t.db.RecordRequest(t.r.Context(), req, received, user, links); err != nil {
 		return t.recordingError(err)
 	}
-	if t.jobs != nil && jobs.Eligible(t.r.Header.Get("X-Infinitum-Learning"), parent != "", t.cfg.Learning.SkipSubsessions) {
-		t.preparation = &store.InteractionJob{Request: t.id, Received: received.ID, User: user.ID}
+	if t.jobs != nil {
+		if jobs.Eligible(t.r.Header.Get("X-Infinitum-Learning"), parent != "", t.cfg.Learning.SkipSubsessions) {
+			t.preparation = &store.InteractionJob{Request: t.id, Received: received.ID, User: user.ID}
+		} else {
+			t.skipReason = jobs.SkipReason(t.r.Header.Get("X-Infinitum-Learning"), parent != "", t.cfg.Learning.SkipSubsessions)
+		}
+		t.chatTracked = true
 	}
 	t.recordedEvents.Add(2)
 	t.recordedLinks.Add(uint64(len(links)))
@@ -130,6 +136,11 @@ func (t *turn) recordAnswer(text string, meta fields, events []store.NewEvent, c
 	}
 	if err := t.commitRecords(append(events, answer), job); err != nil {
 		return err
+	}
+	if job != nil {
+		t.jobStaged = true
+	} else if t.preparation != nil && !complete {
+		t.streamIncomplete = true
 	}
 	t.answers.Add(1)
 	return nil

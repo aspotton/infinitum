@@ -361,3 +361,10 @@ func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow,
 	}
 	return nil
 }
+
+// IncrementLearnerMeta mirrors database.increment_meta_value for shared
+// diagnostics. It writes only an integer counter; never user content.
+func (s *Snapshot) IncrementLearnerMeta(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, setMetaCount, key)
+	return err
+}

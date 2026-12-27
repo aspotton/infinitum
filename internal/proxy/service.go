@@ -22,6 +22,7 @@ import (
 
 	"github.com/aspotton/infinitum/internal/config"
 	"github.com/aspotton/infinitum/internal/jobs"
+	"github.com/aspotton/infinitum/internal/learn"
 	"github.com/aspotton/infinitum/internal/recall"
 	"github.com/aspotton/infinitum/internal/store"
 )
@@ -34,6 +35,9 @@ type fields = map[string]any
 type Server struct {
 	jobs                                       *jobs.Pool
 	jobSequence                                atomic.Uint64
+	skipOff, skipSubsession                    atomic.Uint64
+	skipStream, skipNoMessage                  atomic.Uint64
+	learning                                   bool
 	embeddingDimensions                        map[int]int
 	cfg                                        config.Config
 	db                                         *store.Snapshot
@@ -121,15 +125,28 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 }
 
 // StartJobs runs after binding the listener and before accepting requests.
-func (s *Server) StartJobs(ctx context.Context, n int) error {
+// With learning enabled, the same worker pool consumes Go-enrolled
+// learn_interaction jobs after preparation; a second service never exists.
+func (s *Server) StartJobs(ctx context.Context, n int, learning bool) error {
 	if s.jobs != nil {
 		return errors.New("workers already running")
 	}
-	pool, err := jobs.Start(ctx, s.db, s.cfg.Learning, n, s.fixed, func() bool { return s.active.Load() > 0 })
+	var learner *learn.Learner
+	if learning {
+		now := time.Time{}
+		if s.fixed != nil {
+			now = *s.fixed
+		}
+		var err error
+		if learner, err = learn.New(s.db, s.cfg, now, s.http); err != nil {
+			return err
+		}
+	}
+	pool, err := jobs.Start(ctx, s.db, s.cfg.Learning, n, s.fixed, func() bool { return s.active.Load() > 0 }, learner)
 	if err != nil {
 		return err
 	}
-	s.jobs = pool
+	s.jobs, s.learning = pool, learning
 	return nil
 }
 
@@ -187,7 +204,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": !s.db.Recording(), "recording_enabled": s.db.Recording(), "learning_enabled": false, "fts_enabled": s.db.FTS,
+	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": !s.db.Recording(), "recording_enabled": s.db.Recording(), "learning_enabled": s.learning, "fts_enabled": s.db.FTS,
 		"embeddings_enabled": s.cfg.Embeddings.Enabled, "tokenizer": s.tokenizer}
 	if r.URL.Path == "/status" {
 		count, err := s.db.ActiveCount()
@@ -219,6 +236,14 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			h["recorded_events"] = s.recordedEvents.Load()
 			h["recorded_injections"] = s.recordedLinks.Load()
 			h["recording_failures"] = s.recordFailures.Load()
+			if s.jobs != nil {
+				// Mutually exclusive per chat: exactly one reason wins by
+				// precedence. Per-process counters, zero on restart.
+				h["learning_skips"] = map[string]uint64{
+					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),
+					"stream_incomplete": s.skipStream.Load(), "no_terminal_message": s.skipNoMessage.Load(),
+				}
+			}
 		}
 	}
 	writeJSON(w, 200, h)
@@ -268,8 +293,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 }
 
 type turn struct {
-	preparation *store.InteractionJob
-	ordinal     uint64
+	preparation      *store.InteractionJob
+	skipReason       string
+	ordinal          uint64
 	*Server
 	r                                                  *http.Request
 	engine                                             *recall.Engine
@@ -285,7 +311,8 @@ type turn struct {
 	client                                             map[string]bool
 	guard                                              bool
 	results                                            []string
-	streamStarted                                      bool
+	streamStarted, chatTracked, jobStaged              bool
+	streamWanted, streamIncomplete                     bool
 }
 
 func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
@@ -343,6 +370,7 @@ func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond)
 func (t *turn) end() {
 	if t.jobs != nil {
 		t.jobs.ForegroundFinished()
+		t.countLearningSkip()
 	}
 	t.active.Add(-1)
 	t.completed.Add(1)
@@ -439,4 +467,25 @@ func (t *turn) embed(text string) []float32 {
 		t.embedState = "ok"
 	}
 	return v
+}
+
+// countLearningSkip records exactly one reason per tracked chat, by
+// precedence: explicit off, suppressed sub-session, then the terminal
+// outcome. Diagnostics never carry user content.
+func (t *turn) countLearningSkip() {
+	if !t.chatTracked || t.jobStaged {
+		return
+	}
+	switch t.skipReason {
+	case "learning_off":
+		t.skipOff.Add(1)
+	case "subsession_suppressed":
+		t.skipSubsession.Add(1)
+	case "":
+		if t.streamWanted && !t.jobStaged {
+			t.skipStream.Add(1)
+		} else {
+			t.skipNoMessage.Add(1)
+		}
+	}
 }
