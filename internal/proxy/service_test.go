@@ -359,6 +359,27 @@ func TestPinnedChatIDsIgnoreProbes(t *testing.T) {
 	}
 }
 
+func TestScanCapDebug(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") }, nil)
+	for _, value := range []string{"true", " ON ", "1", "off", ""} {
+		r := httptest.NewRequest(http.MethodPost, "/memory/search", nil)
+		r.Header.Set("X-Infinitum-Debug", value)
+		w := httptest.NewRecorder()
+		turn := s.start(w, r)
+		turn.trace.Capped = true
+		turn.debugHeaders(w.Header())
+		turn.end()
+		got := w.Header().Get("X-Infinitum-Scan-Cap-Reached")
+		want := "true"
+		if value == "off" || value == "" {
+			want = ""
+		}
+		if got != want {
+			t.Errorf("debug %q: got cap header %q, want %q", value, got, want)
+		}
+	}
+}
+
 func TestScanCacheDebug(t *testing.T) {
 	s := setup(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") }, nil)
 	for _, tc := range []struct{ term, cache string }{{"reports", "built"}, {"database", "hit"}, {"reports", "hit"}} {

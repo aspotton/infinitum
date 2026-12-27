@@ -239,10 +239,11 @@ type turn struct {
 func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 	s.active.Add(1)
 	user, derived := resolve(r.Header, s.cfg.Affinity)
+	debug := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Infinitum-Debug")))
 	t := &turn{
 		Server: s, r: r, identity: user, derived: derived,
 		id: s.mintID(r.URL.Path), startTime: time.Now(),
-		embedState: "unused", debug: strings.EqualFold(r.Header.Get("X-Infinitum-Debug"), "true"),
+		embedState: "unused", debug: debug == "true" || debug == "on" || debug == "1",
 	}
 	t.engine = s.base.ForRequest(r.Context(), t.embed, func(tr recall.Trace, elapsed time.Duration) {
 		t.retrieval += elapsed
@@ -290,8 +291,8 @@ func (t *turn) end() {
 	t.active.Add(-1)
 	t.completed.Add(1)
 	if t.timings {
-		log.Printf("id=%s total_ms=%.2f embedding_ms=%.2f retrieval_ms=%.2f compile_ms=%.2f upstream_ms=%.2f upstream_headers_ms=%.2f mode=%s fallback=%s candidates=%d scan_cache=%s embedding=%s tool_rounds=%d rejected=%d canceled=%t",
-			t.id, ms(time.Since(t.startTime)), ms(t.embedding), ms(t.retrieval), ms(t.compile), ms(t.upstream), ms(t.firstByte), t.trace.Mode, t.trace.Fallback, t.trace.Candidates, t.trace.Cache, t.embedState, t.rounds, t.rejected, t.r.Context().Err() != nil)
+		log.Printf("id=%s total_ms=%.2f embedding_ms=%.2f retrieval_ms=%.2f compile_ms=%.2f upstream_ms=%.2f upstream_headers_ms=%.2f mode=%s fallback=%s candidates=%d scan_cache=%s scan_cap_reached=%t embedding=%s tool_rounds=%d rejected=%d canceled=%t",
+			t.id, ms(time.Since(t.startTime)), ms(t.embedding), ms(t.retrieval), ms(t.compile), ms(t.upstream), ms(t.firstByte), t.trace.Mode, t.trace.Fallback, t.trace.Candidates, t.trace.Cache, t.trace.Capped, t.embedState, t.rounds, t.rejected, t.r.Context().Err() != nil)
 	}
 }
 
