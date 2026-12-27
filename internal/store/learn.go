@@ -173,13 +173,12 @@ func (q *Queue) learnFence(ctx context.Context, exec, done func(*sql.Tx) error) 
 		return err
 	}
 	defer tx.Rollback()
-	if exec != nil {
-		if err := exec(tx); err != nil {
-			return err
+	for _, step := range []func(*sql.Tx) error{exec, done} {
+		if step != nil {
+			if err := step(tx); err != nil {
+				return err
+			}
 		}
-	}
-	if err := done(tx); err != nil {
-		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
