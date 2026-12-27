@@ -42,6 +42,7 @@ type Pool struct {
 	start      time.Time
 	lastFinish atomic.Int64
 	now        func() time.Time
+	fixed      *time.Time
 	handle     func(context.Context, *store.Claim) ([]byte, error)
 	learnFn    func(context.Context, string) ([]store.MemoryRow, error)
 
@@ -80,7 +81,7 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 		return nil, err
 	}
 	p := &Pool{queue: q, cfg: cfg, learner: learner, workers: workers, recovered: recovered, learnRecovered: learnRecovered,
-		busy: busy, start: time.Now(), now: time.Now,
+		busy: busy, start: time.Now(), now: time.Now, fixed: fixed,
 		handle: func(ctx context.Context, c *store.Claim) ([]byte, error) { return prepare(ctx, db, c) },
 	}
 	if learner != nil {
@@ -95,6 +96,19 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 	}
 	p.run(shutdownGrace)
 	return p, nil
+}
+
+// stamp is the clock for stored rows, matching proxy.Server.stamp: the frozen
+// --now instant while one is pinned, otherwise the wall clock. Created memory
+// rows must carry the same instant the events of their own turn carry, which
+// is what makes a pinned comparison store agree with the reference runtime.
+// Leases and retry deadlines keep using p.now, which advances in real time
+// even while the artifact clock is pinned.
+func (p *Pool) stamp() time.Time {
+	if p.fixed != nil {
+		return *p.fixed
+	}
+	return time.Now()
 }
 
 // Separate cancellation scopes stop polling immediately but let a claimed
@@ -285,7 +299,7 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 			reason, terminal = "learning model rejected request configuration", true
 		} else if err == nil && ctx.Err() == nil {
 			if len(writes) > 0 {
-				err = p.queue.CommitLearn(work, c, writes, p.now())
+				err = p.queue.CommitLearn(work, c, writes, p.stamp())
 			} else {
 				err = p.queue.LearnDone(work, c)
 			}

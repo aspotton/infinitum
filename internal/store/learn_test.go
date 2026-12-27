@@ -528,6 +528,40 @@ func TestCommitLearnWriteSetAndFence(t *testing.T) {
 	}
 }
 
+// A learn that writes nothing is not a corpus mutation: the frozen corpus
+// surfaces and every warm session pin stay valid, exactly as a no-write turn
+// leaves the reference runtime's state watermark unmoved.
+func TestEmptyLearnKeepsTheCorpusGeneration(t *testing.T) {
+	ctx := t.Context()
+	s := learnStore(t, true)
+	q, _, _, err := s.OpenQueueLearn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedRequest(t, s, "chat")
+	answer := answerEvent("a-chat")
+	job := learnJob("chat", "own", answer)
+	job.Learn = true
+	if err := q.AppendAnswer(ctx, "chat", []NewEvent{answer}, job); err != nil {
+		t.Fatal(err)
+	}
+	c, err := q.Claim(ctx, eventTime(answer), time.Minute, func() bool { return true })
+	if err != nil || c == nil {
+		t.Fatal(c, err)
+	}
+	if err = q.Publish(ctx, c, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	c = mustClaimLearn(t, q, ctx, eventTime(answer).Add(time.Hour))
+	before := s.Generation()
+	if err = q.LearnDone(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if s.Generation() != before {
+		t.Fatal("an empty learn moved the corpus generation")
+	}
+}
+
 func TestEmbeddingStorageFormat(t *testing.T) {
 	ctx := t.Context()
 	s := learnStore(t, false)
