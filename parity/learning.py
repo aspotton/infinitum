@@ -32,8 +32,11 @@ runtimes cannot agree on, and the check prints them on every run.
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
+import os
 import re
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -770,8 +773,230 @@ def _restarts(binary: Path, tmp: Path, source: Path, recorded: Path, final: Chec
           f"observations, {links} source links, observation_count 1 everywhere")
 
 
+def proposal(content: str, topic: str, hint: str = "new", **fields) -> dict:
+    """One memory-candidate answer, wrapped as the reference schema declares it."""
+    entry = {"memory_type": "fact", "topic": topic, "content": content, "importance": 0.8,
+             "confidence": 0.9, "operation_hint": hint, "reinforces_memory_id": None,
+             "supersedes_memory_ids": [], "explicit_correction": False, "reason": "scripted"}
+    entry.update(fields)
+    return db_diff._envelope(json.dumps({"memories": [entry]}, ensure_ascii=False))
+
+
+def chat(port: int, prompt: str, *, fixture=None, stream=False, parent=None, learning=None,
+         memory=None, model=LEARN_CHAT):
+    """One scripted chat, with every request dial the matrix needs exposed."""
+    body = {"model": model, "stream": stream, "messages": [{"role": "user", "content": prompt}]}
+    if fixture:
+        body["fixture"] = fixture
+    sent = {}
+    if parent:
+        sent[parent] = "parent-session"
+    if learning:
+        sent["X-Infinitum-Learning"] = learning
+    if memory:
+        sent["X-Infinitum-Memory"] = memory
+    return post(port, prompt, body=body, headers=sent)
+
+
+def view(port: int, control: Control) -> dict:
+    """Every learning-relevant counter in one snapshot, content-free by design."""
+    state = status(port)
+    stats = state["jobs"]
+    out = dict(stats["learning"])
+    out.update({key: stats[key] for key in ("enqueued", "published", "retries", "failures",
+                                            "store_errors", "recovered", "learn_recovered")})
+    out["learn_calls"] = control.calls["learn"]
+    out.update({f"skip_{key}": value for key, value in state.get("learning_skips", {}).items()})
+    return out
+
+
+def delta(before: dict, after: dict) -> dict:
+    return {key: value for key, value in
+            ((key, after[key] - before[key]) for key in before if key in after) if value}
+
+
+# name, chat request dial, forced extraction answer, expected counter movement.
+CASES = (
+    ("plain json chat", {}, proposal(
+        "The Juniper staging service deploys with Podman Quadlet.", "juniper-deploy"),
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1}),
+    ("complete stream", {"fixture": "stream", "stream": True}, proposal(
+        "Juniper staging log retention lasts fourteen days.", "juniper-logs"),
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1}),
+    ("interrupted stream", {"fixture": "partial", "stream": True}, None,
+     {"skip_stream_incomplete": 1}),
+    # One private memory tool call alongside a client tool call: exactly one
+    # job, no extra rounds enqueued, and no usable terminal text to learn.
+    ("private tool round", {"fixture": "mixed"}, None,
+     {"enqueued": 1, "published": 1, "done": 1, "no_assistant": 1}),
+    ("parent alias", {"parent": "X-Infinitum-Parent-Session-ID"}, None,
+     {"skip_subsession_suppressed": 1}),
+    ("bare parent alias", {"parent": "X-Parent-Session-ID"}, None,
+     {"skip_subsession_suppressed": 1}),
+    ("explicit on outranks parent", {"parent": "X-Parent-Session-ID", "learning": "on"}, proposal(
+        "Juniper staging runs on the atlas-07 machine.", "juniper-host"),
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1}),
+    ("explicit off", {"learning": "off"}, None, {"skip_learning_off": 1}),
+    ("unrecognized learning header", {"learning": "unrecognized"}, proposal(
+        "Juniper staging alerts page the platform rotation.", "juniper-alerts"),
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1}),
+    ("memory off keeps learning", {"memory": "off"}, proposal(
+        "Juniper staging databases are backed up nightly.", "juniper-backup"),
+     {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1}),
+    # A missing model never reaches the endpoint at all: the job still ends
+    # terminal, with its own counter and no retry loop.
+    ("missing model", {"model": ""}, proposal(
+        "The Juniper staging model name is unset.", "juniper-model"),
+     {"enqueued": 1, "published": 1, "done": 1, "no_model": 1}),
+    ("reinforce hint is a proposal", {}, proposal(
+        "Juniper staging metrics are scraped hourly.", "juniper-metrics", hint="reinforce",
+        reinforces_memory_id="mem_absent0000000000000000000000"),
+     {"enqueued": 1, "published": 1, "done": 1, "unsupported": 1, "learn_calls": 1}),
+    ("supersede hint is a proposal", {}, proposal(
+        "Juniper staging now deploys with Docker Compose.", "juniper-compose", hint="supersede",
+        supersedes_memory_ids=["mem_absent0000000000000000000000"]),
+     {"enqueued": 1, "published": 1, "done": 1, "unsupported": 1, "learn_calls": 1}),
+)
+
+
 def isolation(binary: Path, tmp: Path) -> None:
     """Eligibility, ownership and header controls, with seeded foreign rows."""
+    database = tmp / "isolation.db"
+    seed(database)
+    # Two Python-shaped learning rows Go must never touch: one waiting and one
+    # interrupted mid-flight, exactly what a copied backup can contain.
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO jobs VALUES('legacy-pending','learn_interaction','pending','{}',"
+                   "'','',0,NULL,NULL)")
+        db.execute("INSERT INTO jobs VALUES('legacy-running','learn_interaction','running','{}',"
+                   "'','',2,'old-lock','old-error')")
+    foreign = _foreign(database)
+    control = Control()
+    created = 0
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        state = status(port)
+        queue = state["jobs"]["queue"]
+        require(state["learning_enabled"] and queue["pending_learn_interaction"] == 1,
+                f"seeded backlog not reported as historical: {queue}")
+        require(queue["pending_eligible_learn_interaction"] == 0,
+                "a foreign row was counted as this runtime's own")
+        for name, dials, answer, want in CASES:
+            control.faults.clear()
+            if answer:
+                control.fault(payload=answer)
+            before = view(port, control)
+            reply = chat(port, name, **dials)
+            require(reply.status_code == 200, f"{name}: HTTP {reply.status_code}")
+            got = _settled(port, control, before, want, name)
+            if want.get("learn_calls"):
+                require(answer and not control.faults, f"{name}: the learner was never called")
+            if want.get("created"):
+                created += want["created"]
+    require(_foreign(database) == foreign, "go consumed a foreign learning row")
+    rows = _created(database)
+    require(len(rows) == created, f"go created {len(rows)} memories, expected {created}")
+    hints = sum(want.get("unsupported", 0) for _n, _d, _a, want in CASES)
+    print(f"PASS isolation matrix: {len(CASES)} chats, {created} memories created, "
+          f"{hints} hint proposals counted unsupported without creating a row, "
+          f"foreign pending and interrupted rows byte-unchanged")
+    _preparation_only(binary, tmp)
+    _rejections(binary, tmp)
+
+
+def _refused(binary: Path, tmp: Path, database: Path, args: list[str], reason: str,
+             *, enabled=True) -> None:
+    """One --learn-new startup rejection: no serving, no mutation, named cause."""
+    before = _digest(database)
+    env = dict(os.environ, INFINITUM_CONFIG="", NO_PROXY=HOST, no_proxy=HOST)
+    settings = tmp / "reject.yaml"
+    settings.write_bytes(encode({
+        "server": {"host": HOST, "port": 1, "log_level": "warning"},
+        "upstream": {"base_url": f"http://{HOST}:1/v1"},
+        "learning": {"enabled": enabled},
+    }))
+    with socket.socket() as probe:
+        probe.bind((HOST, 0))
+        address = f"{HOST}:{probe.getsockname()[1]}"
+    child = subprocess.Popen([str(binary), "serve", "--config", str(settings),
+                              "--listen", address, *args], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        text = child.communicate(timeout=10)[0].decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        child.kill()
+        text = child.communicate()[0].decode(errors="replace")
+        raise AssertionError(f"{args}: the combination was accepted and the service started")
+    require(child.returncode != 0, f"{args}: incompatible combination exited successfully")
+    require(reason in text, f"{args}: rejection did not name the cause: {text[:200]}")
+    require(_digest(database) == before, f"{args}: rejection happened after mutating the store")
+    require(not list(database.parent.glob(f"{database.name}-*")), f"{args}: rejection left sidecars")
+
+
+def _digest(database: Path) -> str:
+    """A content hash over the tables a refused start must leave alone."""
+    sha = hashlib.sha256()
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        db.execute("PRAGMA query_only=ON")
+        for table in ("memories", "requests", "events", "jobs", "meta"):
+            for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid"):
+                sha.update(repr(row).encode())
+    return sha.hexdigest()
+
+
+def _rejections(binary: Path, tmp: Path) -> None:
+    """Every incompatible --learn-new combination is refused before any write."""
+    database, source = tmp / "reject.db", tmp / "reject-source.db"
+    seed(database)
+    copy(database, source)
+    snapshot = tmp / "reject-snapshot.db"
+    subprocess.run([binary, "snapshot", "--source", str(database), "--out", str(snapshot)],
+                   check=True, capture_output=True)
+    _refused(binary, tmp, snapshot, (LEARN, "--snapshot", str(snapshot)), "requires --record-db")
+    _refused(binary, tmp, source, (LEARN, "--source", str(source)), "requires --record-db")
+    _refused(binary, tmp, database, (LEARN, "--record-db", str(database)), "positive --job-workers")
+    _refused(binary, tmp, database, (LEARN, "--record-db", str(database), "--job-workers", "1"),
+             "learning.enabled", enabled=False)
+    print("PASS every incompatible --learn-new combination is refused before any database mutation")
+
+
+def _settled(port: int, control: Control, before: dict, want: dict, label: str) -> dict:
+    """Poll until this chat's counter movement is exactly the expected one."""
+    got = wait_for(label, lambda: delta(before, view(port, control)), lambda seen: seen == want)
+    stats = status(port)["jobs"]
+    require(not stats["store_errors"] and stats["queue"]["staged"] == 0
+            and stats["queue"]["preparing"] == 0, f"{label}: queue or storage error {stats}")
+    return got
+
+
+def _foreign(database: Path) -> dict:
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        return {row[0]: row[1:] for row in db.execute(
+            "SELECT id, job_type, status, payload_json, created_at, run_after, attempts,"
+            " locked_at, last_error FROM jobs WHERE id LIKE 'legacy-%'")}
+
+
+def _preparation_only(binary: Path, tmp: Path) -> None:
+    """Without the flag the same store keeps its old preparation-only contract."""
+    database = tmp / "preparation.db"
+    seed(database)
+    control = Control()
+    with recorder(binary, tmp, database, control, learn=False) as (port, _seen):
+        state = status(port)
+        require(state["jobs_enabled"] and not state["learning_enabled"],
+                f"flag-off mode changed: {state['jobs_enabled']}/{state['learning_enabled']}")
+        require("learning" not in state["jobs"] and "learn_recovered" not in state["jobs"],
+                "flag-off mode reports learner counters")
+        require(set(state["learning_skips"]) == {"learning_off", "subsession_suppressed",
+                                                 "stream_incomplete", "no_terminal_message"},
+                "pre-enqueue skip reasons changed")
+        reply = chat(port, "plain json chat")
+        require(reply.status_code == 200, f"preparation-only chat: HTTP {reply.status_code}")
+        wait_status(port, "preparation-only", lambda state: state["jobs"]["published"] == 1
+                    and state["jobs"]["queue"]["pending_learn_interaction"] == 1)
+    require(not control.calls.get("learn", 0), "preparation-only mode called the model")
+    require(not _created(database), "preparation-only mode created memories")
+    print("PASS preparation-only mode: one published learn_interaction, zero model calls, "
+          "learning_enabled false")
 
 
 def faults(binary: Path, tmp: Path) -> None:
