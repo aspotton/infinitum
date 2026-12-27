@@ -80,11 +80,13 @@ Each package is independently plannable: a planning agent should be able to turn
 
 **Deferred.** Learned topic taxonomy; embedding-clustered topic merging (N1 is lexical-first — the `ponytail:` ceiling: upgrade to embedding clustering if lexical canonicalization measurably falls short).
 
-### N2 — FTS-first retrieval candidate generation (retire the silent 5,000 scan cap)
+### N2 — FTS-first retrieval candidate generation
 
-**Status.** Implemented (pre-release, `feat/n2-fts-first-candidates`): the cap now warns when hit; above `memory.full_scan_threshold` (default 500) retrieval scores a five-arm candidate union (FTS5 all-terms, semantic membership, high-authority, phrase-window, topic-window) whose completeness is derived from the scorer's own gate math, with a byte-identical small-store path and a loud, rate-limited fallback on degeneracy. The candidate builder carries the N7 eligibility seam as `extra_predicate_sql`, ANDed into every arm's SQL. ANN indexes and the N7 scoped-eligibility predicate itself stay open; the honest degeneration note is in [ARCHITECTURE.md](ARCHITECTURE.md#relevance-eligibility). The design prose below is preserved as the historical plan of record.
+**Status.** Implemented in `feat/n2-fts-first-candidates`. Above `memory.full_scan_threshold` (default 500), retrieval combines FTS5, semantic matches, high-authority memories and two phrase-length filters. A saturated candidate set triggers a full scan. Python and Go score up to 50,000 active memories in that scan. Debug searches report truncation only when rows remain beyond the window.
 
-**Problem.** `MemoryRetriever.search` calls `list_active_memories(limit=5000)` and scores every row in Python on every request (plus `get_embeddings` for all ids when vectors exist). Above the cap, truncation is silent — retrieval recall decays with no signal. At ~2,100 actives and current growth this becomes a correctness regression within roughly two months, and per-request latency already scales linearly.
+Every SQL query that builds the candidate set accepts the N7 eligibility predicate through `extra_predicate_sql`. ANN indexes and scoped eligibility remain open. See [retrieval behavior](ARCHITECTURE.md#relevance-eligibility) for the conditions that trigger a fallback.
+
+**Original problem.** Earlier versions scored every active memory on each request and silently stopped at 5,000. The following design notes describe the original plan.
 
 **Design guidance.**
 
