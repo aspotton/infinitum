@@ -118,3 +118,35 @@ func TestWorkersRequireRecorder(t *testing.T) {
 		}
 	}
 }
+
+func TestServeLearnNewValidation(t *testing.T) {
+	t.Setenv("INFINITUM_CONFIG", "")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--learn-new"}, "exactly one"},
+		{[]string{"--snapshot", "unused.db", "--learn-new"}, "--learn-new requires --record-db"},
+		{[]string{"--source", "unused.db", "--learn-new"}, "--learn-new requires --record-db"},
+		{[]string{"--record-db", "unused.db", "--learn-new"}, "positive --job-workers"},
+		{[]string{"--record-db", "unused.db", "--job-workers", "0", "--learn-new"}, "positive --job-workers"},
+		{[]string{"--record-db", "unused.db", "--job-workers", "-1", "--learn-new"}, "positive --job-workers"},
+	} {
+		err := serve(t.Context(), tc.args, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v: %v does not mention %q", tc.args, err, tc.want)
+		}
+	}
+	dir := t.TempDir()
+	disabled := filepath.Join(dir, "off.yaml")
+	if err := os.WriteFile(disabled, []byte("learning:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INFINITUM_CONFIG", disabled)
+	// An unreadable record path still hits the learning gate first: the
+	// rejection provably happens before any database is opened.
+	err := serve(t.Context(), []string{"--record-db", filepath.Join(dir, "absent.db"), "--job-workers", "1", "--learn-new"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "learning.enabled") {
+		t.Fatalf("YAML gate: %v", err)
+	}
+}
