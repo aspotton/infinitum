@@ -249,7 +249,6 @@ func (e *Engine) Search(q Query) (Result, error) {
 		return out, err
 	}
 	tr.Candidates = len(rows)
-	tr.Capped = tr.Mode == "full" && len(rows) == 5000
 	out.Trace = tr
 	if len(rows) == 0 {
 		return out, nil
