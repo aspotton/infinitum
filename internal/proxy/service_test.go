@@ -407,3 +407,74 @@ func TestScanCacheDebug(t *testing.T) {
 		t.Fatal("unexpected debug header")
 	}
 }
+
+// A learning commit must refresh the once-read embedding coverage surface:
+// /status coverage and the dimension gate both revalidate against the corpus
+// generation (U3). Without the generation guard this test's second assertion
+// would keep showing the pre-commit map forever.
+func TestEmbeddingCoverageRefreshAfterCommit(t *testing.T) {
+	db := fixture(t, true)
+	s := setupDatabase(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") },
+		func(c *config.Config) { c.Embeddings.Enabled = true }, time.Time{}, false, db)
+	ctx := t.Context()
+	coverage := func() map[string]int {
+		var status fields
+		if err := json.Unmarshal(send(s, "/status", "", nil).Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]int{}
+		if err := json.Unmarshal(marshalField(t, status["active_vectors_by_dimension"]), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got := coverage(); len(got) != 1 || got["2"] != 1 {
+		t.Fatalf("pre-commit coverage %v", got)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE jobs(id TEXT PRIMARY KEY,job_type TEXT,status TEXT,payload_json TEXT,created_at TEXT,
+		    run_after TEXT,attempts INTEGER DEFAULT 0,locked_at TEXT,last_error TEXT)`,
+		`CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)`,
+		`INSERT INTO jobs(id,job_type,status,payload_json,created_at,run_after,attempts)
+		    VALUES ('job-1','learn_interaction','pending','{}','2000-01-01T00:00:00+00:00','2000-01-01T00:00:00+00:00',0)`,
+		`INSERT INTO meta(key,value) VALUES ('go_learn_eligible|job-1','1')`,
+		// The shared fixture's embeddings table is a stripped-down stand-in;
+		// learning writes need the real Python table shape below.
+		`DROP TABLE memory_embeddings`,
+		`CREATE TABLE memory_embeddings(memory_id TEXT PRIMARY KEY,model TEXT NOT NULL,dim INTEGER NOT NULL,
+		    vector BLOB NOT NULL,updated_at TEXT NOT NULL,
+		    FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE)`,
+		`INSERT INTO memory_embeddings VALUES('m1','fixture',2,X'0000803F00000000','2026-01-01T00:00:00+00:00')`,
+	} {
+		if _, err := db.ExecForTest(ctx, ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q, _, err := db.OpenQueue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := q.ClaimLearn(ctx, time.Now(), time.Hour, func() bool { return true })
+	if err != nil || claim == nil {
+		t.Fatalf("eligible claim: %v %v", claim, err)
+	}
+	vector := make([]float32, 1024)
+	vector[0] = 1
+	writes := []store.MemoryRow{{Type: "fact", Topic: "deploy", Content: "Juniper staging deploys with Podman Quadlet.",
+		Meta: `{}`, Importance: .5, Confidence: .7, Sources: []string{"s1"}, Vector: vector, VectorModel: "fixture"}}
+	if err := q.CommitLearn(ctx, claim, writes, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := coverage(); len(got) != 2 || got["2"] != 1 || got["1024"] != 1 {
+		t.Fatalf("post-commit coverage %v", got)
+	}
+}
+
+func marshalField(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}

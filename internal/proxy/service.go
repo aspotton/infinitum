@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,7 +39,7 @@ type Server struct {
 	skipOff, skipSubsession                    atomic.Uint64
 	skipStream, skipNoMessage                  atomic.Uint64
 	learning                                   bool
-	embeddingDimensions                        map[int]int
+	dimensions                                 *dimensionCache
 	cfg                                        config.Config
 	db                                         *store.Snapshot
 	base                                       *recall.Engine
@@ -110,10 +111,12 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		mux:  http.NewServeMux()}
 	if cfg.Embeddings.Enabled {
-		s.embeddingDimensions, err = db.ActiveEmbeddingDimensions(cfg.Embeddings.Model)
+		dims, err := db.ActiveEmbeddingDimensions(cfg.Embeddings.Model)
 		if err != nil {
 			return nil, fmt.Errorf("embedding coverage check: %w", err)
 		}
+		s.dimensions = &dimensionCache{db: db, model: cfg.Embeddings.Model}
+		s.dimensions.cached.Store(&dimensionStamp{db.Generation(), dims})
 	}
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("GET /status", s.health)
@@ -214,7 +217,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		}
 		h["active_memories"] = count
 		if s.cfg.Embeddings.Enabled {
-			h["active_vectors_by_dimension"] = s.embeddingDimensions
+			h["active_vectors_by_dimension"] = s.activeDimensions()
 		}
 		h["jobs_enabled"] = s.jobs != nil
 		if s.jobs != nil {
@@ -458,9 +461,10 @@ func (t *turn) embed(text string) []float32 {
 			return []float32{}
 		}
 	}
-	if len(t.embeddingDimensions) == 0 {
+	dims := t.activeDimensions()
+	if len(dims) == 0 {
 		t.embedState = "no-model-match"
-	} else if t.embeddingDimensions[len(v)] == 0 {
+	} else if dims[len(v)] == 0 {
 		t.embedState = "dimension-mismatch"
 		return []float32{}
 	} else {
@@ -488,4 +492,47 @@ func (t *turn) countLearningSkip() {
 			t.skipNoMessage.Add(1)
 		}
 	}
+}
+
+// dimensionCache replaces the historical read-once coverage map so the
+// dimension gate and /status coverage stay coherent with learning commits
+// (U3). Recording never advances the generation, so a fixed snapshot keeps
+// the old zero-cost profile; a commit reloads exactly once at next use.
+type dimensionCache struct {
+	db       *store.Snapshot
+	model    string
+	building sync.Mutex
+	cached   atomic.Pointer[dimensionStamp]
+}
+
+type dimensionStamp struct {
+	generation uint64
+	dims       map[int]int
+}
+
+// activeDimensions is best-effort diagnostics and gating: a failed reload
+// keeps the last known coverage rather than failing the request.
+func (s *Server) activeDimensions() map[int]int {
+	if s.dimensions == nil {
+		return nil
+	}
+	d := s.dimensions
+	generation := d.db.Generation()
+	if v := d.cached.Load(); v != nil && v.generation == generation {
+		return v.dims
+	}
+	d.building.Lock()
+	defer d.building.Unlock()
+	if v := d.cached.Load(); v != nil && v.generation == d.db.Generation() {
+		return v.dims
+	}
+	dims, err := d.db.ActiveEmbeddingDimensions(d.model)
+	if err != nil {
+		if v := d.cached.Load(); v != nil {
+			return v.dims
+		}
+		return nil
+	}
+	d.cached.Store(&dimensionStamp{generation, dims})
+	return dims
 }
