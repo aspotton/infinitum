@@ -22,6 +22,18 @@ func TestServeRequiresOneInput(t *testing.T) {
 	}
 }
 
+func TestServeTestIDsRequiresNow(t *testing.T) {
+	for _, args := range [][]string{{"--snapshot", "unused.db", "--test-ids"}, {"--source", "unused.db", "--test-ids"}} {
+		err := serve(t.Context(), args, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "--test-ids requires --now") {
+			t.Fatal("accepted --test-ids without --now", err)
+		}
+	}
+	if err := serve(t.Context(), []string{"--snapshot", "unused.db", "--now", "not-a-time"}, io.Discard); err == nil {
+		t.Fatal("accepted an unparseable --now")
+	}
+}
+
 func TestTrialUsesPrivateSnapshot(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
