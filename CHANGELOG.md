@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added [optional Go background workers](docs/GO_HTTP.md#prepare-learning-jobs) to queue completed chats for learning on a dedicated recording copy. Workers defer to foreground traffic, retry failed preparation and recover interrupted work. Prepared jobs stay pending for a learner.
+- Added queue counters, restart and concurrency checks, and comparisons of prepared jobs against Python.
 - Added [opt-in Go chat recording](docs/GO_HTTP.md#record-chat-history) on a dedicated SQLite copy. The proxy stores request provenance, original messages, private tool evidence, assistant replies and ranked memory injections. Read-only trials remain available. Learning stays disabled in Go.
 - Added recording counters and cross-runtime checks for compressed events, partial streams, session reuse, restart and Python compatibility.
 - Raised the full-scan limit to 50,000 active memories in Python and Go. Debug searches report when a scan leaves rows unread. Python now batches context lookups so large searches with user, project or working directory headers stay within SQLite parameter limits.
