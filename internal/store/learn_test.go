@@ -606,3 +606,46 @@ func TestEmbeddingStorageFormat(t *testing.T) {
 		t.Fatal("memory row survived rejected embedding")
 	}
 }
+
+// TestEmptyBlobDiscrimination covers the MC-BLOB-NIL audit: a dim-0 vector
+// row, which the Python writer produces for an empty embedding, reads as an
+// empty vector rather than poisoning the whole vector surface, while any
+// byte/length disagreement and an empty event blob still fail loud, exactly
+// as the Python reference does (np.frombuffer / _decode_event_content).
+func TestEmptyBlobDiscrimination(t *testing.T) {
+	s := learnStore(t, false)
+	seed := func(query string) {
+		t.Helper()
+		if _, err := s.db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed(`INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at)
+		VALUES('mem-zero','fact','zero','zero vector fact','2026-12-01T10:00:00+00:00','2026-12-01T10:00:00+00:00')`)
+	seed(`INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at)
+		VALUES('mem-bad','fact','bad','bad vector fact','2026-12-01T10:00:00+00:00','2026-12-01T10:00:00+00:00')`)
+	seed(`INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at)
+		VALUES('mem-zero','model',0,X'','2026-12-01T10:00:00+00:00')`)
+	seed(`INSERT INTO events(id,session_id,event_type,content,created_at,content_blob)
+		VALUES('e-null','ses','message.user','plain text','2026-12-01T10:00:00+00:00',NULL)`)
+	seed(`INSERT INTO events(id,session_id,event_type,content,created_at,content_blob)
+		VALUES('e-empty','ses','message.user','substitute','2026-12-01T10:00:00+00:00',X'')`)
+	vecs, err := s.ActiveVectors("model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := vecs["mem-zero"]; !ok || len(v) != 0 {
+		t.Fatalf("dim-0 empty-BLOB vector: %v %v", vecs, ok)
+	}
+	seed(`INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at)
+		VALUES('mem-bad','model',2,X'','2026-12-01T10:00:00+00:00')`)
+	if _, err = s.ActiveVectors("model"); err == nil {
+		t.Fatal("length-disagreeing vector decoded without error")
+	}
+	if e, err := s.Event("e-null"); err != nil || e.Content != "plain text" {
+		t.Fatalf("NULL-blob event read: %q %v", e.Content, err)
+	}
+	if _, err := s.Event("e-empty"); err == nil {
+		t.Fatal("empty event blob substituted the text column")
+	}
+}
