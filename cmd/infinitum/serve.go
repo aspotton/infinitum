@@ -40,11 +40,11 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	}
 	now := time.Time{}
 	if *clock != "" {
-		if parsed, err := time.Parse(time.RFC3339Nano, *clock); err != nil {
+		parsed, err := time.Parse(time.RFC3339Nano, *clock)
+		if err != nil {
 			return fmt.Errorf("--now: %w", err)
-		} else {
-			now = parsed
 		}
+		now = parsed
 	}
 	cfg, err := config.Load(*settings)
 	if err != nil {
