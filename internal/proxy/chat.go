@@ -123,14 +123,19 @@ func (s *Server) completion(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	clientSession := session(r.Header, body["metadata"])
 	start := time.Now()
 	prepared, block, err := chat.PrepareDetailed(t.engine, chat.Request{
-		Body: body, Session: session(r.Header, body["metadata"]),
+		Body: body, Session: clientSession,
 		Input: recall.Input{Context: t.identity}, MemoryOff: off,
 	})
 	t.compile = time.Since(start) - t.embedding - t.retrieval
 	if err != nil {
 		problem(w, 500, "context compilation failed")
+		return
+	}
+	if err := t.recordStart(body, messages, clientSession, stream, block.Injections); err != nil {
+		problem(w, 500, errRecord.Error())
 		return
 	}
 	t.trace = block.Trace
@@ -147,21 +152,28 @@ func (s *Server) completion(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		msg, err := t.round(w, prepared, stream, attempt == maxRounds)
+		if err == nil && msg != nil {
+			err = t.follow(prepared, msg)
+		}
 		if err != nil {
 			if r.Context().Err() != nil {
 				return
 			}
+			status, kind, message := 502, "upstream_error", "upstream request failed"
+			if errors.Is(err, errRecord) {
+				status, kind, message = 500, "infinitum_error", errRecord.Error()
+			}
 			if t.streamStarted {
-				_, _ = io.WriteString(w, "data: {\"error\":{\"message\":\"upstream failed\",\"type\":\"upstream_error\"}}\n\ndata: [DONE]\n\n")
+				payload := raw(fields{"error": fields{"message": message, "type": kind}})
+				_, _ = io.WriteString(w, "data: "+string(payload)+"\n\ndata: [DONE]\n\n")
 			} else {
-				problem(w, 502, "upstream request failed")
+				problem(w, status, message)
 			}
 			return
 		}
 		if msg == nil {
 			return
 		}
-		t.follow(prepared, msg)
 	}
 }
 

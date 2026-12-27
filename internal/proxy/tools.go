@@ -128,18 +128,16 @@ func (t *turn) execute(name, args string) string {
 
 // Only a pure private round can be executed locally. Mixed calls belong to
 // the client and are forwarded after removing all private calls.
-func (t *turn) follow(body object, message object) {
+func (t *turn) follow(body object, message object) error {
+	start := len(t.results)
 	t.rounds++
 	msgs := append(read[[]json.RawMessage](body["messages"]), raw(message))
 	for _, call := range read[[]object](message["tool_calls"]) {
 		if t.r.Context().Err() != nil {
-			return
+			return t.r.Context().Err()
 		}
 		f := read[object](call["function"])
-		args := read[string](f["arguments"])
-		if len(f["arguments"]) != 0 && f["arguments"][0] != '"' {
-			args = string(f["arguments"])
-		}
+		args := toolArguments(f)
 		res := t.execute(read[string](f["name"]), args)
 		t.results = append(t.results, res)
 		msgs = append(msgs, raw(fields{"role": "tool", "tool_call_id": call["id"], "content": res}))
@@ -156,11 +154,20 @@ func (t *turn) follow(body object, message object) {
 		msgs = append(msgs, raw(fields{"role": "user", "content": finalInstruction}))
 	}
 	body["messages"] = raw(msgs)
+	events, err := t.toolEvents(message, t.results[start:], false)
+	if err != nil {
+		return err
+	}
+	return t.appendRecords(events)
+}
+
+func (t *turn) synthesizedContent() string {
+	return "Based on the retrieved memories:\n\n" + strings.Join(t.results, "\n\n")
 }
 
 func (t *turn) synthesize(model string, stream bool) []byte {
 	choice := fields{"index": 0, "finish_reason": "stop"}
-	msg := fields{"role": "assistant", "content": "Based on the retrieved memories:\n\n" + strings.Join(t.results, "\n\n")}
+	msg := fields{"role": "assistant", "content": t.synthesizedContent()}
 	response := fields{"id": "chatcmpl_" + t.id, "object": "chat.completion", "created": t.stamp().Unix(), "model": model, "choices": []fields{choice}}
 	if stream {
 		choice["delta"] = msg
@@ -172,14 +179,24 @@ func (t *turn) synthesize(model string, stream bool) []byte {
 }
 
 func (t *turn) classify(data []byte, forced bool, model string) (object, []byte, error) {
-	if !t.guard {
+	if !t.guard && !t.db.Recording() {
 		return nil, data, nil
 	}
 	var resp object
 	if err := json.Unmarshal(data, &resp); err != nil {
+		if !t.guard {
+			return nil, data, t.recordJSON(nil)
+		}
 		return nil, nil, err
 	}
 	choices := read[[]object](resp["choices"])
+	var original object
+	if t.db.Recording() && len(choices) > 0 {
+		original = read[object](choices[0]["message"])
+	}
+	if !t.guard {
+		return nil, data, t.recordJSON(original)
+	}
 	changed := false
 	for i, choice := range choices {
 		msg := read[object](choice["message"])
@@ -187,7 +204,7 @@ func (t *turn) classify(data []byte, forced bool, model string) (object, []byte,
 		kept := slices.DeleteFunc(slices.Clone(calls), func(c json.RawMessage) bool { return t.private(chat.ToolName(c)) })
 		if len(choices) == 1 && len(kept) == 0 {
 			if forced && (len(calls) > 0 || strings.TrimSpace(read[string](msg["content"])) == "") {
-				return nil, t.synthesize(model, false), nil
+				return nil, t.synthesize(model, false), t.recordAnswer(t.synthesizedContent(), fields{}, nil)
 			}
 			if len(calls) > 0 {
 				return msg, nil, nil
@@ -209,5 +226,5 @@ func (t *turn) classify(data []byte, forced bool, model string) (object, []byte,
 		resp["choices"] = raw(choices)
 		data = raw(resp)
 	}
-	return nil, data, nil
+	return nil, data, t.recordJSON(original)
 }

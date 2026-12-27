@@ -22,6 +22,7 @@ var version = "dev"
 func serve(ctx context.Context, args []string, log io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	path := fs.String("snapshot", "", "existing standalone backup from infinitum snapshot")
+	record := fs.String("record-db", "", "append chat history to a dedicated writable database copy (learning disabled)")
 	source := fs.String("source", "", "take a temporary online backup from this live SQLite file")
 	settings := fs.String("config", os.Getenv("INFINITUM_CONFIG"), "Infinitum YAML settings")
 	addr := fs.String("listen", "127.0.0.1:8789", "HTTP listen address (independent of Python server settings)")
@@ -32,8 +33,14 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || (*path == "") == (*source == "") {
-		return errors.New("serve requires exactly one of --source FILE or --snapshot FILE")
+	inputs := 0
+	for _, p := range []string{*path, *source, *record} {
+		if p != "" {
+			inputs++
+		}
+	}
+	if fs.NArg() != 0 || inputs != 1 {
+		return errors.New("serve requires exactly one of --source FILE, --snapshot FILE or --record-db FILE")
 	}
 	if *testIDs && *clock == "" {
 		return errors.New("--test-ids requires --now so minted ids share one frozen instant")
@@ -88,7 +95,14 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		}
 		fmt.Fprintf(log, "Snapshot ready in %s\n", time.Since(start).Round(time.Millisecond))
 	}
-	db, err := store.Open(*path)
+	var db *store.Snapshot
+	mode := "read-only snapshot"
+	if *record != "" {
+		mode = "recording chat history"
+		db, err = store.OpenRecorder(*record)
+	} else {
+		db, err = store.Open(*path)
+	}
 	if err != nil {
 		return err
 	}
@@ -105,7 +119,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	srv := &http.Server{Handler: proxyServer, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 90 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	done := make(chan error, 1)
-	fmt.Fprintf(log, "Infinitum Go listening on %s (read-only snapshot, learning disabled)\n", ln.Addr())
+	fmt.Fprintf(log, "Infinitum Go listening on %s (%s, learning disabled)\n", ln.Addr(), mode)
 	go func() { done <- srv.Serve(ln) }()
 	select {
 	case <-ctx.Done():

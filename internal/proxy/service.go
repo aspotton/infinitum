@@ -1,4 +1,4 @@
-// Package proxy serves chat completions against a single immutable snapshot.
+// Package proxy serves chat completions against a fixed memory corpus.
 // There is no background worker, database initialization or upstream write API.
 package proxy
 
@@ -41,6 +41,8 @@ type Server struct {
 	tokenizer, version                         string
 	fixed                                      *time.Time
 	chatSequence, probeSequence                atomic.Uint64
+	eventSequence, sessionSequence             atomic.Uint64
+	recorded, answers, recordFailures          atomic.Uint64
 	testIDs                                    bool
 	active                                     atomic.Int64
 	completed, scans, fallbacks, embedFailures atomic.Uint64
@@ -57,7 +59,7 @@ func validate(base string, seconds float64) error {
 	return nil
 }
 
-// New builds the read-only proxy. A non-zero now pins the retrieval clock
+// New builds the chat proxy. A non-zero now pins the retrieval clock
 // and response timestamps. Deterministic IDs require a pinned clock.
 func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timings bool, now time.Time, testIDs bool) (*Server, error) {
 	if testIDs && now.IsZero() {
@@ -118,10 +120,14 @@ func (s *Server) Close() { s.http.CloseIdleConnections() }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Infinitum-Mode", "snapshot")
+	mode := "snapshot"
+	if s.db.Recording() {
+		mode = "record"
+	}
+	w.Header().Set("X-Infinitum-Mode", mode)
 	if r.Method == "POST" || r.Method == "DELETE" || r.Method == "PATCH" || r.Method == "PUT" {
 		if r.URL.Path == "/memory" || strings.HasPrefix(r.URL.Path, "/memory/") && r.URL.Path != "/memory/search" {
-			problem(w, 405, "snapshot is read-only")
+			problem(w, 405, "memory management is read-only")
 			return
 		}
 	}
@@ -153,7 +159,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": true, "learning_enabled": false, "fts_enabled": s.db.FTS,
+	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": !s.db.Recording(), "recording_enabled": s.db.Recording(), "learning_enabled": false, "fts_enabled": s.db.FTS,
 		"embeddings_enabled": s.cfg.Embeddings.Enabled, "tokenizer": s.tokenizer}
 	if r.URL.Path == "/status" {
 		count, err := s.db.ActiveCount()
@@ -170,6 +176,11 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		h["full_scans"] = s.scans.Load()
 		h["retrieval_fallbacks"] = s.fallbacks.Load()
 		h["embedding_failures"] = s.embedFailures.Load()
+		if s.db.Recording() {
+			h["recorded_requests"] = s.recorded.Load()
+			h["recorded_assistant_events"] = s.answers.Load()
+			h["recording_failures"] = s.recordFailures.Load()
+		}
 	}
 	writeJSON(w, 200, h)
 }
@@ -218,6 +229,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 }
 
 type turn struct {
+	ordinal uint64
 	*Server
 	r                                                  *http.Request
 	engine                                             *recall.Engine
@@ -240,9 +252,10 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 	s.active.Add(1)
 	user, derived := resolve(r.Header, s.cfg.Affinity)
 	debug := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Infinitum-Debug")))
+	id, ordinal := s.mintID(r.URL.Path)
 	t := &turn{
 		Server: s, r: r, identity: user, derived: derived,
-		id: s.mintID(r.URL.Path), startTime: time.Now(),
+		id: id, ordinal: ordinal, startTime: time.Now(),
 		embedState: "unused", debug: debug == "true" || debug == "on" || debug == "1",
 	}
 	t.engine = s.base.ForRequest(r.Context(), t.embed, func(tr recall.Trace, elapsed time.Duration) {
@@ -265,15 +278,15 @@ func randKey() (key [16]byte) { rand.Read(key[:]); return }
 
 // In parity runs each scripted chat is one turn with one request, matching
 // parity.db_diff._Determinism. Search and model probes cannot advance a turn.
-func (s *Server) mintID(path string) string {
+func (s *Server) mintID(path string) (string, uint64) {
 	if !s.testIDs {
-		return fmt.Sprintf("req_%x", randKey())
+		return fmt.Sprintf("req_%x", randKey()), 0
 	}
 	if path == "/v1/chat/completions" {
 		turn := s.chatSequence.Add(1)
-		return fmt.Sprintf("req_%04d_%05d", turn, turn)
+		return fmt.Sprintf("req_%04d_%05d", turn, turn), turn
 	}
-	return fmt.Sprintf("req_%032x", s.probeSequence.Add(1)-1)
+	return fmt.Sprintf("req_%032x", s.probeSequence.Add(1)-1), 0
 }
 
 // stamp is the process clock for comparable artifacts: the frozen --now instant
