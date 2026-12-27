@@ -1,6 +1,12 @@
 # Try the Go proxy alongside Python
 
-Leave Python running with its existing database. Start Go on loopback port 8789 and change one test client's OpenAI-compatible base URL to `http://127.0.0.1:8789/v1`. Go reads a fixed copy of the memories. It never records requests, adds memories, updates access times or runs learning, consolidation or background jobs. Conversations sent only to Go will be absent from Python's history.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go reads a fixed memory corpus in all modes. Learning, consolidation, memory management and job processing stay disabled. Choose exactly one input.
+
+| Serve option | Database | Chat history |
+| --- | --- | --- |
+| `--source FILE` | Creates a temporary backup of a live source | Read-only |
+| `--snapshot FILE` | Opens an existing standalone backup | Read-only |
+| `--record-db FILE` | Opens an existing, dedicated writable copy | Appends requests, events and injection links to the copy |
 
 ## Start the trial
 
@@ -20,6 +26,47 @@ Use the **host paths** to your SQLite file and YAML. Export any variables the YA
 
 For scripted comparisons only, `--now 2026-12-24T18:00:00Z` freezes retrieval time and locally generated timestamps. Add `--test-ids` to assign deterministic request IDs. The first scripted chat gets `req_0001_00001`. Searches and model listings use a separate counter. Leave both options off for normal trials.
 
+## Record chat history
+
+**Use a separate copy.** The file passed to `--record-db` is modified in place. Never point it at the live Python database. The YAML database path does not select the recording file. The copy contains existing history plus new original messages, model replies and tool evidence. Treat it as sensitive data. Keep the trial directory private.
+
+Create the copy once, using the existing Python schema. The backup command refuses to overwrite a file. Stop any existing Go trial using the same port first.
+
+```sh
+install -d -m 700 "$HOME/infinitum-go-trial"
+./build/infinitum snapshot --source "$HOME/infinitum.db" \
+  --out "$HOME/infinitum-go-trial/history.db"
+```
+
+To start or resume the trial, run just the following command. Do not recreate the backup on restart.
+
+```sh
+./build/infinitum serve --record-db "$HOME/infinitum-go-trial/history.db" \
+  --config "$HOME/infinitum.yaml" --timings
+```
+
+Go takes an exclusive SQLite lock for the lifetime of the process. Close other connections to the **copy** before starting. If a process exits unexpectedly, keep the database and its SQLite sidecars together and restart with the same recording command. Stop Go cleanly before offline inspection.
+
+Chat responses include `X-Infinitum-Mode: record` and `X-Infinitum-Request-Id`. Check `/status` after the chat example below. Counters start at zero on every process start, while stored rows survive restarts.
+
+| Counter | What to expect |
+| --- | --- |
+| `recorded_requests` | One per chat successfully recorded before forwarding |
+| `recorded_events` | Two initial events, then any private tool events and the terminal assistant event |
+| `recorded_assistant_events` | Includes partial streams with `stream_complete=false`. Upstream HTTP failures leave the initial events only on the first round. |
+| `recorded_injections` | Actual memory links, including cached session selections. Zero for a memory-off chat. |
+| `recording_failures` | Should remain zero. Check storage, permissions and free space if it rises. |
+
+A failed initial write stops forwarding. A later recording failure returns an error before a successful JSON response or emits a stream error if streaming has started. Check the request ID before retrying because the model may already have run. Test IDs repeat on restart, so use them only with fresh disposable databases.
+
+Press Ctrl+C to release the database. Check the persisted totals without printing message contents.
+
+```sh
+./build/infinitum inspect --snapshot "$HOME/infinitum-go-trial/history.db"
+```
+
+These totals include the original backup. To return to Python, restore the client's original URL. Go trial records stay in the copy. There is no automatic import, synchronization or deferred learning pass.
+
 ## Check the connection
 
 In a second terminal, check the snapshot first and then the model gateway.
@@ -30,7 +77,7 @@ curl -fsS "$base/status"
 curl -fsS "$base/v1/models"
 ```
 
-Expect `runtime` to be `go`, `read_only` to be true and `learning_enabled` to be false. The status check is local. A successful model listing tests the upstream connection. If your gateway requires client credentials, include your usual authorization header on model and chat requests. With `upstream.passthrough_authorization` enabled, a client bearer token takes precedence over `upstream.api_key`. Embedding calls use only `embeddings.api_key`.
+Expect `runtime` to be `go` and `learning_enabled` to be false. Only `--record-db` reports `read_only=false` and `recording_enabled=true`. The status check is local. A successful model listing tests the upstream connection. If your gateway requires client credentials, include your usual authorization header on model and chat requests. With `upstream.passthrough_authorization` enabled, a client bearer token takes precedence over `upstream.api_key`. Embedding calls use only `embeddings.api_key`.
 
 For semantic retrieval, check `embeddings.enabled`, `embeddings.base_url` and the exact stored `embeddings.model` identifier. When enabled, `active_vectors_by_dimension` counts vectors for that model among active memories. For example, `{"1024":1939}` means 1,939 active memories have matching 1,024-dimensional vectors. An empty map means no stored model match.
 
@@ -83,4 +130,4 @@ From a development checkout, run `.venv/bin/python3 -m parity.scan_scale` after 
 
 A full scan can be intentional for small stores. When a candidate limit forces a scan, inspect `X-Infinitum-Fallback` or the logged `fallback` value. For example, `saturated-content-length` means too many memories matched the content-length filter. For a debug search, `X-Infinitum-Scan-Cap-Reached: true` means active rows went unread. Exactly 50,000 rows is a complete scan. Go reports the same condition as `scan_cap_reached` in timing logs. Python logs a warning when the scan fills its window and includes `truncated=True` only if rows remain. Request bodies, buffered responses and guarded streaming rounds each have a 64 MiB limit.
 
-Restore the client's previous base URL and press Ctrl+C. Normal shutdown removes the temporary backup created by `--source`. A forced kill can leave a private `infinitum-serve-*` directory in the temporary directory. Restart with `--source` for a fresh snapshot. Keep Python as the only writer throughout the trial.
+Restore the client's previous base URL and press Ctrl+C. Normal shutdown removes the temporary backup created by `--source`. A forced kill can leave a private `infinitum-serve-*` directory in the temporary directory. Restart with `--source` for a fresh snapshot. Keep Python as the only writer on the original database.
