@@ -180,11 +180,7 @@ func (q *Queue) learnFence(ctx context.Context, exec, done func(*sql.Tx) error) 
 			}
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	q.store.generation.Add(1)
-	return nil
+	return tx.Commit()
 }
 
 // CommitLearn applies the whole accepted creation write-set plus the terminal
@@ -193,7 +189,7 @@ func (q *Queue) learnFence(ctx context.Context, exec, done func(*sql.Tx) error) 
 // never observe half-committed memories or an inflated evidence chain.
 func (q *Queue) CommitLearn(ctx context.Context, c *Claim, rows []MemoryRow, now time.Time) error {
 	stamp := ISOTime(now)
-	return q.learnFence(ctx, func(tx *sql.Tx) error {
+	err := q.learnFence(ctx, func(tx *sql.Tx) error {
 		for _, row := range rows {
 			if err := createMemoryTx(ctx, tx, q.store, row, stamp); err != nil {
 				return err
@@ -201,6 +197,14 @@ func (q *Queue) CommitLearn(ctx context.Context, c *Claim, rows []MemoryRow, now
 		}
 		return fenceRows(ctx, tx, learnDoneSQL, c.ID, c.locked)
 	}, nil)
+	// Only a transaction that wrote memory rows moves the corpus generation.
+	// An empty or duplicate-only learn changes nothing, so every frozen corpus
+	// surface - and every warm session pin - stays valid, which is what keeps
+	// the reference's no-write turn from looking like a corpus mutation.
+	if err == nil && len(rows) > 0 {
+		q.store.generation.Add(1)
+	}
+	return err
 }
 
 // LearnDone ends a job that produced no writes without leaving it pending:
