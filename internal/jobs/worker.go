@@ -43,6 +43,7 @@ type Pool struct {
 	lastFinish atomic.Int64
 	now        func() time.Time
 	handle     func(context.Context, *store.Claim) ([]byte, error)
+	learnFn    func(context.Context, string) ([]store.MemoryRow, error)
 
 	stop context.CancelFunc
 	done chan struct{}
@@ -81,6 +82,12 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 	p := &Pool{queue: q, cfg: cfg, learner: learner, workers: workers, recovered: recovered, learnRecovered: learnRecovered,
 		busy: busy, start: time.Now(), now: time.Now,
 		handle: func(ctx context.Context, c *store.Claim) ([]byte, error) { return prepare(ctx, db, c) },
+	}
+	if learner != nil {
+		p.learnFn = func(ctx context.Context, payload string) ([]store.MemoryRow, error) {
+			res, err := learner.Learn(ctx, []byte(payload))
+			return res.Writes, err
+		}
 	}
 	if fixed != nil {
 		// Pinned fixtures still need advancing leases and retry deadlines.
@@ -271,14 +278,14 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 	terminal := false
 	if c.Attempts > 0 && c.Attempts <= p.cfg.Attempts {
 		ctx, cancel := context.WithTimeout(work, seconds(p.cfg.Timeout))
-		res, err := p.learner.Learn(ctx, []byte(c.Payload))
+		writes, err := p.learnFn(ctx, c.Payload)
 		if errors.Is(err, learn.ErrConfig) {
 			// A refusal naming max_tokens is a config diagnostic, not a
 			// transport failure: retrying the identical request cannot help.
 			reason, terminal = "learning model rejected request configuration", true
 		} else if err == nil && ctx.Err() == nil {
-			if len(res.Writes) > 0 {
-				err = p.queue.CommitLearn(work, c, res.Writes, p.now())
+			if len(writes) > 0 {
+				err = p.queue.CommitLearn(work, c, writes, p.now())
 			} else {
 				err = p.queue.LearnDone(work, c)
 			}
@@ -288,7 +295,9 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 				return
 			}
 			if errors.Is(err, store.ErrLostClaim) {
-				p.learner.LostClaim()
+				if p.learner != nil {
+					p.learner.LostClaim()
+				}
 				cancel()
 				return
 			}

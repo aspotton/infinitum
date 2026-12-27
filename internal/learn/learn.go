@@ -278,6 +278,21 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 	if err != nil {
 		return false, err
 	}
+	// The compatible-match arm is type-agnostic in the reference: an exact
+	// type and topic neighbor above the equivalence thresholds makes a
+	// labeled-new candidate a duplicate, never a second row.
+	for _, hit := range matches {
+		if hit.Memory.Topic != c.Topic || hit.Memory.Type != c.Type {
+			continue
+		}
+		if recall.LexicalSimilarity(c.Content, hit.Memory.Content) >= l.cfg.Memory.Reinforce ||
+			hit.Semantic >= l.cfg.Memory.ReinforceSemantic {
+			return true, nil
+		}
+	}
+	// The episodic arm additionally skips a near-verbatim still-live twin
+	// regardless of topic, with recency deliberately matching the reference
+	// retirement window (updated_at or last_accessed_at inside it).
 	if c.Type == "episodic" {
 		cutoff := l.now().Add(-time.Duration(l.cfg.Memory.EpisodicDays * float64(24*time.Hour)))
 		for _, hit := range matches {
@@ -287,16 +302,6 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 				l.incrementMeta("episodic_skips_total")
 				return true, nil
 			}
-		}
-		return false, nil
-	}
-	for _, hit := range matches {
-		if hit.Memory.Topic != c.Topic || hit.Memory.Type != c.Type {
-			continue
-		}
-		if recall.LexicalSimilarity(c.Content, hit.Memory.Content) >= l.cfg.Memory.Reinforce ||
-			hit.Semantic >= l.cfg.Memory.ReinforceSemantic {
-			return true, nil
 		}
 	}
 	return false, nil

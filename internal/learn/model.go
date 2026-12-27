@@ -111,9 +111,14 @@ func (l *Learner) learningTimeout() time.Duration {
 // embed mirrors EmbeddingClient.embed: disabled or blank input never calls
 // the endpoint; any failure degrades to no vector rather than an error, so
 // learning stays available without embeddings.
+// embed mirrors EmbeddingClient.embed: disabled or blank input never calls
+// the endpoint; any failure — including a non-finite result, which the
+// reference stores but the learning write-set must reject — degrades to an
+// empty vector so search proceeds without semantics and the row stays
+// lexical. Empty, never nil, so engine.Search sees a completed call.
 func (l *Learner) embed(text string) []float32 {
 	if !l.cfg.Embeddings.Enabled || strings.TrimSpace(text) == "" {
-		return nil
+		return []float32{}
 	}
 	if l.cfg.Embeddings.MaxInput > 0 {
 		text = clipRunes(text, l.cfg.Embeddings.MaxInput)
@@ -125,7 +130,7 @@ func (l *Learner) embed(text string) []float32 {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		strings.TrimRight(l.cfg.Embeddings.BaseURL, "/")+"/embeddings", bytes.NewReader(body))
 	if err != nil {
-		return nil
+		return []float32{}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if l.cfg.Embeddings.APIKey != "" {
@@ -133,11 +138,11 @@ func (l *Learner) embed(text string) []float32 {
 	}
 	resp, err := l.http.Do(req)
 	if err != nil {
-		return nil
+		return []float32{}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return nil
+		return []float32{}
 	}
 	var out struct {
 		Data []struct {
@@ -146,7 +151,10 @@ func (l *Learner) embed(text string) []float32 {
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, maxEmbeddingResponse)).Decode(&out) != nil ||
 		len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
-		return nil
+		return []float32{}
+	}
+	if !allFinite(out.Data[0].Embedding) {
+		return []float32{}
 	}
 	return out.Data[0].Embedding
 }

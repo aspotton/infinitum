@@ -70,7 +70,14 @@ func payloadFromToolCalls(meta map[string]json.RawMessage) map[string]any {
 	}
 	for _, payload := range payloads {
 		if text, isString := payload.(string); isString {
-			payload = parseJSON(text)
+			// Python first tries a strict json.loads of the string (which may
+			// legitimately return a bare list), then the fenced fallback.
+			var strict any
+			if json.Unmarshal([]byte(text), &strict) == nil {
+				payload = strict
+			} else {
+				payload = parseJSON(text)
+			}
 		}
 		if list, isList := payload.([]any); isList {
 			payload = map[string]any{"memories": list}
