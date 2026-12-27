@@ -119,12 +119,18 @@ async def reference(db, cfg, requests, replies, tokenizer, clock, label):
             vector = request.get("vector")
             embeddings.vector = np.asarray(vector, dtype=np.float32) if vector else None
             if op == "search":
+                scan = retrieval.ScanTrace()
                 result = await retriever.search(
                     request["query"],
                     limit=request.get("limit", 20),
                     request_context=ctx,
                     temporal_view=request.get("temporal_view", "current"),
                     as_of=request.get("as_of"),
+                    trace=scan,
+                )
+                require(
+                    scan.scan_capped == reply["trace"].get("scan_cap_reached", False),
+                    f"{where}: scan truncation differs",
                 )
                 compare_hits(result, reply["hits"], where)
                 counts["ranked_hits"] += len(result)

@@ -24,7 +24,12 @@ async def test_list_active_memories_warns_when_scan_hits_cap(caplog):
             result = await db.list_active_memories(limit=3)
         assert len(result) == 3
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("active memory scan hit limit=3" in r.getMessage() for r in warnings)
+        assert any(
+            "active memory scan hit limit=3, truncated=False" in r.getMessage() for r in warnings
+        )
+        with caplog.at_level(logging.WARNING, logger="infinitum.database"):
+            await db.list_active_memories(limit=2)
+        assert "active memory scan hit limit=2, truncated=True" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -46,8 +46,10 @@ def probe(port, query):
     reason = headers.get("X-Infinitum-Fallback", "none")
     rows = headers.get("X-Infinitum-Candidates", "unknown")
     embedding = headers.get("X-Infinitum-Embedding", "unknown")
+    capped = headers.get("X-Infinitum-Scan-Cap-Reached", "false")
     ids = tuple(hit["memory"]["id"] for hit in hits)
-    return times, ids, state, f"{mode} fallback={reason} candidates={rows} embedding={embedding}"
+    detail = f"{mode} fallback={reason} candidates={rows} embedding={embedding}"
+    return times, ids, state, f"{detail} scan_cap_reached={capped}"
 
 
 def run(args):

@@ -27,11 +27,27 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	addr := fs.String("listen", "127.0.0.1:8789", "HTTP listen address (independent of Python server settings)")
 	tokenizer := fs.String("tokenizer", "fallback", "fallback or cl100k_base")
 	timings := fs.Bool("timings", false, "log per-request timing and retrieval diagnostics without payloads")
+	clock := fs.String("now", "", "freeze retrieval and response timestamps at an RFC3339 instant")
+	testIDs := fs.Bool("test-ids", false, "deterministic minted request ids; requires --now")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 || (*path == "") == (*source == "") {
 		return errors.New("serve requires exactly one of --source FILE or --snapshot FILE")
+	}
+	if *testIDs && *clock == "" {
+		return errors.New("--test-ids requires --now so minted ids share one frozen instant")
+	}
+	now := time.Time{}
+	if *clock != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, *clock)
+		if err != nil {
+			return fmt.Errorf("--now: %w", err)
+		}
+		if parsed.IsZero() {
+			return errors.New("--now cannot be the zero time")
+		}
+		now = parsed
 	}
 	cfg, err := config.Load(*settings)
 	if err != nil {
@@ -77,7 +93,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		return err
 	}
 	defer db.Close()
-	proxyServer, err := proxy.New(db, cfg, *tokenizer, version, *timings)
+	proxyServer, err := proxy.New(db, cfg, *tokenizer, version, *timings, now, *testIDs)
 	if err != nil {
 		return err
 	}

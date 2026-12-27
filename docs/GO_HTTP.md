@@ -18,6 +18,8 @@ Use the **host paths** to your SQLite file and YAML. Export any variables the YA
 - `--config` takes precedence over `INFINITUM_CONFIG`. Without either, the upstream defaults to `http://localhost:4000/v1` and embeddings are off. Go ignores the YAML server address, database path and learning options. The default tokenizer is `fallback`. Use `--tokenizer cl100k_base` to match Python installations using that vocabulary.
 - Keep the default `--listen 127.0.0.1:8789` on a trusted host. This trial has no client authentication or TLS. A container's loopback address belongs to the container. Start with a client running on the host. Requests can send queries to the embedding provider and retrieved memory to the upstream model. Use only approved endpoints.
 
+For scripted comparisons only, `--now 2026-12-24T18:00:00Z` freezes retrieval time and locally generated timestamps. Add `--test-ids` to assign deterministic request IDs. The first scripted chat gets `req_0001_00001`. Searches and model listings use a separate counter. Leave both options off for normal trials.
+
 ## Check the connection
 
 In a second terminal, check the snapshot first and then the model gateway.
@@ -71,12 +73,14 @@ The first full scan prepares the snapshot's memory records, sources and text for
 
 A warm full scan still reports `full` and its original fallback reason. The cache retains records, source associations and up to 2 MiB of input text expanded into search indexes. Process memory includes the records and derived data structures, so it can exceed that input budget. Additional text is analyzed on demand. Query embeddings, topic scores, freshness and project or user matches remain specific to each independent search. A chat turn in `session` mode can skip retrieval altogether.
 
-Only embeddings for active memories with the configured model participate in candidate selection. This can avoid a fallback that inactive matches formerly triggered. Beyond 5,000 active memories, a selective search can reach rows outside the capped scan. Only a complete scan can supply the indexes for later selective requests. Restart the proxy to discard all cached data.
+Only embeddings for active memories with the configured model participate in candidate selection. A full scan scores up to 50,000 active rows. When there are more, the proxy skips building the selective lookup indexes. Later selective searches go directly to SQLite and can still find rows beyond the scan window. Restart the proxy to discard the cache.
+
+From a development checkout, run `.venv/bin/python3 -m parity.scan_scale` after `make go-build` to measure cold retrieval and five warm searches at 10,000, 25,000 and 50,000 rows. Each size gets a new local Go process and a disposable database. The fixture uses repeated text without embeddings, forces a full scan and checks that the last row remains the top hit. Use the live benchmark above for your own data.
 
 ## Interpret timings and stop
 
 `--timings` logs request IDs, milliseconds and retrieval diagnostics without logging prompts or memory text. `embedding_ms` measures the embedding call, `retrieval_ms` measures local search and `compile_ms` measures the remaining context preparation work. `upstream_headers_ms` measures the first upstream response headers. `upstream_ms` includes reading responses and forwarding to the client, which can include backpressure. Use the final log line for aggregate times across tool rounds. Debug headers describe the state when headers are sent. Streaming tool counters can follow the final sentinel as SSE comments.
 
-A full scan can be intentional for small stores. When a candidate limit forces a scan, inspect `X-Infinitum-Fallback` or the logged `fallback` value. For example, `saturated-content-length` means too many memories matched the content-length filter. A scan cap warning means the inherited 5,000-row limit was reached. Request bodies, buffered responses and guarded streaming rounds each have a 64 MiB limit.
+A full scan can be intentional for small stores. When a candidate limit forces a scan, inspect `X-Infinitum-Fallback` or the logged `fallback` value. For example, `saturated-content-length` means too many memories matched the content-length filter. For a debug search, `X-Infinitum-Scan-Cap-Reached: true` means active rows went unread. Exactly 50,000 rows is a complete scan. Go reports the same condition as `scan_cap_reached` in timing logs. Python logs a warning when the scan fills its window and includes `truncated=True` only if rows remain. Request bodies, buffered responses and guarded streaming rounds each have a 64 MiB limit.
 
 Restore the client's previous base URL and press Ctrl+C. Normal shutdown removes the temporary backup created by `--source`. A forced kill can leave a private `infinitum-serve-*` directory in the temporary directory. Restart with `--source` for a fresh snapshot. Keep Python as the only writer throughout the trial.

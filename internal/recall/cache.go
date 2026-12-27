@@ -22,12 +22,18 @@ type scanIndex struct {
 	byID    map[string]int
 	content map[string]features
 	topics  map[string]features
+	// truncated records that the prepared scan left active rows unread, so a
+	// later request reusing this index reports the cap it did not see.
+	truncated bool
 }
 
 // Bound the amount of raw text expanded into token maps and position lists.
 // Anything beyond this budget uses the same scorer without retaining features.
 const maxIndexedText = 2 << 20
 
+// candidates fills tr.Capped from the store's own truncation flag: selective
+// reads are bounded by the shortlist ceiling, and only a whole-corpus scan can
+// stop short of the active set.
 func (e *Engine) candidates(ids []string, tr *Trace) ([]store.Candidate, *scanIndex, error) {
 	cache := e.cache
 	tr.Cache = "hit"
@@ -43,31 +49,39 @@ func (e *Engine) candidates(ids []string, tr *Trace) ([]store.Candidate, *scanIn
 			return rows, index, nil
 		}
 		tr.Cache = "bypass"
-		rows, err := e.db.Candidates(ids, evidence)
+		rows, _, err := e.db.Candidates(ids, evidence)
 		return rows, nil, err
 	}
 	if index := cache.ready.Load(); index != nil {
+		tr.Capped = index.truncated
 		return index.rows, index, nil
 	}
 	cache.init.Lock()
 	defer cache.init.Unlock()
 	if index := cache.ready.Load(); index != nil {
+		tr.Capped = index.truncated
 		return index.rows, index, nil
 	}
 	if err := e.ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	rows, err := e.db.Candidates(nil, evidence)
+	rows, truncated, err := e.db.Candidates(nil, evidence)
 	if err != nil {
 		return nil, nil, err
 	}
+	tr.Capped = truncated
 	n, err := cache.count()
 	if err != nil {
 		return nil, nil, err
 	}
-	index := &scanIndex{rows: rows, content: make(map[string]features), topics: make(map[string]features)}
+	index := &scanIndex{
+		rows:      rows,
+		truncated: truncated,
+		content:   make(map[string]features),
+		topics:    make(map[string]features),
+	}
 	// A capped scan cannot answer a later selective query outside its window.
-	if len(rows) == n && n > e.cfg.Memory.Threshold && e.cfg.Memory.Relevance >= .08 && e.db.FTS {
+	if !truncated && n > e.cfg.Memory.Threshold && e.cfg.Memory.Relevance >= .08 && e.db.FTS {
 		index.byID = make(map[string]int, n)
 		index.filters = store.NewScanFilters(rows)
 	}

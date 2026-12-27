@@ -234,38 +234,44 @@ async def check_history(binary, tmp, counters):
     return totals
 
 
+def seed_scale(path, size):
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DELETE FROM memories")
+        conn.execute("DELETE FROM memories_fts")
+        conn.executemany(
+            "INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at) "
+            "VALUES(?,'fact',?,?,?,?)",
+            [
+                (
+                    f"m{i:05d}",
+                    "z" * 60,
+                    "needle" if not i else "x" * 70,
+                    TIME.isoformat(),
+                    TIME.isoformat(),
+                )
+                for i in range(size)
+            ],
+        )
+        conn.execute("INSERT INTO memories_fts SELECT id,content,topic FROM memories")
+        conn.commit()
+
+
 async def scale(binary, tmp):
     path = tmp / "scale.db"
     db = Database(str(path))
     await db.connect()
     await db.close()
     totals = Counter()
-    for size in (500, 501, 5001):
-        with closing(sqlite3.connect(path)) as conn:
-            conn.execute("DELETE FROM memories")
-            conn.execute("DELETE FROM memories_fts")
-            conn.executemany(
-                "INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at) "
-                "VALUES(?,'fact',?,?,?,?)",
-                [
-                    (
-                        f"m{i:05d}",
-                        "z" * 60,
-                        "needle" if not i else "x" * 70,
-                        TIME.isoformat(),
-                        TIME.isoformat(),
-                    )
-                    for i in range(size)
-                ],
-            )
-            conn.execute("INSERT INTO memories_fts SELECT id,content,topic FROM memories")
-            conn.commit()
-        # The first query admits just one short row. The second saturates
-        # the phrase/window arm. m00000 falls beyond the capped full scan.
-        batch = [dict(op="search", query="needle"), dict(op="search", query="needle " + "y" * 20)]
-        # Query a rare row again after priming the full-scan cache. At
-        # 5,001 actives the cached window does not contain that row.
-        batch.append(batch[0])
+    for size in (500, 501, 5001, 50_000, 50_001):
+        seed_scale(path, size)
+        # All rows tie on time. The rare m00000 sorts last and falls just
+        # outside the full scan window at 50,001. A selective query must
+        # still reach it after the scan has populated the cache.
+        rare = dict(op="search", query="needle", context=CTX)
+        broad = dict(op="search", query="needle " + "y" * 20, context=CTX)
+        batch = [rare, broad, rare]
+        if size >= 50_000:
+            batch.append(broad)
         stats, replies = await compare(binary, path, batch, label=f"scale/{size}")
         require(replies[0] == replies[2], "a warm full scan changed the selective result")
         totals.update(stats)
@@ -275,9 +281,14 @@ async def scale(binary, tmp):
         )
         require(replies[0]["hits"][0]["memory"]["id"] == "m00000", "missing rare term")
         if size > 500:
-            require(stats["fallback"] == 1, "saturated arm did not fall back")
-        if size == 5001:
-            require(stats["cap"] == 1 and not replies[1]["hits"], "expected reference scan cap")
+            require(stats["fallback"] == len(batch) - 2, "saturated arm did not fall back")
+        if size >= 50_000:
+            require(replies[1] == replies[3], "warm scan changed results or truncation")
+            require(replies[1]["trace"]["candidates"] == 50_000, "unexpected scan window")
+        if size == 50_001:
+            require(stats["cap"] == 2 and not replies[1]["hits"], "expected two truncated scans")
+        elif size >= 5001:
+            require(not stats["cap"] and replies[1]["hits"], "scan dropped the last row")
     return totals
 
 

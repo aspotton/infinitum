@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/aspotton/infinitum/internal/chat"
@@ -162,7 +161,7 @@ func (t *turn) follow(body object, message object) {
 func (t *turn) synthesize(model string, stream bool) []byte {
 	choice := fields{"index": 0, "finish_reason": "stop"}
 	msg := fields{"role": "assistant", "content": "Based on the retrieved memories:\n\n" + strings.Join(t.results, "\n\n")}
-	response := fields{"id": "chatcmpl_" + t.id, "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []fields{choice}}
+	response := fields{"id": "chatcmpl_" + t.id, "object": "chat.completion", "created": t.stamp().Unix(), "model": model, "choices": []fields{choice}}
 	if stream {
 		choice["delta"] = msg
 		response["object"] = "chat.completion.chunk"
