@@ -39,6 +39,9 @@ type Server struct {
 	mux                                        *http.ServeMux
 	timings                                    bool
 	tokenizer, version                         string
+	fixed                                      *time.Time
+	sequence                                   atomic.Uint64
+	testIDs                                    bool
 	active                                     atomic.Int64
 	completed, scans, fallbacks, embedFailures atomic.Uint64
 }
@@ -54,7 +57,11 @@ func validate(base string, seconds float64) error {
 	return nil
 }
 
-func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timings bool) (*Server, error) {
+// New builds the read-only proxy. A non-zero now pins every minted id and
+// timestamp to that instant (serve --now); testIDs additionally replaces the
+// random request-id source with a per-process counter and requires the same
+// pinning, so both runtimes can be diffed over one deterministic clock.
+func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timings bool, now time.Time, testIDs bool) (*Server, error) {
 	if err := validate(cfg.Upstream.BaseURL, cfg.Upstream.Timeout); err != nil {
 		return nil, fmt.Errorf("upstream: %w", err)
 	}
@@ -69,13 +76,26 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 	if cfg.Memory.StreamReasoning != "live" && cfg.Memory.StreamReasoning != "buffered" {
 		return nil, errors.New("invalid stream_reasoning")
 	}
-	base, err := recall.New(db, cfg, time.Now(), tokenizer)
+	clock := now
+	if clock.IsZero() {
+		clock = time.Now()
+	} else {
+		clock = clock.UTC()
+	}
+	base, err := recall.New(db, cfg, clock, tokenizer)
 	if err != nil {
 		return nil, err
+	}
+	pin := &clock
+	if now.IsZero() {
+		pin = nil
+	} else {
+		base.Freeze()
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	s := &Server{db: db, cfg: cfg, base: base, timings: timings, tokenizer: tokenizer, version: version,
+		fixed: pin, testIDs: testIDs,
 		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		mux:  http.NewServeMux()}
 	if cfg.Embeddings.Enabled {
@@ -220,7 +240,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 	user, derived := resolve(r.Header, s.cfg.Affinity)
 	t := &turn{
 		Server: s, r: r, identity: user, derived: derived,
-		id: fmt.Sprintf("req_%x", randKey()), startTime: time.Now(),
+		id: s.mintID(), startTime: time.Now(),
 		embedState: "unused", debug: strings.EqualFold(r.Header.Get("X-Infinitum-Debug"), "true"),
 	}
 	t.engine = s.base.ForRequest(r.Context(), t.embed, func(tr recall.Trace, elapsed time.Duration) {
@@ -240,6 +260,25 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 }
 
 func randKey() (key [16]byte) { rand.Read(key[:]); return }
+
+// mintID keeps the random request-id shape by default. Under --test-ids it
+// counts from zero in the same 32-hex-digit field, so two runs of one scripted
+// scenario mint byte-identical ids for the database diff to align.
+func (s *Server) mintID() string {
+	if !s.testIDs {
+		return fmt.Sprintf("req_%x", randKey())
+	}
+	return fmt.Sprintf("req_%032x", s.sequence.Add(1)-1)
+}
+
+// stamp is the process clock for comparable artifacts: the frozen --now instant
+// when pinned, otherwise the wall clock.
+func (s *Server) stamp() time.Time {
+	if s.fixed != nil {
+		return *s.fixed
+	}
+	return time.Now()
+}
 
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 

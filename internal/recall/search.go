@@ -20,6 +20,7 @@ type Engine struct {
 	db          *store.Snapshot
 	cfg         config.Config
 	now         time.Time
+	pinned      bool
 	vectors     map[string][]float32
 	tokens      counter
 	sessions    *sessionCache
@@ -30,12 +31,19 @@ type Engine struct {
 	observe     func(Trace, time.Duration)
 }
 
+// Freeze keeps every derived per-request engine on the constructor instant
+// instead of re-reading the wall clock (serve --now). Replay already scores on
+// its constructor clock and never calls ForRequest, so only the proxy is pinned.
+func (e *Engine) Freeze() { e.pinned = true }
+
 // ForRequest shares only immutable settings, the snapshot and synchronized caches.
 // No caller's context, clock, embedding callback or metrics are stored on the parent.
 func (e *Engine) ForRequest(ctx context.Context, embed func(string) []float32, observe func(Trace, time.Duration)) *Engine {
 	child := *e
 	child.ctx = ctx
-	child.now = time.Now().UTC()
+	if !e.pinned {
+		child.now = time.Now().UTC()
+	}
 	child.embed = embed
 	child.observe = observe
 	return &child

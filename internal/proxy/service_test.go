@@ -67,6 +67,12 @@ func fixture(t *testing.T) *store.Snapshot {
 }
 
 func setup(t *testing.T, handler http.HandlerFunc, configure func(*config.Config)) *Server {
+	return setupWith(t, handler, configure, time.Time{}, false)
+}
+
+// setupWith is setup with the serve --now/--test-ids threading exposed so a
+// test can pin the clock and replace the random request-id source.
+func setupWith(t *testing.T, handler http.HandlerFunc, configure func(*config.Config), now time.Time, testIDs bool) *Server {
 	t.Helper()
 	up := httptest.NewServer(handler)
 	t.Cleanup(up.Close)
@@ -77,7 +83,7 @@ func setup(t *testing.T, handler http.HandlerFunc, configure func(*config.Config
 	if configure != nil {
 		configure(&cfg)
 	}
-	s, err := New(fixture(t), cfg, "fallback", "test", false)
+	s, err := New(fixture(t), cfg, "fallback", "test", false, now, testIDs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +321,26 @@ func TestScanCacheConcurrentAffinity(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestPinnedServeMintsStableRequestIDs(t *testing.T) {
+	// serve --now pins the comparable clock and --test-ids replaces the random
+	// request-id source, so two runs of one scripted scenario must align.
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	upstream := func(w http.ResponseWriter, _ *http.Request) { t.Error("unexpected upstream") }
+	first := setupWith(t, upstream, nil, now, true)
+	second := setupWith(t, upstream, nil, now, true)
+	for _, s := range []*Server{first, second} {
+		w := send(s, "/memory/search", `{"query":"reports"}`, map[string]string{"X-Infinitum-Debug": "true"})
+		if w.Code != 200 || w.Header().Get("X-Infinitum-Request-Id") != "req_00000000000000000000000000000000" {
+			t.Fatal(w.Code, w.Header())
+		}
+	}
+	live := setupWith(t, upstream, nil, time.Time{}, false)
+	w := send(live, "/memory/search", `{"query":"reports"}`, nil)
+	if id := w.Header().Get("X-Infinitum-Request-Id"); !strings.HasPrefix(id, "req_") || len(id) != 36 || id == "req_00000000000000000000000000000000" {
+		t.Fatal("unpinned serve did not mint a random request id", id)
+	}
 }
 
 func TestScanCacheDebug(t *testing.T) {
