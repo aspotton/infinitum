@@ -46,7 +46,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from queue import Queue
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 import httpx
 import numpy as np
@@ -1645,7 +1645,10 @@ if __name__ == "__main__":
     parser.add_argument("--keep", action="store_true", help="keep the lane databases for inspection")
     args = parser.parse_args()
     verify()
-    with TemporaryDirectory(prefix="infinitum-learning-") as folder:
-        root = Path(folder)
+    if args.keep:
+        root = Path(mkdtemp(prefix="infinitum-learning-"))
         run(args.binary.resolve(), root)
-        print(f"lane files kept under {root}" if args.keep else "")
+        print(f"lane files kept under {root}")
+    else:
+        with TemporaryDirectory(prefix="infinitum-learning-") as folder:
+            run(args.binary.resolve(), Path(folder))
