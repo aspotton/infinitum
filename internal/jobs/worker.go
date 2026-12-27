@@ -22,7 +22,7 @@ type backend interface {
 	AppendAnswer(context.Context, string, []store.NewEvent, store.InteractionJob) error
 	Counts(context.Context) (store.JobCounts, error)
 	ClaimLearn(context.Context, time.Time, time.Duration, func() bool) (*store.Claim, error)
-	CommitLearn(context.Context, *store.Claim, []store.MemoryRow, time.Time) error
+	CommitLearn(context.Context, *store.Claim, []store.MemoryRow, uint64, store.CommitGuard, time.Time) (int, int, error)
 	LearnDone(context.Context, *store.Claim) error
 	LearnFail(context.Context, *store.Claim, string, time.Time) error
 	CountEligible(context.Context) (int, error)
@@ -44,7 +44,7 @@ type Pool struct {
 	now        func() time.Time
 	fixed      *time.Time
 	handle     func(context.Context, *store.Claim) ([]byte, error)
-	learnFn    func(context.Context, string) ([]store.MemoryRow, error)
+	learnFn    func(context.Context, string) (learn.Result, error)
 
 	stop context.CancelFunc
 	done chan struct{}
@@ -85,9 +85,8 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 		handle: func(ctx context.Context, c *store.Claim) ([]byte, error) { return prepare(ctx, db, c) },
 	}
 	if learner != nil {
-		p.learnFn = func(ctx context.Context, payload string) ([]store.MemoryRow, error) {
-			res, err := learner.Learn(ctx, []byte(payload))
-			return res.Writes, err
+		p.learnFn = func(ctx context.Context, payload string) (learn.Result, error) {
+			return learner.Learn(ctx, []byte(payload))
 		}
 	}
 	if fixed != nil {
@@ -183,7 +182,10 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 		c := p.learner.Counters()
 		out["learning"] = map[string]any{
 			"created": c.Created, "empty": c.Empty, "invalid": c.Invalid,
-			"duplicate": c.Duplicate + c.EpisodicSkips, "unsupported": c.Unsupported,
+			// Duplicate already includes episodic duplicate-skips; adding
+			// EpisodicSkips here counted one skip twice (PR #69 defect 8).
+			// episodic_skips stays its own diagnostic field below.
+			"duplicate": c.Duplicate, "unsupported": c.Unsupported,
 			"no_model": c.NoModel, "no_assistant": c.NoAssistant, "empty_final": c.EmptyFinal,
 			"embedding_degraded": c.Degraded, "episodic_skips": c.EpisodicSkips,
 			"lost_claims": c.LostClaims, "done": p.learnDone.Load(),
@@ -292,14 +294,34 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 	terminal := false
 	if c.Attempts > 0 && c.Attempts <= p.cfg.Attempts {
 		ctx, cancel := context.WithTimeout(work, seconds(p.cfg.Timeout))
-		writes, err := p.learnFn(ctx, c.Payload)
+		res, err := p.learnFn(ctx, c.Payload)
+		writes := res.Writes
 		if errors.Is(err, learn.ErrConfig) {
 			// A refusal naming max_tokens is a config diagnostic, not a
 			// transport failure: retrying the identical request cannot help.
 			reason, terminal = "learning model rejected request configuration", true
+		} else if errors.Is(err, learn.ErrProvenance) {
+			// Malformed durable evidence is data corruption, not a transient
+			// failure: the fixed reason is content-free and the transition is
+			// terminal, so a static row can never become a retry loop.
+			reason, terminal = "learn payload provenance failed", true
 		} else if err == nil && ctx.Err() == nil {
 			if len(writes) > 0 {
-				err = p.queue.CommitLearn(work, c, writes, p.stamp())
+				var guard store.CommitGuard
+				if p.learner != nil {
+					guard = p.learner.CommitGuard()
+				}
+				var created, skipped int
+				created, skipped, err = p.queue.CommitLearn(work, c, writes, res.Generation, guard, p.stamp())
+				if err == nil && p.learner != nil {
+					// Created counts committed rows and commit-time duplicate
+					// skips count exactly like decide-time duplicates; both
+					// increments precede the done counter so a snapshot never
+					// sees done lead created (PR #69 defect 8, invariant kept
+					// order-independent for lane comparisons).
+					p.learner.Created(created)
+					p.learner.Duplicates(skipped)
+				}
 			} else {
 				err = p.queue.LearnDone(work, c)
 			}

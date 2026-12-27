@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -447,19 +446,15 @@ func (t *turn) embed(text string) []float32 {
 	if resp.StatusCode/100 != 2 {
 		return []float32{}
 	}
-	var out struct {
-		Data []struct {
-			Embedding []float32 `json:"embedding"`
-		} `json:"data"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out) != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+	// The same raw-JSON validator the learner uses: a null or non-numeric
+	// component must degrade, never arrive as silent zeros (PR #69 defect 6).
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, learn.MaxEmbeddingResponse+1))
+	if err != nil || len(raw) > learn.MaxEmbeddingResponse {
 		return []float32{}
 	}
-	v := out.Data[0].Embedding
-	for _, x := range v {
-		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
-			return []float32{}
-		}
+	v, err := learn.DecodeEmbedding(raw)
+	if err != nil {
+		return []float32{}
 	}
 	dims := t.activeDimensions()
 	if len(dims) == 0 {

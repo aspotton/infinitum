@@ -8,6 +8,7 @@ package learn
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -32,6 +33,12 @@ type Learner struct {
 	http   *http.Client
 	now    func() time.Time
 
+	// gate, when set by a test, runs after this Learn call has finished all
+	// decide-time duplicate checks and before it returns, giving the
+	// true-overlap regression a deterministic interleaving point. Product
+	// code never sets it.
+	gate func()
+
 	// Per-process outcome counters. Queue counts are the SQL-derived source
 	// of truth across restarts; these reset to zero with each process.
 	created, empty, invalid, duplicate, unsupported atomic.Uint64
@@ -53,6 +60,11 @@ func (l *Learner) Counters() Counters {
 }
 
 func (l *Learner) LostClaim() { l.lostClaims.Add(1) }
+
+// Created counts memories the worker actually committed. The counter moves
+// at the commit site, never at proposal acceptance, so /status can never
+// report a rolled-back or superseded write as created (PR #69 defect 8).
+func (l *Learner) Created(n int) { l.created.Add(uint64(n)) }
 
 // New builds a learner with a dedicated retrieval engine. A frozen clock
 // pins the per-request engines like the foreground proxy; otherwise search
@@ -77,15 +89,26 @@ func New(db *store.Snapshot, cfg config.Config, now time.Time, client *http.Clie
 
 // Result reports the accepted write-set. The worker owns the terminal job
 // transition so it stays fenced with the writes in one transaction; an
-// empty write-set still ends the job done, never pending.
+// empty write-set still ends the job done, never pending. Generation is the
+// corpus version the duplicate decisions were made against: if it advanced
+// before commit, the worker's fenced commit re-runs the content duplicate
+// guards against fresh state (PR #69 defect 2).
 type Result struct {
-	Writes []store.MemoryRow
+	Writes     []store.MemoryRow
+	Generation uint64
 }
 
 type requestContext struct {
 	User, Project, CWD string
 	Derived            bool
 }
+
+// ErrProvenance marks a durable learn payload whose evidence does not hold
+// up against the recorded events (PR #69 defect 3). It is data corruption,
+// not a transport failure: the worker ends the job terminal with a fixed,
+// content-free reason instead of entering a retry loop, and never
+// reconstructs the payload from the events.
+var ErrProvenance = errors.New("learn payload provenance failed")
 
 func (r requestContext) store() store.Context {
 	return store.Context{User: r.User, Project: r.Project, CWD: r.CWD}
@@ -113,6 +136,7 @@ func (r requestContext) compact() originContext {
 func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
 	var p struct {
 		Model          string   `json:"model"`
+		RequestID      string   `json:"request_id"`
 		SessionID      string   `json:"session_id"`
 		UserText       string   `json:"user_text"`
 		AssistantText  string   `json:"assistant_text"`
@@ -160,6 +184,17 @@ func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
 		if id != "" {
 			sources = append(sources, id)
 		}
+	}
+	// The corpus version is captured before the first corpus read, so a
+	// commit that lands during this decision (search, model HTTP, embedding)
+	// is what the commit-time guard will notice and re-evaluate (defect 2).
+	decided := l.db.Generation()
+	// Fail closed on any evidence that does not hold up against the
+	// authoritative events/requests rows, on every path including after a
+	// restart-requeue, and before any outbound model or embedding call so a
+	// static malformed row never self-heals via retry (PR #69 defect 3).
+	if err := l.validateProvenance(ctx, p.RequestID, p.SessionID, p.UserText, p.AssistantText, sources); err != nil {
+		return Result{}, err
 	}
 
 	nearby, err := l.search(ctx, rc, p.UserText+"\n"+p.AssistantText)
@@ -225,6 +260,11 @@ func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
 
 	var writes []store.MemoryRow
 	for _, item := range items {
+		if err := ctx.Err(); err != nil {
+			// Cancellation stops further work immediately; the claim stays
+			// running for the existing startup requeue to recover.
+			return Result{}, err
+		}
 		candidate, ok := l.validateCandidate(item, topicCounts)
 		if !ok {
 			l.empty.Add(1)
@@ -244,16 +284,120 @@ func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
 			l.duplicate.Add(1)
 			continue
 		}
-		writes = append(writes, l.buildRow(candidate, sources, session, rc))
+		writes = append(writes, l.buildRow(ctx, candidate, sources, session, rc))
 	}
-	if len(writes) > 0 {
-		l.created.Add(uint64(len(writes)))
+	if err := ctx.Err(); err != nil {
+		// A cancel that raced the last embedding still ends the call as
+		// cancelled: nothing is committed under a dead claim.
+		return Result{}, err
 	}
-	return Result{Writes: writes}, nil
+	// Created counts committed rows, not accepted proposals: the worker
+	// increments it after the fenced commit succeeds (PR #69 defect 8).
+	if l.gate != nil {
+		l.gate()
+	}
+	return Result{Writes: writes, Generation: decided}, nil
 }
 
+// validateProvenance checks a durable payload against the recorded events
+// and requests rows (PR #69 defect 3). The published payload is written by
+// prepare, which verifies the same references, so this is the recovery and
+// integrity gate for a store whose rows were copied, restored or crafted -
+// not a reconstruction step: mismatches are rejected, never repaired.
+// Every rule fails closed with ErrProvenance before any HTTP leaves the
+// process, and ownership itself continues to come only from the namespaced
+// meta join at claim time, never from timestamps, IDs, status or shape.
+func (l *Learner) validateProvenance(ctx context.Context, requestID, sessionID, userText, assistantText string, sources []string) error {
+	if requestID == "" || len(sources) == 0 {
+		return ErrProvenance
+	}
+	seen := make(map[string]bool, len(sources))
+	for _, id := range sources {
+		if seen[id] {
+			return ErrProvenance // a source id listed twice is not a distinct evidence set
+		}
+		seen[id] = true
+	}
+	events, err := l.db.EvidenceEvents(ctx, sources)
+	if err != nil {
+		return err
+	}
+	if len(events) != len(sources) {
+		return ErrProvenance // a referenced event does not exist
+	}
+	users, assistants, answer := 0, 0, ""
+	for _, e := range events {
+		if e.RequestID == nil || *e.RequestID != requestID || e.SessionID != sessionID {
+			return ErrProvenance // evidence spans requests or sessions
+		}
+		switch e.Type {
+		case "message.user":
+			users++
+			if e.Content != userText {
+				return ErrProvenance // payload text differs from the sanitized record
+			}
+		case "message.assistant":
+			assistants++
+			answer = e.ID
+			if e.Content != assistantText {
+				return ErrProvenance
+			}
+		}
+	}
+	if users != 1 || assistants != 1 {
+		return ErrProvenance // the user and terminal assistant events must be present exactly once
+	}
+	recorded, terminal, exists, err := l.db.RequestEvidence(ctx, requestID)
+	if err != nil {
+		return err
+	}
+	if !exists || recorded != sessionID || terminal != answer {
+		return ErrProvenance // the shared request is missing or its terminal answer was not cited
+	}
+	return nil
+}
+
+// CommitGuard is the commit-boundary arm of the duplicate guards: it re-runs
+// exactly the decide-time content rules - the same recent() and the same
+// lexical thresholds over ConflictingActive's loaded rows, so decide-time and
+// commit-time duplicate semantics cannot drift (PR #69 defect 2). The
+// semantic-score arm needs an embedding call and is deliberately absent: no
+// model or embedding HTTP happens inside a transaction. The residual window
+// for a pure-paraphrase semantic duplicate is documented in docs/GO_PORT.md.
+func (l *Learner) CommitGuard() store.CommitGuard {
+	cutoff := l.now().Add(-time.Duration(l.cfg.Memory.EpisodicDays * float64(24*time.Hour)))
+	reinforce, dedup := l.cfg.Memory.Reinforce, l.cfg.Memory.Dedup
+	return func(ctx context.Context, tx *sql.Tx, row store.MemoryRow) (bool, error) {
+		active, err := store.ConflictingActive(ctx, tx, row.Type, row.Topic)
+		if err != nil {
+			return false, err
+		}
+		for _, m := range active {
+			if m.Type == row.Type && m.Topic == row.Topic &&
+				recall.LexicalSimilarity(row.Content, m.Content) >= reinforce {
+				return true, nil
+			}
+			if row.Type == "episodic" && m.Type == "episodic" && recent(m, cutoff) &&
+				recall.LexicalSimilarity(row.Content, m.Content) >= dedup {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+}
+
+// Duplicates records rows the commit-time revalidation skipped as active
+// duplicates: they are counted exactly like decide-time duplicates.
+func (l *Learner) Duplicates(n int) { l.duplicate.Add(uint64(n)) }
+
 func (l *Learner) search(ctx context.Context, rc requestContext, text string) ([]recall.Hit, error) {
-	result, err := l.engine.ForRequest(ctx, l.embed, nil).Search(recall.Query{
+	// The embedding callback stays the recall.Engine contract func(string)
+	// []float32; context threading lives in this closure so cancellation and
+	// shutdown reach the search embeds without widening the engine surface
+	// (PR #69 defect 5).
+	result, err := l.engine.ForRequest(ctx, func(text string) []float32 {
+		return l.embed(ctx, text)
+	}, nil).Search(recall.Query{
 		Input: recall.Input{Context: rc.store()}, Query: text, Limit: 12, View: "all",
 	})
 	if err != nil {
@@ -307,9 +451,13 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 	return false, nil
 }
 
+// recent mirrors the reference retirement check: a memory counts as recent
+// when either valid timestamp meets the cutoff. Missing (SQL NULL), empty and
+// unparsable values are three independent not-recent cases; last_accessed_at
+// is *string and must never be dereferenced unguarded (PR #69 defect 1).
 func recent(m store.Memory, cutoff time.Time) bool {
 	for _, value := range []*string{&m.Updated, m.Accessed} {
-		if *value == "" {
+		if value == nil || *value == "" {
 			continue
 		}
 		if t, ok := parseISO(*value); ok && !t.Before(cutoff) {
@@ -327,8 +475,10 @@ func (l *Learner) incrementMeta(key string) {
 
 // buildRow finalizes one accepted candidate. A failed, absent or malformed
 // embedding leaves a usable lexical memory with a degradation counter; the
-// row is never recreated to retry an embedding.
-func (l *Learner) buildRow(c candidate, sources []string, session *string, rc requestContext) store.MemoryRow {
+// row is never recreated to retry an embedding. A vector whose dimension no
+// active memory of the configured embedding model carries is a mismatch, not
+// a fresh coverage start — same gate the foreground applies (PR #69 defect 6).
+func (l *Learner) buildRow(ctx context.Context, c candidate, sources []string, session *string, rc requestContext) store.MemoryRow {
 	row := store.MemoryRow{
 		Type: c.Type, Topic: c.Topic, Content: c.Content,
 		Meta: memoryMeta(c.Reason, rc.compact()), Importance: c.Importance,
@@ -336,14 +486,30 @@ func (l *Learner) buildRow(c candidate, sources []string, session *string, rc re
 		Sources: slices.Clip(sources), Session: session,
 	}
 	if l.cfg.Embeddings.Enabled {
-		if vector := l.embed(c.Content); allFinite(vector) {
+		vector := l.embed(ctx, c.Content)
+		switch {
+		case ctx.Err() != nil:
+			// A cancellation is not an embedding outage: it never counts as
+			// degradation, and the claim recovers via the startup requeue.
+		case allFinite(vector) && l.dimensionAccepted(vector):
 			row.Vector = vector
 			row.VectorModel = l.cfg.Embeddings.Model
-		} else {
+		default:
 			l.degraded.Add(1)
 		}
 	}
 	return row
+}
+
+// dimensionAccepted mirrors the foreground dimension gate best-effort: no
+// active vectors of the model means first coverage, and a failed coverage
+// read never blocks a create.
+func (l *Learner) dimensionAccepted(vector []float32) bool {
+	dims, err := l.db.ActiveEmbeddingDimensions(l.cfg.Embeddings.Model)
+	if err != nil || len(dims) == 0 {
+		return true
+	}
+	return dims[len(vector)] != 0
 }
 
 // canonicalTopic mirrors MemoryLearner._canonical_topic: floor-matched

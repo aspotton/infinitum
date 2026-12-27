@@ -120,7 +120,7 @@ func (c *coherence) enroll(t *testing.T, jobID string) *store.Claim {
 
 func (c *coherence) commit(t *testing.T, row store.MemoryRow) {
 	t.Helper()
-	if err := c.queue.CommitLearn(t.Context(), c.enroll(t, "job-"+row.Topic), []store.MemoryRow{row}, c.now); err != nil {
+	if _, _, err := c.queue.CommitLearn(t.Context(), c.enroll(t, "job-"+row.Topic), []store.MemoryRow{row}, 0, nil, c.now); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -172,6 +172,62 @@ func TestCommittedMemoryVisibleThroughEverySurface(t *testing.T) {
 		t.Fatalf("fresh search lost the memory: %v %v", again.Hits, err)
 	}
 }
+
+// TestSessionPinCarriesTheComputedGeneration is the PR #69 defect 4
+// regression: a commit landing between the search that produced a block and
+// the pin publication must not let the block be stamped at the post-commit
+// generation. A wrong-generation pin may only ever miss, never serve, so the
+// next request in the same session must see the new memory and a fresh
+// session must agree with it.
+func TestSessionPinCarriesTheComputedGeneration(t *testing.T) {
+	c := newCoherence(t)
+	session, raced := "ses", "raced"
+	messages := []Message{{"role": json.RawMessage(`"user"`), "content": json.RawMessage(`"what about zebra migrations"`)}}
+	if compiled, err := c.eng.Compile(CompileRequest{Session: &session, Messages: messages}); err != nil {
+		t.Fatal(err)
+	} else if len(compiled.IDs) != 0 {
+		t.Fatal(compiled.IDs)
+	}
+	// Warm hits on an unchanged corpus stay intact.
+	if compiled, err := c.eng.Compile(CompileRequest{Session: &session, Messages: messages}); err != nil {
+		t.Fatal(err)
+	} else if compiled.Trace.Mode != "session" {
+		t.Fatal("unchanged corpus missed the session pin:", compiled.Trace.Mode)
+	}
+	fired := false
+	observer := func(Trace, time.Duration) {
+		if fired {
+			return
+		}
+		fired = true
+		c.commit(t, zebraRow())
+	}
+	// A never-before-seen session: the miss path searches, the observer
+	// commits mid-request, and the block is then about to be pinned.
+	if _, err := c.eng.ForRequest(t.Context(), nil, observer).Compile(
+		CompileRequest{Session: &raced, Messages: messages}); err != nil {
+		t.Fatal(err)
+	}
+	if !fired {
+		t.Fatal("the search observer never ran")
+	}
+	compiled, err := c.eng.Compile(CompileRequest{Session: &raced, Messages: messages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compiled.IDs) != 1 {
+		t.Fatalf("a stale block was pinned under the new generation: %+v %s", compiled.Block, compiled.Trace.Mode)
+	}
+	fresh, err := c.eng.Compile(CompileRequest{Session: ptr("other"), Messages: messages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.Trace.Mode == "session" || len(fresh.IDs) != 1 || fresh.IDs[0] != compiled.IDs[0] {
+		t.Fatalf("fresh session disagrees: %+v %s", fresh.Block, fresh.Trace.Mode)
+	}
+}
+
+func ptr(v string) *string { return &v }
 
 // TestStaleIndexNeverServesOrPublishes is the negative control: an index
 // stamped at an older generation must be treated as absent. If a stale

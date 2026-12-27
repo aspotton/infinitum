@@ -118,19 +118,23 @@ func checkLearner(db *sql.DB, fts bool) error {
 // phase: writer validation for the creation tables plus a requeue limited to
 // Go-eligible interrupted learn claims. Foreign pending or running Python
 // rows stay byte-identical; the copied backlog is never drained.
+//
+// Every read-only validation for the selected mode - jobs-table checks and
+// the full creation-schema probe - completes before the first recovery
+// mutation, and both requeues commit as one transaction: a store that this
+// mode must refuse is left exactly as found (PR #69 defect 7).
 func (s *Snapshot) OpenQueueLearn(ctx context.Context) (q *Queue, recovered, learnRecovered int64, err error) {
-	if q, recovered, err = s.OpenQueue(ctx); err != nil {
+	if err = s.checkJobs(ctx); err != nil {
 		return nil, 0, 0, err
 	}
 	if err = checkLearner(s.db, s.FTS); err != nil {
 		return nil, 0, 0, err
 	}
-	result, err := s.db.ExecContext(ctx, requeueLearnSQL)
-	if err != nil {
+	q = &Queue{s}
+	if recovered, learnRecovered, err = q.recoverQueued(ctx, true); err != nil {
 		return nil, 0, 0, err
 	}
-	learnRecovered, err = result.RowsAffected()
-	return q, recovered, learnRecovered, err
+	return q, recovered, learnRecovered, nil
 }
 
 // stageLearning is called on the staging transaction only for jobs enrolled
@@ -183,28 +187,101 @@ func (q *Queue) learnFence(ctx context.Context, exec, done func(*sql.Tx) error) 
 	return tx.Commit()
 }
 
+// CommitGuard reports whether one pending insert row conflicts with the
+// committed corpus as it stands inside the commit transaction. The learning
+// worker passes the same content duplicate rules the decide-time guards used
+// (type/topic compatible-match plus the episodic retention arm); revalidation
+// only ever runs after the corpus generation advanced since the decision
+// (PR #69 defect 2). Model and embedding HTTP never happen inside this
+// transaction - the guard is pure SQL reads over rows ConflictingActive
+// already loaded.
+type CommitGuard func(ctx context.Context, tx *sql.Tx, row MemoryRow) (bool, error)
+
+// ConflictingActive loads the active rows a commit-time duplicate decision
+// must consider: same-topic rows of the candidate's type, plus every active
+// episodic row (regardless of topic) when the candidate itself is episodic,
+// because the retention-window arm is topic-agnostic.
+func ConflictingActive(ctx context.Context, tx *sql.Tx, kind, topic string) ([]Memory, error) {
+	query := memorySelect + "WHERE status='active' AND (topic=? AND memory_type=?"
+	args := []any{topic, kind}
+	if kind == "episodic" {
+		query += " OR memory_type='episodic'"
+	}
+	rows, err := tx.QueryContext(ctx, query+")", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Memory
+	for rows.Next() {
+		m, err := scanMemory(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // CommitLearn applies the whole accepted creation write-set plus the terminal
 // done transition in one transaction fenced on the live claim. A taken-over
 // worker's transaction rolls back entirely (ErrLostClaim), so a retry can
 // never observe half-committed memories or an inflated evidence chain.
-func (q *Queue) CommitLearn(ctx context.Context, c *Claim, rows []MemoryRow, now time.Time) error {
+//
+// decided is the corpus generation the learner made its duplicate decisions
+// against and guard re-runs those rules against fresh state, inside this
+// transaction, for every pending row whenever the generation advanced since
+// then - per-job fences alone protect one job from takeover, not two jobs
+// from racing into the same insert (PR #69 defect 2). Skipped rows produce
+// zero rows in every table because the decision precedes any insert. It
+// returns the counts of memory rows committed and skipped.
+func (q *Queue) CommitLearn(ctx context.Context, c *Claim, rows []MemoryRow, decided uint64, guard CommitGuard, now time.Time) (int, int, error) {
 	stamp := ISOTime(now)
+	accepted := rows
+	skipped := 0
 	err := q.learnFence(ctx, func(tx *sql.Tx) error {
-		for _, row := range rows {
+		// The claim fence first: a taken-over worker never even reads the
+		// corpus under a stale lock.
+		if err := fenceRows(ctx, tx, learnDoneSQL, c.ID, c.locked); err != nil {
+			return err
+		}
+		if guard != nil && decided != q.store.generation.Load() {
+			keep := make([]MemoryRow, 0, len(rows))
+			for _, row := range rows {
+				dup, err := guard(ctx, tx, row)
+				if err != nil {
+					return err
+				}
+				if dup {
+					skipped++
+					continue
+				}
+				keep = append(keep, row)
+			}
+			accepted = keep
+		}
+		for _, row := range accepted {
 			if err := createMemoryTx(ctx, tx, q.store, row, stamp); err != nil {
 				return err
 			}
 		}
-		return fenceRows(ctx, tx, learnDoneSQL, c.ID, c.locked)
+		// The corpus generation moves inside the transaction, before the
+		// commit is visible: a reader can never see committed rows under an
+		// unbumped counter. An empty or fully-skipped write-set is not a
+		// corpus mutation and leaves the counter (and every warm pin) alone,
+		// which is what keeps a no-write turn from looking like a mutation.
+		if len(accepted) > 0 {
+			q.store.generation.Add(1)
+		}
+		return nil
 	}, nil)
-	// Only a transaction that wrote memory rows moves the corpus generation.
-	// An empty or duplicate-only learn changes nothing, so every frozen corpus
-	// surface - and every warm session pin - stays valid, which is what keeps
-	// the reference's no-write turn from looking like a corpus mutation.
-	if err == nil && len(rows) > 0 {
-		q.store.generation.Add(1)
+	committed := 0
+	if err == nil {
+		committed = len(accepted)
+	} else {
+		skipped = 0
 	}
-	return err
+	return committed, skipped, err
 }
 
 // LearnDone ends a job that produced no writes without leaving it pending:
@@ -252,6 +329,69 @@ func (q *Queue) CountEligible(ctx context.Context) (int, error) {
 func (q *Queue) IncrementMeta(ctx context.Context, key string) error {
 	_, err := q.store.db.ExecContext(ctx, setMetaCount, key)
 	return err
+}
+
+// EvidenceEvent is one recorded source event as the events table holds it,
+// already decoded through the event-content codec, i.e. sanitized.
+type EvidenceEvent struct {
+	ID, SessionID, Type, Content string
+	RequestID                    *string
+}
+
+// EvidenceEvents reads the rows a learn payload's source_event_ids point at.
+// Missing ids simply do not appear; the caller owns the comparison. The
+// durable payload of a possibly restored store is untrusted input, and this
+// is the authoritative side of that check (PR #69 defect 3).
+func (s *Snapshot) EvidenceEvents(ctx context.Context, ids []string) ([]EvidenceEvent, error) {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	query := fmt.Sprintf(`SELECT id, session_id, request_id, event_type, content,
+		content_blob, content_blob IS NOT NULL FROM events WHERE id IN (%s)`, placeholders(len(args)))
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EvidenceEvent
+	for rows.Next() {
+		var e EvidenceEvent
+		var blob []byte
+		var compressed bool
+		if err := rows.Scan(&e.ID, &e.SessionID, &e.RequestID, &e.Type, &e.Content, &blob, &compressed); err != nil {
+			return nil, err
+		}
+		if compressed {
+			if len(blob) == 0 {
+				return nil, fmt.Errorf("empty event blob for %s", e.ID)
+			}
+			if e.Content, err = DecodeEvent(e.Content, blob); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// RequestEvidence reads the requests row session and the terminal event id
+// recorded for a request. exists is false when no requests row carries it.
+func (s *Snapshot) RequestEvidence(ctx context.Context, request string) (session, terminal string, exists bool, err error) {
+	var end *string
+	err = s.db.QueryRowContext(ctx, `SELECT r.session_id,
+		(SELECT e.id FROM events e WHERE e.request_id=r.id ORDER BY e.rowid DESC LIMIT 1)
+		FROM requests r WHERE r.id=?`, request).Scan(&session, &end)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	if end != nil {
+		terminal = *end
+	}
+	return session, terminal, true, nil
 }
 
 // MemoryRow is one accepted candidate in its final, validated, persisted
