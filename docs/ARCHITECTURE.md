@@ -2,6 +2,8 @@
 
 ## Request path
 
+### Python runtime
+
 ```mermaid
 flowchart TD
     A[Client request + optional user/project/CWD headers] --> X[Resolve RequestContext]
@@ -17,6 +19,19 @@ flowchart TD
     J --> K[Persist assistant event]
     K --> L[Queue durable learning job]
 ```
+
+### Go recording trial
+
+The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database. Its only writes are inserts into `requests`, `events` and `request_memories`. The exclusive connection keeps retrieval caches valid. Each transaction ends before the next network call.
+
+1. Validate and compile the request. Keep the caller's original messages separate from the injected prompt. A generated session ID supplies provenance only.
+2. Commit the request, `request.received`, `message.user` and all selected links together. Each link retains the one-based rank, retrieval score and rendered token cost. Session cache hits reuse the same selection. Memory-off requests retain the transcript without links.
+3. Persist private `memory.tool_call` events between rounds. Keep mixed-call evidence before filtering the client response. Strip memory echoes from derived text and preserve the original input array. Event content longer than 2,048 characters uses the same XZ format as Python.
+4. Commit `message.assistant` before sending the final JSON or stream terminator. Partial streams are marked incomplete. A failed upstream HTTP request can leave the initial transaction without an assistant reply. Each received chat has its own ID, including client retries.
+
+The Go recorder leaves access timestamps, derived memories, embeddings and job state untouched. Python still handles learning and database initialization.
+
+### Context compilation
 
 The compiled block is designed to be cache-stable. Within one session the block is pinned byte-for-byte and only invalidated when memory or topic state actually changes, tracked by a watermark over the memories and topics tables. The pin applies only when the client supplies a session id (session header or request metadata); a request without one is compiled fresh under a generated, provenance-only id and never enters the block cache. The memory message is injected immediately before the last user message by default (`context.inject_position: suffix`), leaving the system prompt and the conversation history ahead of it byte-identical for upstream prompt caches; `inject_position: prefix` restores injection after the leading system messages for strict chat templates; because the injected memory message uses the default `memory_message_role: system`, strict chat templates that raise on any system message not at index 0, or providers that reject mid-list system messages, must set `inject_position: prefix`. When `memory.tools_enabled` is on, the two drill-down tool definitions are exposed statically on memory-enabled requests unless the client defines tools with the same names, so the tools region never flickers between turns.
 A topic-summary refresh that produces an identical summary does not bump the invalidation watermark; memory-write updates still do, by design.

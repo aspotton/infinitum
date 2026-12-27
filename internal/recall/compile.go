@@ -26,10 +26,13 @@ type CompileRequest struct {
 }
 
 type Block struct {
-	IDs       []string `json:"ids"`
-	Text      string   `json:"text"`
-	Tokens    int      `json:"memory_tokens"`
-	Available int      `json:"available_memory_tokens"`
+	// Keep link data with the pinned block. A session hit must record the
+	// original selection, even if this turn's query would score differently.
+	Injections []store.Injection `json:"-"`
+	IDs        []string          `json:"ids"`
+	Text       string            `json:"text"`
+	Tokens     int               `json:"memory_tokens"`
+	Available  int               `json:"available_memory_tokens"`
 }
 type Compiled struct {
 	Block
@@ -62,6 +65,7 @@ func (c *sessionCache) take(k key, budget int) (Block, bool) {
 		}
 		c.entries = append(c.entries, v)
 		v.IDs = slices.Clone(v.IDs)
+		v.Injections = slices.Clone(v.Injections)
 		return v.Block, true
 	}
 	return Block{}, false
@@ -75,6 +79,7 @@ func (c *sessionCache) put(k key, b Block) {
 		c.entries = slices.Delete(c.entries, 0, 1)
 	}
 	b.IDs = slices.Clone(b.IDs)
+	b.Injections = slices.Clone(b.Injections)
 	c.entries = append(c.entries, entry{k, b})
 }
 
@@ -188,6 +193,7 @@ func (e *Engine) render(block *Block, q features, topics []store.Topic, hits []H
 		used += cost
 		counts[m.Topic]++
 		block.IDs = append(block.IDs, m.ID)
+		block.Injections = append(block.Injections, store.Injection{ID: m.ID, Score: hit.Score, Tokens: cost})
 		if len(selected) >= e.cfg.Memory.Inject {
 			break
 		}

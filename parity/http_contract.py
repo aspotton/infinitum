@@ -1,7 +1,7 @@
 """Independent process-level HTTP checks. Only the Python standard library is needed here.
 
 The service owns a disposable database. The optional Go comparison process
-gets its own immutable backup. Both endpoints bind only to loopback.
+gets its own disposable copy. Both endpoints bind only to loopback.
 """
 
 import argparse
@@ -47,6 +47,8 @@ def upstream_response(case):
         raw = b"".join(b"data: " + encode({"choices": [c]}) + b"\n\n" for c in chunks)
         return "text/event-stream", raw + (SENTINEL if case == "stream" else b"")
     message = {"role": "assistant", "content": "recorded answer"}
+    if case == "echo":
+        message["content"] = "before<infinitum_memory>private</infinitum_memory>after" + "é" * 2050
     reason = "stop"
     if case == "mixed":
         message["content"] = None
@@ -75,6 +77,9 @@ class Scripted(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         headers = {k.lower(): v for k, v in self.headers.items()}
         self.server.seen.put((body, headers))
+        if body["fixture"] == "error":
+            self.send_error(429)
+            return
         mime, data = upstream_response(body["fixture"])
         self.send_response(200)
         self.send_header("Content-Type", mime)
@@ -102,7 +107,7 @@ def request(port, route, body=None, headers=None):
 
 
 @contextmanager
-def service(command, tmp, snapshot=None, *, serve_args=()):
+def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None):
     with ThreadingHTTPServer((HOST, 0), Scripted) as mock:
         mock.seen = Queue()
         with socket.socket() as sock:
@@ -127,8 +132,12 @@ def service(command, tmp, snapshot=None, *, serve_args=()):
         thread.start()
         try:
             argv = [*command, "serve", "--config", str(cfg), *serve_args]
-            if snapshot:
-                argv.extend(["--listen", f"{HOST}:{port}", "--snapshot", str(snapshot)])
+            if snapshot or record_db:
+                argv.extend(["--listen", f"{HOST}:{port}"])
+                if record_db:
+                    argv.extend(["--record-db", str(record_db)])
+                else:
+                    argv.extend(["--snapshot", str(snapshot)])
             with subprocess.Popen(argv, env=env) as child:
                 try:
                     deadline = time.monotonic() + 30

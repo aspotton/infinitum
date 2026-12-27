@@ -1,4 +1,4 @@
-"""Measure independent searches against the local read-only Go proxy.
+"""Measure independent searches against the local Go proxy.
 
 The proxy can send each query to its configured embedding provider.
 Only aggregate diagnostics are printed. The first request for each query
@@ -54,8 +54,10 @@ def probe(port, query):
 
 def run(args):
     _, status = request(args.port)
-    if status.get("runtime") != "go" or not status.get("read_only"):
-        raise SystemExit("Expected the read-only Go proxy on loopback.")
+    if status.get("runtime") != "go" or not (
+        status.get("read_only") or status.get("recording_enabled")
+    ):
+        raise SystemExit("Expected the Go proxy on loopback.")
     print(f"Active={status['active_memories']}  measured rounds={args.rounds}")
     first = []
     samples = [[] for _ in args.queries]

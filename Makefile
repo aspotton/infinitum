@@ -1,4 +1,4 @@
-# Read-only Go runtime. The existing Python build and release remain independent.
+# Go runtime. The existing Python build and release remain independent.
 GO ?= go
 PYTHON ?= python3
 VERSION := $(shell sed -n 's/^__version__ = "\(.*\)"/\1/p' src/infinitum/__init__.py)
@@ -24,5 +24,6 @@ go-parity: go-build
 	$(PYTHON) -m parity.edges --both-tokenizers
 	$(PYTHON) -m parity.http_contract --binary build/infinitum
 	$(PYTHON) -m parity.db_diff --binary build/infinitum
+	$(PYTHON) -m parity.record --binary build/infinitum --both-tokenizers
 
 go-check: go-test go-parity go-linux

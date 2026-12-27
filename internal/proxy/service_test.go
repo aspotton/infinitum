@@ -26,7 +26,7 @@ const prompt = `{"model":"test","messages":[{"role":"user","content":"database f
 const streamed = `{"model":"test","stream":true,"messages":[{"role":"user","content":"database for reports"}]}`
 const answer = `{"choices":[{"message":{"role":"assistant","content":"final answer"},"finish_reason":"stop"}]}`
 
-func fixture(t *testing.T) *store.Snapshot {
+func fixture(t *testing.T, recording bool) *store.Snapshot {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fixture.db")
 	db, err := sql.Open("sqlite", path)
@@ -42,8 +42,10 @@ func fixture(t *testing.T) *store.Snapshot {
     CREATE TABLE memory_sources(memory_id,event_id);
     CREATE TABLE memory_observations(id,memory_id,observed_at,session_id,evidence_type,evidence_weight,confidence,fingerprint,metadata_json);
     CREATE TABLE memory_observation_sources(observation_id,event_id);
-    CREATE TABLE events(id,user_id,project_id,cwd,content_blob);
-    INSERT INTO events VALUES ('s1','alice','engineering',null,null),('s2',null,null,'/repo',null);
+    CREATE TABLE requests(id TEXT PRIMARY KEY,session_id,user_id,project_id,cwd,query,model,created_at);
+    CREATE TABLE request_memories(request_id,memory_id,rank,score,tokens,PRIMARY KEY(request_id,memory_id));
+    CREATE TABLE events(id TEXT PRIMARY KEY,session_id,user_id,project_id,cwd,content_blob,request_id,event_type,role,content,metadata_json,created_at);
+    INSERT INTO events(id,user_id,project_id,cwd,content_blob) VALUES ('s1','alice','engineering',null,null),('s2',null,null,'/repo',null);
     INSERT INTO memory_sources VALUES ('m1','s2'),('m1','s1');
     CREATE TABLE topics(topic,summary,memory_count,updated_at);
     CREATE TABLE memory_embeddings(memory_id,model,dim,vector);
@@ -54,6 +56,14 @@ func fixture(t *testing.T) *store.Snapshot {
 	}
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if recording {
+		db, err := store.OpenRecorder(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db
 	}
 	if err = os.Chmod(path, 0400); err != nil {
 		t.Fatal(err)
@@ -74,6 +84,11 @@ func setup(t *testing.T, handler http.HandlerFunc, configure func(*config.Config
 // test can pin the clock and replace the random request-id source.
 func setupWith(t *testing.T, handler http.HandlerFunc, configure func(*config.Config), now time.Time, testIDs bool) *Server {
 	t.Helper()
+	return setupDatabase(t, handler, configure, now, testIDs, fixture(t, false))
+}
+
+func setupDatabase(t *testing.T, handler http.HandlerFunc, configure func(*config.Config), now time.Time, testIDs bool, db *store.Snapshot) *Server {
+	t.Helper()
 	up := httptest.NewServer(handler)
 	t.Cleanup(up.Close)
 	cfg := config.Defaults()
@@ -83,7 +98,7 @@ func setupWith(t *testing.T, handler http.HandlerFunc, configure func(*config.Co
 	if configure != nil {
 		configure(&cfg)
 	}
-	s, err := New(fixture(t), cfg, "fallback", "test", false, now, testIDs)
+	s, err := New(db, cfg, "fallback", "test", false, now, testIDs)
 	if err != nil {
 		t.Fatal(err)
 	}

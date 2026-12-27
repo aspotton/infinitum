@@ -1,4 +1,4 @@
-// Command infinitum runs offline comparisons or the read-only Go proxy.
+// Command infinitum runs offline comparisons or the Go chat proxy.
 package main
 
 import (
@@ -21,13 +21,14 @@ import (
 	"github.com/aspotton/infinitum/internal/store"
 )
 
-const usage = `Infinitum • Go snapshot tools and read-only proxy
-  infinitum serve (--source FILE | --snapshot FILE) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
+const usage = `Infinitum • Go snapshot tools and chat proxy
+  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
 Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event).
-See docs/GO_PORT.md. The Python service remains the only runtime writer.`
+Only --record-db writes chat history. Use a dedicated copy created by snapshot.
+Learning is disabled. See docs/GO_HTTP.md.`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

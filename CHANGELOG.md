@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added [opt-in Go chat recording](docs/GO_HTTP.md#record-chat-history) on a dedicated SQLite copy. The proxy stores request provenance, original messages, private tool evidence, assistant replies and ranked memory injections. Read-only trials remain available. Learning stays disabled in Go.
+- Added recording counters and cross-runtime checks for compressed events, partial streams, session reuse, restart and Python compatibility.
 - Raised the full-scan limit to 50,000 active memories in Python and Go. Debug searches report when a scan leaves rows unread. Python now batches context lookups so large searches with user, project or working directory headers stay within SQLite parameter limits.
 - Added [database comparisons](docs/GO_PORT.md#reference-material-and-tests) for stored evidence, event contents and scripted request IDs, plus a [local benchmark](docs/GO_HTTP.md#measure-independent-retrieval) for larger stores.
 - Accelerated repeated Go snapshot searches by reusing memory records, provenance and text indexes. Active vectors alone count toward the shortlist. Each independent search recomputes context affinity and ranking. Added [scan timing diagnostics and a local benchmark](docs/GO_HTTP.md#measure-independent-retrieval).

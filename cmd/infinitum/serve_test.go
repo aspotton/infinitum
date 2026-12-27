@@ -15,9 +15,10 @@ import (
 )
 
 func TestServeRequiresOneInput(t *testing.T) {
-	for _, args := range [][]string{nil, {"--source", "a", "--snapshot", "b"}} {
-		if err := serve(t.Context(), args, io.Discard); err == nil {
-			t.Fatal("accepted ambiguous or missing database")
+	for _, args := range [][]string{nil, {"--source", "a", "--snapshot", "b"},
+		{"--source", "a", "--record-db", "b"}, {"--snapshot", "a", "--record-db", "b"}} {
+		if err := serve(t.Context(), args, io.Discard); err == nil || !strings.Contains(err.Error(), "exactly one") {
+			t.Fatal("accepted ambiguous or missing database", err)
 		}
 	}
 }

@@ -59,11 +59,13 @@ type frame struct {
 	indexes []int
 }
 type streamRound struct {
-	calls         map[int]*fragment
-	current       int
-	content       strings.Builder
-	held          []frame
-	done, visible bool
+	calls                 map[int]*fragment
+	current               int
+	content               strings.Builder
+	held                  []frame
+	done, visible, failed bool
+	recording, guarded    bool
+	toolChunks            []json.RawMessage
 }
 
 // Call names and arguments may arrive on different lines. Freeze at the
@@ -85,9 +87,16 @@ func (s *streamRound) collect(event []byte, reasonFields []string) (frame, error
 		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(data, &chunk); err != nil {
+		if !s.guarded {
+			s.failed = true
+			return f, nil
+		}
 		return f, err
 	}
-	if len(chunk.Choices) > 1 {
+	if len(chunk.Error) > 0 && string(chunk.Error) != "null" {
+		s.failed = true
+	}
+	if s.guarded && len(chunk.Choices) > 1 {
 		return f, errors.New("multiple streaming choices with private tools")
 	}
 	if len(chunk.Choices) == 0 {
@@ -104,6 +113,12 @@ func (s *streamRound) collect(event []byte, reasonFields []string) (frame, error
 		}
 	}
 	if d["tool_calls"] == nil {
+		return f, nil
+	}
+	if s.recording {
+		s.toolChunks = append(s.toolChunks, read[[]json.RawMessage](d["tool_calls"])...)
+	}
+	if !s.guarded {
 		return f, nil
 	}
 	var calls []object
@@ -188,7 +203,7 @@ func (t *turn) stream(w http.ResponseWriter, resp *http.Response, forced bool, m
 		}
 		return http.NewResponseController(w).Flush()
 	}
-	if !t.guard {
+	if !t.guard && !t.db.Recording() {
 		buf := make([]byte, 32<<10)
 		for {
 			n, err := resp.Body.Read(buf)
@@ -205,7 +220,15 @@ func (t *turn) stream(w http.ResponseWriter, resp *http.Response, forced bool, m
 			}
 		}
 	}
-	s := streamRound{calls: map[int]*fragment{}}
+	s := streamRound{calls: map[int]*fragment{}, recording: t.db.Recording(), guarded: t.guard}
+	// If reading or sending fails mid-stream, preserve partial evidence once.
+	// Private rounds are logged separately and never become final answers.
+	terminal := false
+	defer func() {
+		if s.recording && !terminal && (s.content.Len() != 0 || len(s.toolChunks) > 0) {
+			_ = t.recordStream(&s, false)
+		}
+	}()
 	input := bufio.NewReader(resp.Body)
 	size := 0
 	for !s.done {
@@ -225,7 +248,7 @@ func (t *turn) stream(w http.ResponseWriter, resp *http.Response, forced bool, m
 			return nil, err
 		}
 		s.held = append(s.held, f)
-		if !forced && t.cfg.Memory.StreamReasoning == "live" && s.visible && len(s.calls) == 0 && !s.done {
+		if !s.done && (!t.guard || (!forced && t.cfg.Memory.StreamReasoning == "live" && s.visible && len(s.calls) == 0)) {
 			for _, held := range s.held {
 				if err := send(held.wire); err != nil {
 					return nil, err
@@ -245,14 +268,24 @@ func (t *turn) stream(w http.ResponseWriter, resp *http.Response, forced bool, m
 		return nil, errors.New("incomplete tool call stream")
 	}
 	if onlyPrivate && !forced {
+		terminal = true
 		return s.assistant(), nil
 	}
 	t.rejected += len(hidden)
+	terminal = true
 	if forced && s.done && (onlyPrivate || len(s.calls) == 0 && strings.TrimSpace(s.content.String()) == "") {
+		if err := t.recordAnswer(t.synthesizedContent(), fields{"stream_complete": true}, nil); err != nil {
+			return nil, err
+		}
 		if err := send(t.synthesize(model, true)); err != nil {
 			return nil, err
 		}
 	} else {
+		if s.recording {
+			if err := t.recordStream(&s, s.done && !s.failed); err != nil {
+				return nil, err
+			}
+		}
 		for _, f := range s.held {
 			if err := send(f.filtered(hidden)); err != nil {
 				return nil, err

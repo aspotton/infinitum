@@ -13,11 +13,10 @@ Gate one: two identical reruns produce an EMPTY decoded row diff.
 Gate two: one seeded single-row mutation on one side is reported as the FIRST
 divergence.
 
-Lane runners are pluggable through ``LANES``: a lane callable returns its
-checkpointed row dumps, so a future Go writer lane registers beside the Python
-one without touching the diff. Only Python-vs-Python is executable today,
-because Go ``serve`` is a read-only snapshot with learning disabled and mints
-no memory ids at all.
+The learning scenario still compares two Python runs. For a write comparison
+against Go, run ``python -m parity.record``. That harness uses this module's
+clock, ID scheme and decoded diff on the three foreground tables. It checks
+the other tables for unintended changes before Python reopens the copy.
 
 Clock and id pinning, and why each site is covered:
 
