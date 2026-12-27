@@ -4,8 +4,10 @@ package recall
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
@@ -29,6 +31,140 @@ func analyze(text string) features {
 	lower := cases.Lower(language.Und).String(text)
 	fields := strings.FieldsFunc(lower, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) })
 	return features{tokens: terms, normalized: []rune(strings.Join(fields, " "))}
+}
+
+// LexicalSimilarity mirrors text.py::lexical_similarity for one-off learner
+// comparisons; repeated comparisons against prepared right operands should
+// reuse analyze plus a matcher.
+func LexicalSimilarity(a, b string) float64 {
+	var work matcher
+	return work.similarity(analyze(a), analyze(b))
+}
+
+// CompactWhitespace mirrors text.py::compact_whitespace: every run of
+// whitespace collapses to one space, then both ends are trimmed.
+func CompactWhitespace(value string) string {
+	return strings.Join(strings.FieldsFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
+	}), " ")
+}
+
+var slugSplit = regexp.MustCompile(`[-_ /]+`)
+var digitRun = regexp.MustCompile(`\p{Nd}+`)
+
+// TopicSlugSimilarity mirrors text.py::topic_slug_similarity exactly (fixed
+// by the N1 review rounds): digit veto, numeric-token exclusion, greedy
+// pairwise prefix equivalence and the deliberate 0.5/0.5 blend. The golden
+// fixture is generated from the pinned Python reference.
+func TopicSlugSimilarity(a, b string) float64 {
+	slugTokens := func(slug string) []string {
+		out := []string{}
+		for _, tok := range slugSplit.Split(cases.Lower(language.Und).String(slug), -1) {
+			if tok != "" {
+				out = append(out, tok)
+			}
+		}
+		return out
+	}
+	scoring := func(slug string) []string {
+		out := []string{}
+		for _, tok := range slugTokens(slug) {
+			if !isDigits(tok) {
+				out = append(out, tok)
+			}
+		}
+		return out
+	}
+	tokensA, tokensB := scoring(a), scoring(b)
+	if len(tokensA) == 0 || len(tokensB) == 0 {
+		return 0
+	}
+	digitsA, digitsB := digitRun.FindAllString(a, -1), digitRun.FindAllString(b, -1)
+	if len(digitsA) > 0 && len(digitsB) > 0 && !slices.Equal(sortedRuns(digitsA), sortedRuns(digitsB)) {
+		return 0
+	}
+	setA, setB := tokenSet(tokensA), tokenSet(tokensB)
+	common := 0
+	for tok := range setA {
+		if setB[tok] {
+			common++
+		}
+	}
+	left := map[string]bool{}
+	right := map[string]bool{}
+	for tok := range setA {
+		if !setB[tok] {
+			left[tok] = true
+		}
+	}
+	for tok := range setB {
+		if !setA[tok] {
+			right[tok] = true
+		}
+	}
+	paired := 0
+	for _, tok := range sortedKeys(left) {
+		for _, other := range sortedKeys(right) {
+			if tokenEquivalent(tok, other) {
+				delete(right, other)
+				paired++
+				break
+			}
+		}
+	}
+	intersection := common + paired
+	union := len(setA) + len(setB) - intersection
+	jaccard, containment := 0.0, 0.0
+	if union > 0 {
+		jaccard = float64(intersection) / float64(union)
+	}
+	containment = float64(intersection) / float64(max(1, min(len(setA), len(setB))))
+	return 0.5*jaccard + 0.5*containment
+}
+
+func isDigits(tok string) bool {
+	for _, r := range tok {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return tok != ""
+}
+
+func sortedRuns(values []string) []string {
+	out := slices.Clone(values)
+	slices.Sort(out)
+	return out
+}
+
+func tokenSet(tokens []string) map[string]bool {
+	set := map[string]bool{}
+	for _, tok := range tokens {
+		set[tok] = true
+	}
+	return set
+}
+
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for k := range set {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// tokenEquivalent counts identical tokens, or one a prefix of the other with
+// a shared prefix of at least 4 characters, matching Python's rule.
+func tokenEquivalent(x, y string) bool {
+	if x == y {
+		return true
+	}
+	shorter, longer := x, y
+	if len(y) < len(x) {
+		shorter, longer = y, x
+	}
+	return utf8.RuneCountInString(shorter) >= 4 && strings.HasPrefix(longer, shorter)
 }
 
 // Prepare only the right operand of a repeated comparison. SequenceMatcher
