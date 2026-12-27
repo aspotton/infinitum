@@ -22,12 +22,8 @@ log = logging.getLogger(__name__)
 # observations count half as much as direct evidence.
 _FULL_WEIGHT_EVIDENCE = frozenset({"user_assertion", "tool_verified", "manual_admin"})
 
-# IN-list chunk size for the evidence aggregate. SQLite's
-# SQLITE_MAX_VARIABLE_NUMBER is 999 before 3.32.0 and 32766 from 3.32.0, so a
-# constant <= 999 is safe on every runtime of this project's vintage (Python
-# 3.12 ships libsqlite3 >= 3.40; the host CLI is 3.45.1). Matches the chunk-500
-# precedent in list_memories_by_ids_active / _rows_to_memories; never build an
-# unbounded IN (memory_context_affinity's single IN is the anti-pattern).
+# Bound evidence and context queries even on SQLite builds with a 999-variable
+# limit. Context affinity binds three more parameters alongside the memory IDs.
 _EVIDENCE_IN_CHUNK = 500
 
 # Evidence feature saturation point: raw summed per-session weights at/above
@@ -1297,24 +1293,26 @@ class Database:
 
         if not memory_ids or context is None or context.is_empty:
             return {}
-        placeholders = ",".join("?" for _ in memory_ids)
-        rows = await self.fetchall(
-            f"SELECT ms.memory_id, "
-            "MAX(CASE WHEN e.user_id=? THEN 1 ELSE 0 END) AS user_match, "
-            "MAX(CASE WHEN e.project_id=? THEN 1 ELSE 0 END) AS project_match, "
-            "MAX(CASE WHEN e.cwd=? THEN 1 ELSE 0 END) AS cwd_match "
-            "FROM memory_sources ms JOIN events e ON e.id=ms.event_id "
-            f"WHERE ms.memory_id IN ({placeholders}) GROUP BY ms.memory_id",
-            tuple([context.user_id, context.project_id, context.cwd, *memory_ids]),
-        )
-        return {
-            row["memory_id"]: (
-                float(row["user_match"] or 0),
-                float(row["project_match"] or 0),
-                float(row["cwd_match"] or 0),
+        matches = {}
+        for start in range(0, len(memory_ids), _EVIDENCE_IN_CHUNK):
+            chunk = memory_ids[start : start + _EVIDENCE_IN_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = await self.fetchall(
+                "SELECT ms.memory_id, "
+                "MAX(CASE WHEN e.user_id=? THEN 1 ELSE 0 END) AS user_match, "
+                "MAX(CASE WHEN e.project_id=? THEN 1 ELSE 0 END) AS project_match, "
+                "MAX(CASE WHEN e.cwd=? THEN 1 ELSE 0 END) AS cwd_match "
+                "FROM memory_sources ms JOIN events e ON e.id=ms.event_id "
+                f"WHERE ms.memory_id IN ({placeholders}) GROUP BY ms.memory_id",
+                (context.user_id, context.project_id, context.cwd, *chunk),
             )
-            for row in rows
-        }
+            for row in rows:
+                matches[row["memory_id"]] = (
+                    float(row["user_match"]),
+                    float(row["project_match"]),
+                    float(row["cwd_match"]),
+                )
+        return matches
 
     # Embeddings -------------------------------------------------------------
     async def embeddings_watermark(self) -> tuple[str | None, int]:

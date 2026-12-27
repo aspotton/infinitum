@@ -22,6 +22,7 @@ import infinitum.retrieval as retrieval
 from infinitum.app import create_app
 from infinitum.config import AppConfig
 from infinitum.database import Database
+from infinitum.models import RequestContext
 
 _OLD_CAP = 5000
 _TIME = datetime(2026, 1, 1, tzinfo=UTC).isoformat()
@@ -151,3 +152,45 @@ async def test_scan_active_memories_flags_only_rows_past_the_cap():
         listed = await db.list_active_memories(limit=3)
         assert len(listed) == 3, "the list form keeps returning a plain list"
         await db.close()
+
+
+async def test_context_affinity_across_the_full_scan_window(tmp_path):
+    path = str(tmp_path / "runtime.db")
+    await _seed(path, 3)
+    db = Database(path)
+    await db.connect()
+    try:
+        # Keep the regression reproducible on hosts with a higher SQLite limit.
+        db._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        await db.executescript("""
+            INSERT INTO events(id, session_id, event_type, user_id, project_id, cwd, created_at)
+            VALUES ('a', 's', 'message', 'u', NULL, '/repo', '2026-01-01'),
+                   ('b', 's', 'message', NULL, 'p', NULL, '2026-01-01');
+            INSERT INTO memory_sources(memory_id, event_id)
+            VALUES ('m00000', 'a'), ('m00001', 'b'), ('m00002', 'a'), ('m00002', 'b');
+        """)
+        ids = [f"other{i}" for i in range(50_000)]
+        ids[0], ids[32_763], ids[-1] = "m00000", "m00001", "m00002"
+        context = RequestContext(user_id="u", project_id="p", cwd="/repo")
+        assert await db.memory_context_affinity(ids, context) == {
+            "m00000": (1.0, 0.0, 1.0),
+            "m00001": (0.0, 1.0, 0.0),
+            "m00002": (1.0, 1.0, 1.0),
+        }
+    finally:
+        await db.close()
+
+
+async def test_search_with_project_context_respects_sqlite_variable_limit(tmp_path):
+    path = str(tmp_path / "runtime.db")
+    await _seed(path, 1_001)
+    app = create_app(_cfg(path, threshold=2_000))
+    with TestClient(app) as client:
+        app.state.runtime.db._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+        response = client.post(
+            "/memory/search",
+            json={"query": "needle", "limit": 8},
+            headers={"X-Infinitum-Project-ID": "p"},
+        )
+    assert response.status_code == 200, response.text
+    assert "m00000" in [hit["memory"]["id"] for hit in response.json()]
