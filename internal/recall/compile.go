@@ -154,10 +154,17 @@ func (e *Engine) Compile(req CompileRequest) (Compiled, error) {
 	if !cfg.Affinity.Enabled {
 		req.Context = store.Context{}
 	}
+	// One generation read serves both the pin check and the pin stamp: the
+	// block published below is stamped with the corpus version it was
+	// actually computed against, never one re-read after the search, so an
+	// in-flight commit cannot make a stale result look current (PR #69
+	// defect 4). take still validates the stored stamp against the current
+	// generation, so a wrong-generation pin can never serve.
+	gen := e.db.Generation()
 	var ck key
 	if req.Session != nil {
 		ck = key{*req.Session, req.Context.User, req.Context.Project}
-		if block, ok := e.sessions.take(e.db.Generation(), ck, out.Available); ok {
+		if block, ok := e.sessions.take(gen, ck, out.Available); ok {
 			out.Block = block
 			out.Trace.Mode = "session"
 			out.Messages = inject(req.Messages, block.Text, c)
@@ -177,7 +184,7 @@ func (e *Engine) Compile(req CompileRequest) (Compiled, error) {
 		return out, err
 	}
 	if req.Session != nil {
-		e.sessions.put(e.db.Generation(), ck, out.Block)
+		e.sessions.put(gen, ck, out.Block)
 	}
 	out.Messages = inject(req.Messages, out.Text, c)
 	return out, nil
