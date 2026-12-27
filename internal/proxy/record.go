@@ -86,6 +86,8 @@ func (t *turn) recordStart(body object, messages []recall.Message, session *stri
 	if err := t.db.RecordRequest(t.r.Context(), req, received, user, links); err != nil {
 		return t.recordingError(err)
 	}
+	t.recordedEvents.Add(2)
+	t.recordedLinks.Add(uint64(len(links)))
 	t.recorded.Add(1)
 	return nil
 }
@@ -99,7 +101,11 @@ func (t *turn) appendRecords(events []store.NewEvent) error {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.r.Context()), 5*time.Second)
 	defer cancel()
-	return t.recordingError(t.db.AppendEvents(ctx, t.id, events...))
+	if err := t.db.AppendEvents(ctx, t.id, events...); err != nil {
+		return t.recordingError(err)
+	}
+	t.recordedEvents.Add(uint64(len(events)))
+	return nil
 }
 
 func (t *turn) recordAnswer(text string, meta fields, events []store.NewEvent) error {

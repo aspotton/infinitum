@@ -43,6 +43,7 @@ type Server struct {
 	chatSequence, probeSequence                atomic.Uint64
 	eventSequence, sessionSequence             atomic.Uint64
 	recorded, answers, recordFailures          atomic.Uint64
+	recordedEvents, recordedLinks              atomic.Uint64
 	testIDs                                    bool
 	active                                     atomic.Int64
 	completed, scans, fallbacks, embedFailures atomic.Uint64
@@ -179,6 +180,8 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		if s.db.Recording() {
 			h["recorded_requests"] = s.recorded.Load()
 			h["recorded_assistant_events"] = s.answers.Load()
+			h["recorded_events"] = s.recordedEvents.Load()
+			h["recorded_injections"] = s.recordedLinks.Load()
 			h["recording_failures"] = s.recordFailures.Load()
 		}
 	}
