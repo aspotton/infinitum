@@ -175,6 +175,8 @@ BAND = 8
 # use (parity.compare.SCORE_TOLERANCE): 1e-6. Stored values stay exact, and a
 # rank reversal still fails because rank is never rounded.
 TOLERANT = {("request_memories", "score"): 6}
+# The scripted embeddings endpoint's fixed output width.
+DIM = len(db_diff._vector("dim"))
 
 
 class Status(Exception):
@@ -463,8 +465,12 @@ def copy(source: Path, target: Path) -> None:
         src.backup(dst)
 
 
-def seed(path: Path) -> None:
-    """Create the warm store with the Python runtime, exactly as record.py does."""
+def seed(path: Path, embed: bool = True) -> None:
+    """Create the warm store with the Python runtime, exactly as record.py does.
+
+    ``embed=False`` leaves the store without a single vector: the cache phase
+    uses that shape to watch the zero-to-first-vector dimension transition.
+    """
 
     async def write():
         db = Database(str(path))
@@ -480,7 +486,9 @@ def seed(path: Path) -> None:
                 # both lanes start from identical rows and Go never needs the
                 # heal itself (out of this milestone; only created memories are
                 # embedded).
-                await db.set_embedding(key, MODEL, np.array(db_diff._vector(text), dtype=np.float32))
+                if embed:
+                    await db.set_embedding(key, MODEL,
+                                           np.array(db_diff._vector(text), dtype=np.float32))
         finally:
             await db.close()
 
@@ -786,19 +794,40 @@ def proposal(content: str, topic: str, hint: str = "new", **fields) -> dict:
 
 
 def chat(port: int, prompt: str, *, fixture=None, stream=False, parent=None, learning=None,
-         memory=None, model=LEARN_CHAT):
+         memory=None, model=LEARN_CHAT, session=None, debug=False):
     """One scripted chat, with every request dial the matrix needs exposed."""
     body = {"model": model, "stream": stream, "messages": [{"role": "user", "content": prompt}]}
     if fixture:
         body["fixture"] = fixture
-    sent = {}
+    sent = dict(CONTEXT) if session or debug else {}
+    if session:
+        sent["X-Infinitum-Session-ID"] = session
     if parent:
         sent[parent] = "parent-session"
     if learning:
         sent["X-Infinitum-Learning"] = learning
     if memory:
         sent["X-Infinitum-Memory"] = memory
-    return post(port, prompt, body=body, headers=sent)
+    return post(port, prompt, body=body, headers=sent, debug=debug)
+
+
+def search_raw(port: int, query: str, *, limit=10) -> tuple[list, dict]:
+    """One direct store search through Go, returning its hits and debug trace."""
+    reply = httpx.post(f"http://{HOST}:{port}/memory/search",
+                       json={"query": query, "limit": limit},
+                       headers={**CONTEXT, "X-Infinitum-Debug": "true"}, timeout=25)
+    require(reply.status_code == 200, f"memory search {query[:30]!r}: HTTP {reply.status_code}")
+    return reply.json(), trace(reply)
+
+
+def search(port: int, query: str, *, limit=10) -> list:
+    """The hits of one direct store search through the running Go runtime."""
+    return search_raw(port, query, limit=limit)[0]
+
+
+def trace(reply) -> dict:
+    """The debug header surface of one chat or search response."""
+    return {key: value for key, value in reply.headers.items() if key.startswith("x-infinitum-")}
 
 
 def view(port: int, control: Control) -> dict:
@@ -1181,6 +1210,8 @@ def _retry_recovery(binary: Path, tmp: Path) -> None:
         _settled(port, control, before, {"enqueued": 1, "published": 1, "learn_failures": 1,
                                          "learn_retries": 1, "learn_calls": 2}, "exhausted retries")
         control.faults.clear()
+        control.fault(payload=answer(candidate(
+            "Juniper staging keeps flowing after a streak of failures.", "juniper-flow")))
         before = view(port, control)
         reply = chat(port, "Valid work must still flow after an exhausted retry.")
         require(reply.status_code == 200, "work after exhausted retries")
@@ -1199,8 +1230,406 @@ def _retry_recovery(binary: Path, tmp: Path) -> None:
           f" reason ({failed[3]!r}), and valid work still flows afterwards")
 
 
+def drain(seen) -> None:
+    """Empty the loopback's seen queue without claiming anything from it."""
+    while True:
+        try:
+            seen.get_nowait()
+        except Exception:
+            return
+
+
+def _storage_faults(binary: Path, tmp: Path) -> None:
+    """Embedding outages, forced write failures, refused stores, interrupted work."""
+    _embedding_outage(binary, tmp)
+    _ghost_provenance(binary, tmp)
+    _incompatible_store(binary, tmp)
+    _interrupted_work(binary, tmp)
+
+
+def _embedding_outage(binary: Path, tmp: Path) -> None:
+    """An embedding endpoint that stays down degrades creates, never blocks them."""
+    database = fresh(tmp, "embed-outage")
+    control = Control()
+    control.embed_fail = True
+    lost = "Juniper staging survives a full availability-zone outage."
+    fixed = "Juniper staging failover runs on the atlas-09 machine."
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        control.fault(payload=answer(candidate(lost, "juniper-ha")))
+        before = view(port, control)
+        reply = chat(port, "Please note: Juniper staging survives an availability zone outage.")
+        require(reply.status_code == 200, f"embedding outage chat: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1, "created": 1,
+                                         "embedding_degraded": 1, "learn_calls": 1},
+                 "create during an embedding outage")
+        require(any(hit["memory"]["content"] == lost for hit in search(port, lost)),
+                "the degraded memory is not retrievable lexically")
+        control.embed_fail = False
+        control.fault(payload=answer(candidate(fixed, "juniper-fail")))
+        before = view(port, control)
+        reply = chat(port, "Please note: Juniper staging failover runs on atlas-09.")
+        require(reply.status_code == 200, f"post-outage chat: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1, "created": 1,
+                                         "learn_calls": 1}, "create after the outage cleared")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        vectors = dict(db.execute(
+            "SELECT m.content, e.dim FROM memories m LEFT JOIN memory_embeddings e"
+            " ON e.memory_id=m.id WHERE m.id NOT LIKE 'seed-%'"))
+        rows = db.execute("SELECT count(*) FROM memories WHERE content IN (?,?)",
+                          (lost, fixed)).fetchone()[0]
+    require(vectors.get(lost) is None and vectors.get(fixed) == DIM,
+            f"outage did not leave exactly one vectorless and one vectorized memory: {vectors}")
+    require(rows == 2, f"an embedding retry recreated the memory: {rows} rows")
+    print("PASS an embedding outage leaves a usable lexical memory plus a degradation counter,"
+          " and recovery embeds the next create normally")
+
+
+# A crafted learn job whose source events do not exist: meta-row ownership is
+# the whole point, so Go must consume this row through the same eligibility
+# join and then have its commit transaction roll back entirely on the
+# foreign-key violation a missing evidence row causes.
+GHOST = ("ghost-job", "ghost-session", "The Juniper staging evidence for this job is gone.",
+         "Noted anyway.", ["evt-missing0000000000000000000000a",
+                           "evt-missing0000000000000000000000b"])
+
+
+def _ghost_provenance(binary: Path, tmp: Path) -> None:
+    """A forced database write failure ends terminal and writes nothing at all."""
+    database = fresh(tmp, "ghost-evidence")
+    job, session, user_text, assistant_text, sources = GHOST
+    payload = {"model": LEARN_CHAT, "session_id": session, "user_text": user_text,
+               "assistant_text": assistant_text, "tool_results": "",
+               "source_event_ids": sources, "request_context": {}}
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO jobs VALUES(?,'learn_interaction','pending',?,?,'',0,NULL,NULL)",
+                   (job, json.dumps(payload), CLOCK.isoformat()))
+        db.execute("INSERT INTO meta(key,value) VALUES('go_learn_eligible|' || ?, '1')", (job,))
+    control = Control()
+    control.fault(payload=answer(candidate(
+        "A write-set over missing evidence rows must never persist.", "juniper-ghost")))
+    with recorder(binary, tmp, database, control, learning={"max_attempts": 1}) as (port, _seen):
+        # The row is claimable at startup, so this stint asserts absolute
+        # counters from a fresh process rather than a delta: the worker may
+        # settle it before any first status read. Created counts here because
+        # the learner accepted the candidate; the commit then failed, which is
+        # the half of the boundary that must have written nothing.
+        wait_for("the ghost learn ending terminal without a write",
+                 lambda: view(port, control),
+                 lambda seen: seen["learn_calls"] == 1 and seen["learn_failures"] == 1)
+        stats = status(port)["jobs"]
+        require(stats["store_errors"] == 1 and stats["queue"]["pending_eligible_learn_interaction"]
+                == 0, f"ghost terminal shape: {stats}")
+        control.fault(payload=answer(candidate(
+            "Juniper staging flows after a rolled-back commit.", "juniper-later")))
+        before = view(port, control)
+        reply = chat(port, "A later valid chat must still learn.")
+        require(reply.status_code == 200, f"work after a failed commit: HTTP {reply.status_code}")
+        # _settled's process-wide store_errors assertion cannot apply to a stint
+        # that deliberately broke one commit: pin the movement and the queue.
+        wait_for("valid work after a rolled-back commit",
+                 lambda: delta(before, view(port, control)),
+                 lambda seen: seen == {"enqueued": 1, "published": 1, "done": 1, "created": 1,
+                                       "learn_calls": 1})
+        queue = status(port)["jobs"]["queue"]
+        require(queue["staged"] == 0 and queue["preparing"] == 0
+                and queue["pending_eligible_learn_interaction"] == 0, f"ghost stint queue: {queue}")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        ghost = db.execute("SELECT status, last_error, attempts FROM jobs WHERE id=?", (job,)) \
+            .fetchone()
+        residue = db.execute("SELECT count(*) FROM memories WHERE topic='juniper-ghost'").fetchone()[0]
+        orphans = db.execute("SELECT count(*) FROM memory_sources WHERE memory_id NOT IN"
+                             " (SELECT id FROM memories)").fetchone()[0]
+    require(ghost == ("failed", "learning commit failed", 1), f"ghost job terminal state: {ghost}")
+    require(residue == orphans == 0, "the rolled-back write set left memories or orphan links behind")
+    print("PASS a forced commit failure over missing evidence rows rolls back entirely, ends the"
+          " job failed with a fixed reason, and later valid work still flows")
+
+
+def _incompatible_store(binary: Path, tmp: Path) -> None:
+    """A record-db the creation write set cannot use is refused before serving."""
+    database = tmp / "incompatible.db"
+    seed(database)
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        db.execute("DROP TABLE memory_embeddings")
+        db.commit()
+    _refused(binary, tmp, database, (LEARN, "--record-db", str(database), "--job-workers", "1"),
+             "incompatible learning schema")
+    print("PASS a store missing a validated learning table is refused, not silently degraded")
+
+
+def _interrupted_work(binary: Path, tmp: Path) -> None:
+    """Shutdown while the learner is on the model: requeued, learned exactly once."""
+    database = fresh(tmp, "interrupted")
+    control = Control()
+    event = control.hold_learner()
+    with recorder(binary, tmp, database, control, learning={"timeout_seconds": 30}) as (port, _seen):
+        before = view(port, control)
+        reply = post(port, SCENARIO.turns[1].user, headers=headers(SCENARIO.turns[1], 2))
+        require(reply.status_code == 200, f"interrupted chat: HTTP {reply.status_code}")
+        # The claim is proven live: the call reached the endpoint and blocked,
+        # so the row is running while SIGTERM lands. Nothing may be terminal.
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "learn_calls": 1},
+                 "interrupted claim")
+    event.set()  # free the parked loopback thread; the process is already gone
+    control = Control()
+    errors: list[str] = []
+    stop = threading.Event()
+
+    def hammer():
+        while not stop.is_set():
+            try:
+                search(port, "Juniper staging")
+            except Exception as fault:
+                errors.append(repr(fault))
+            time.sleep(0.01)
+
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        require(status(port)["jobs"]["learn_recovered"] == 1, "startup did not requeue the claim")
+        with ThreadPoolExecutor(max_workers=2) as pump:
+            for _ in range(2):
+                pump.submit(hammer)
+            wait_done(port, "requeued learn", done=1, created=1)
+            stop.set()
+        require(not errors, f"reads tripped while the requeued learn committed: {errors[:3]}")
+        require(control.calls["learn"] == 1, "the requeued learn made the model more than one call")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        created = db.execute("SELECT count(*) FROM memories WHERE id NOT LIKE 'seed-%'").fetchone()[0]
+        counts = dict(db.execute("SELECT observation_count, count(*) FROM memories GROUP BY 1"))
+        status_row = db.execute("SELECT status FROM jobs WHERE id LIKE '%interaction'"
+                                " AND status NOT IN ('done')").fetchall()
+    require(created == 1 and counts == {1: created + len(SEEDS)},
+            f"an interrupted learn did not converge exactly once: {created} memories, {counts}")
+    require(not status_row, f"the requeued job left a non-terminal row behind: {status_row}")
+    print("PASS shutdown mid-model-call requeues the learn at startup and it converges exactly once")
+
+
+def _concurrency(binary: Path, tmp: Path) -> None:
+    """Duplicate convergence, and four workers committing while readers hammer."""
+    database = fresh(tmp, "workers")
+    control = Control()
+    twin = candidate("Juniper staging backups run nightly at 02:10 UTC.", "juniper-twin")
+    with recorder(binary, tmp, database, control, workers=4) as (port, _seen):
+        for round_, want in (
+            (1, {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1}),
+            (2, {"enqueued": 1, "published": 1, "done": 1, "duplicate": 1, "learn_calls": 1}),
+        ):
+            control.faults.clear()
+            control.fault(payload=answer(twin))
+            before = view(port, control)
+            reply = chat(port, f"Please note for round {round_}: Juniper staging backups run"
+                              " nightly at 02:10 UTC.")
+            require(reply.status_code == 200, f"twin round {round_}: HTTP {reply.status_code}")
+            _settled(port, control, before, want, f"twin round {round_}")
+        failures: list[str] = []
+        stop = threading.Event()
+
+        def hammer():
+            while not stop.is_set():
+                try:
+                    search(port, "Juniper staging")
+                    status(port)
+                except Exception as fault:
+                    failures.append(repr(fault))
+                time.sleep(0.01)
+
+        race = {"enqueued": 3, "published": 3, "done": 3, "created": 3, "learn_calls": 3}
+        before = view(port, control)
+        with ThreadPoolExecutor(max_workers=4) as pump:
+            for _ in range(4):
+                pump.submit(hammer)
+            for index in (2, 4, 6):
+                turn = SCENARIO.turns[index - 1]
+                reply = post(port, turn.user, headers=headers(turn, index))
+                require(reply.status_code == 200, f"race turn {index}: HTTP {reply.status_code}")
+            wait_for("four competing workers settling the race",
+                     lambda: delta(before, view(port, control)),
+                     lambda seen: seen == race)
+            stop.set()
+        require(not failures, f"concurrent reads broke while workers committed: {failures[:3]}")
+        stats = status(port)["jobs"]
+        require(not stats["store_errors"] and not stats["learning"]["lost_claims"],
+                f"the race cost claims or storage: {stats}")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        created, ones = db.execute(
+            "SELECT count(*), sum(observation_count=1) FROM memories WHERE id NOT LIKE 'seed-%'"
+        ).fetchone()
+        twins = db.execute("SELECT count(*) FROM memories WHERE content LIKE '%02:10 UTC%'") \
+            .fetchone()[0]
+        observations = db.execute(
+            "SELECT count(*) FROM memory_observations WHERE memory_id NOT LIKE 'seed-%'").fetchone()[0]
+    require(created == ones == observations == 4 and twins == 1,
+            f"workers diverged: {created} memories, {ones} at count 1, {observations} observations,"
+            f" {twins} twins")
+    print("PASS competing workers converge: the twin is created once across two jobs, four racing"
+          " creates all land, and readers never tripped over a commit")
+
+
 def caches(binary: Path, tmp: Path) -> None:
     """Immediate recall through every retrieval surface, and the negative controls."""
+    _surfaces(binary, tmp)
+    _pinning(binary, tmp)
+    _zero_to_first_vector(binary, tmp)
+    _teeth(binary, tmp)
+
+
+def _surfaces(binary: Path, tmp: Path) -> None:
+    """The full-scan and FTS-shortlist engines find and rank the same memories."""
+    # Two identical stores rather than one under both configs: --test-ids
+    # restart their request ids with every process, so no phase chats against
+    # a file a previous process already wrote request rows into.
+    control = Control()
+    query = "The reports warehouse uses the cafe Postgres database"
+    probe = "Which database do the reports use?"
+    scanned = fresh(tmp, "surfaces-full")
+    with recorder(binary, tmp, scanned, control) as (port, _seen):
+        # The scan listing arm builds its index once per generation and reuses it.
+        warm, first = search_raw(port, query)
+        require(first["x-infinitum-scan-cache"] == "built",
+                f"the first listing did not build the scan index: {first}")
+        require(warm[0]["memory"]["id"] == "seed-warehouse",
+                f"the seeded store missed its own row: {[h['memory']['id'] for h in warm[:3]]}")
+        require(warm[0]["lexical_score"] > 0 and warm[0]["semantic_score"] > 0,
+                f"a seeded vector scored without both arms: {warm[0]}")
+        require(search_raw(port, query)[1]["x-infinitum-scan-cache"] == "hit",
+                "the scan index was rebuilt instead of reused")
+        reply = chat(port, probe, session="surfaces-full", learning="off", debug=True)
+        require(trace(reply)["x-infinitum-retrieval"] == "full",
+                f"this store left full-scan mode: {trace(reply)}")
+    shortlist = fresh(tmp, "surfaces-short")
+    with recorder(binary, tmp, shortlist, control, shortlist=True) as (port, _seen):
+        # Threshold 1 pushes a multi-memory store onto the shortlist arm.
+        reply = chat(port, probe, session="surfaces-short", learning="off", debug=True)
+        require(trace(reply)["x-infinitum-retrieval"] == "candidates",
+                f"the shortlist threshold never engaged: {trace(reply)}")
+        second = search(port, query)
+        require(second[0]["memory"]["id"] == "seed-warehouse",
+                "the shortlist arm ranked the seed differently")
+        require(status(port)["full_scans"] == 0, "the shortlist lane still fell back to a scan")
+    print("PASS full-scan and FTS-shortlist retrieval agree on identical stores, and the scan"
+          " index is built once and reused")
+
+
+def _pinning(binary: Path, tmp: Path) -> None:
+    """Pins serve a warm session, survive a no-write learn and die on a real commit."""
+    database = fresh(tmp, "pinning")
+    control = Control()
+    fact = SCENARIO.turns[1].memories[0].content
+    probe = "Which database do the reports use?"
+    with recorder(binary, tmp, database, control) as (port, seen):
+        first = chat(port, probe, session="pin-a", learning="off", debug=True)
+        require(trace(first)["x-infinitum-retrieval"] != "session",
+                f"a brand-new session hit a pin: {trace(first)}")
+        second = chat(port, probe, session="pin-a", learning="off", debug=True)
+        require(trace(second)["x-infinitum-retrieval"] == "session",
+                f"a repeated session never pinned: {trace(second)}")
+        control.fault(payload=db_diff._envelope('{"notes":"nothing durable"}'))
+        before = view(port, control)
+        chat(port, "Nothing durable is said here.", session="pin-a")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                         "learn_calls": 1}, "no-write learn")
+        held = chat(port, probe, session="pin-a", learning="off", debug=True)
+        require(trace(held)["x-infinitum-retrieval"] == "session",
+                f"a learn that wrote nothing evicted a warm pin: {trace(held)}")
+
+        before = view(port, control)
+        chat(port, SCENARIO.turns[1].user, session="pin-b")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1, "created": 1,
+                                         "learn_calls": 1}, "pinned-session commit")
+        evicted = chat(port, probe, session="pin-a", learning="off", debug=True)
+        require(trace(evicted)["x-infinitum-retrieval"] != "session",
+                f"a committed memory left a stale pin in service: {trace(evicted)}")
+        # A commit moves the corpus generation, so the next listing must build
+        # afresh; anything else would be pre-write data served after the fact.
+        require(trace(evicted).get("x-infinitum-scan-cache", "built") == "built",
+                f"a stale scan index survived the commit: {trace(evicted)}")
+        repinned = chat(port, probe, session="pin-a", learning="off", debug=True)
+        require(trace(repinned)["x-infinitum-retrieval"] == "session",
+                f"the invalidated session never re-pinned: {trace(repinned)}")
+
+        require(fact in {hit["memory"]["content"] for hit in search(port, fact)},
+                "a fresh search missed the just-committed fact")
+        drain(seen)
+        reply = chat(port, "How is the staging service deployed?", session="pin-c",
+                     learning="off", debug=True)
+        require(int(reply.headers["x-infinitum-memories-injected"]) >= 1,
+                f"a fresh session injected nothing new: {trace(reply)}")
+        require(fact in json.dumps(only_chat(seen), ensure_ascii=False),
+                "the fresh session's outbound body lacked the committed fact")
+    print("PASS session pins hold across no-write learns, a commit invalidates them at once, and"
+          " a brand-new session sees the fact immediately in search and injection")
+
+
+def _zero_to_first_vector(binary: Path, tmp: Path) -> None:
+    """A store with no vectors at all gains its first one without a restart."""
+    database = tmp / "zero-vector.db"
+    seed(database, embed=False)
+    control = Control()
+    content = "Juniper staging's first vector lands on the atlas-11 machine."
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        warm = search(port, SEEDS[1][3])
+        hit = next(hit for hit in warm if hit["memory"]["id"] == SEEDS[1][0])
+        require(hit["lexical_score"] > 0 and hit["semantic_score"] == 0,
+                f"a vectorless store scored semantically: {hit}")
+        control.fault(payload=answer(candidate(content, "juniper-first")))
+        before = view(port, control)
+        reply = chat(port, "Please note: the first Juniper staging vector lands on atlas-11.")
+        require(reply.status_code == 200, f"zero-vector chat: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1, "created": 1,
+                                         "learn_calls": 1}, "zero-to-first create")
+        after = search(port, content)
+        require(any(hit["memory"]["content"] == content and hit["semantic_score"] > 0
+                    for hit in after),
+                "the first committed vector never reached the semantic arm")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        vectors = db.execute("SELECT count(*), max(dim) FROM memory_embeddings").fetchone()
+    require(vectors == (1, DIM), f"the store's first vector has the wrong shape: {vectors}")
+    print(f"PASS zero-to-first vector: a semantic-less store stays lexically usable and the"
+          f" committed {DIM}-dim vector loads into ranking without a restart")
+
+
+# One memory planted directly into a fresh seeded store: the negative control
+# runs the same one-process stint twice against byte-identical rows except one
+# deliberately mutated content value, so no --test-ids history carries over.
+TEETH = ("teeth-mem", "The Juniper staging teeth probe lives in this planted memory.",
+         "juniper-teeth")
+
+
+def _planted(tmp: Path, name: str, *, mutated=False) -> Path:
+    database = tmp / name
+    seed(database)
+    content = TEETH[1] + (" [seeded]" if mutated else "")
+    stamp = str(CLOCK)  # exactly the text form Python's own column adapter writes
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO memories(id,memory_type,topic,content,status,importance,"
+                   "confidence,observation_count,created_at,updated_at,metadata_json)"
+                   " VALUES(?,'fact',?,?,'active',0.8,0.9,1,?,?,'{}')",
+                   (TEETH[0], TEETH[2], content, stamp, stamp))
+        db.execute("INSERT INTO memories_fts(memory_id,content,topic) VALUES(?,?,?)",
+                   (TEETH[0], content, TEETH[2]))
+    return database
+
+
+def _recalled(binary: Path, tmp: Path, database: Path) -> bool:
+    """Whether a fresh session on this store sees the planted fact text, twice over."""
+    control = Control()
+    try:
+        with recorder(binary, tmp, database, control, learn=False) as (port, seen):
+            found = any(hit["memory"]["content"] == TEETH[1] for hit in search(port, TEETH[1]))
+            chat(port, "How is the Juniper staging service deployed?", session="teeth-probe",
+                 learning="off", debug=True)
+            return found and TEETH[1] in json.dumps(only_chat(seen), ensure_ascii=False)
+    except AssertionError:
+        return False
+
+
+def _teeth(binary: Path, tmp: Path) -> None:
+    """The negative controls: a mutated row must break the probes the phase just ran."""
+    require(_recalled(binary, tmp, _planted(tmp, "teeth-clean.db")),
+            "the immediate-recall probe passes vacuously on the clean store")
+    require(not _recalled(binary, tmp, _planted(tmp, "teeth-mutated.db", mutated=True)),
+            "a seeded row mismatch passed the cache and injection probe")
+    print("PASS negative controls: a deliberately mutated row breaks search and injection"
+          " visibility, exactly as a stale cache state would")
 
 
 def run(binary: Path, tmp: Path) -> None:
