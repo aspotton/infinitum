@@ -256,10 +256,11 @@ class Scripted(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler naming
+    def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path.endswith("/embeddings"):
-            payload = {"data": [{"index": 0, "object": "embedding", "embedding": _vector(str(body.get("input", "")))}]}
+            vector = _vector(str(body.get("input", "")))
+            payload = {"data": [{"index": 0, "object": "embedding", "embedding": vector}]}
         else:
             payload = _chat_body(self.server.scenario, body)
         data = json.dumps(payload, ensure_ascii=False).encode()
@@ -312,7 +313,10 @@ def _listed(prompt: str) -> list[tuple[str, str]]:
 def _extraction_content(scenario: Scenario, prompt: str, turn: Turn | None) -> str:
     entries = []
     for spec in (turn.memories if turn else []):
-        target = next((mid for mid, content in _listed(prompt) if spec.target in content), None) if spec.target else None
+        listed = _listed(prompt)
+        target = next(
+            (mid for mid, content in listed if spec.target in content), None
+        ) if spec.target else None
         entries.append(
             {
                 "memory_type": spec.memory_type,
@@ -386,10 +390,17 @@ class Checkpoint:
         return self.tables.get(table, {})
 
 
-def drain(db_path: Path, timeout: float = 60.0) -> None:
-    """Wait for full job quiescence; the snapshot must not race the learner."""
+def drain(db_path: Path, timeout: float = 60.0, quiet_rounds: int = 4, interval: float = 0.1) -> None:
+    """Wait for full job quiescence; the snapshot must not race the learner.
+
+    Quiescence is asserted, not assumed: the table must stay terminal for
+    several consecutive polls, so a worker tick that enqueues a follow-up job
+    a moment after the queue empties still lands inside this turn's snapshot
+    instead of leaking between the two lanes at an arbitrary offset.
+    """
     deadline = time.monotonic() + timeout
-    while True:
+    quiet = 0
+    while quiet < quiet_rounds:
         with contextlib.closing(sqlite3.connect(db_path, timeout=10)) as conn:
             conn.execute("PRAGMA query_only=ON")
             failed = conn.execute(
@@ -401,11 +412,10 @@ def drain(db_path: Path, timeout: float = 60.0) -> None:
         if failed:
             row = failed[0]
             raise RuntimeError(f"learning job failed during drain: {row[1]} ({row[2]})")
-        if not open_jobs:
-            return
+        quiet = quiet + 1 if not open_jobs else 0
         if time.monotonic() >= deadline:
             raise RuntimeError(f"jobs never quiesced before snapshot: {open_jobs[:4]}")
-        time.sleep(0.02)
+        time.sleep(interval)
 
 
 def dump(db_path: Path) -> Checkpoint:
