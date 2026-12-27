@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// Only these three INSERTs are supported. Never replace an existing request,
+// Never replace an existing request,
 // event or link, even on a deterministic replay with colliding identifiers.
 const insertRequest = `INSERT INTO requests(id, session_id, user_id, project_id, cwd, query, model, created_at)
 VALUES (?, ?, NULLIF(?,''), NULLIF(?,''), NULLIF(?,''), ?, ?, ?)`
@@ -68,15 +68,15 @@ type NewEvent struct {
 // RecordRequest commits the original messages, user turn and exact ordered
 // selection together. No transaction is held across an upstream request.
 func (s *Snapshot) RecordRequest(ctx context.Context, r Request, received, user NewEvent, links []Injection) error {
-	return s.record(ctx, r.ID, &r, []NewEvent{received, user}, links)
+	return s.record(ctx, r.ID, &r, []NewEvent{received, user}, links, nil)
 }
 
 // AppendEvents inherits provenance from the original request, including NULLs.
 func (s *Snapshot) AppendEvents(ctx context.Context, requestID string, events ...NewEvent) error {
-	return s.record(ctx, requestID, nil, events, nil)
+	return s.record(ctx, requestID, nil, events, nil, nil)
 }
 
-func (s *Snapshot) record(ctx context.Context, id string, req *Request, events []NewEvent, links []Injection) error {
+func (s *Snapshot) record(ctx context.Context, id string, req *Request, events []NewEvent, links []Injection, job *InteractionJob) error {
 	if !s.recording {
 		return errors.New("read-only snapshot")
 	}
@@ -119,6 +119,11 @@ func (s *Snapshot) record(ctx context.Context, id string, req *Request, events [
 	}
 	for i, link := range links {
 		if _, err = tx.ExecContext(ctx, insertInjection, id, link.ID, i+1, link.Score, link.Tokens); err != nil {
+			return err
+		}
+	}
+	if job != nil {
+		if err := job.stage(ctx, tx, id, events); err != nil {
 			return err
 		}
 	}
