@@ -176,10 +176,22 @@ func (s *Snapshot) Shortlist(terms []string, norm string, limit int, cached *Sca
 
 func placeholders(n int) string { return strings.TrimSuffix(strings.Repeat("?,", n), ",") }
 
+// scanLimit is the single ceiling for one full reference scan, so a pathological
+// store cannot turn one request into an unbounded read. It sits an order of
+// magnitude above the scale fixtures, where a whole-corpus scan still measures
+// tens of milliseconds warm; a store beyond it is truncation territory and says
+// so instead of silently dropping rows. The Python runtime keeps the same
+// ceiling in database.ACTIVE_SCAN_LIMIT.
+const scanLimit = 50000
+
 // Candidates takes nil for the capped reference scan. An empty non-nil
-// shortlist must not accidentally turn into a full table read.
-func (s *Snapshot) Candidates(ids []string, evidence bool) ([]Candidate, error) {
+// shortlist must not accidentally turn into a full table read. The boolean
+// reports whether the scan left active rows unread: one probe row past scanLimit
+// is fetched and dropped, so completeness needs no second query and the
+// trace signal and the scan-cache reuse gate cannot disagree.
+func (s *Snapshot) Candidates(ids []string, evidence bool) ([]Candidate, bool, error) {
 	var result []Candidate
+	truncated := false
 	read := func(where string, args ...any) error {
 		rows, err := s.db.Query(memorySelect+"WHERE status='active' "+where, args...)
 		if err != nil {
@@ -196,8 +208,11 @@ func (s *Snapshot) Candidates(ids []string, evidence bool) ([]Candidate, error) 
 		return rows.Err()
 	}
 	if ids == nil {
-		if err := read("ORDER BY updated_at DESC,id DESC LIMIT 5000"); err != nil {
-			return nil, err
+		if err := read("ORDER BY updated_at DESC,id DESC LIMIT ?", scanLimit+1); err != nil {
+			return nil, false, err
+		}
+		if len(result) > scanLimit {
+			result, truncated = result[:scanLimit], true
 		}
 	} else {
 		for batch := range slices.Chunk(ids, 500) {
@@ -206,16 +221,16 @@ func (s *Snapshot) Candidates(ids []string, evidence bool) ([]Candidate, error) 
 				args[i] = id
 			}
 			if err := read("AND id IN ("+placeholders(len(batch))+")", args...); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
 	}
 	for chunk := range slices.Chunk(result, 500) {
 		if err := s.loadSignals(chunk, evidence); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
-	return result, nil
+	return result, truncated, nil
 }
 
 func (s *Snapshot) loadSignals(batch []Candidate, evidence bool) error {

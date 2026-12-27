@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime, timezone
 from typing import Literal
 
 import numpy as np
 
 from .config import AppConfig
-from .database import Database
+from .database import ACTIVE_SCAN_LIMIT, Database
 from .embeddings import EmbeddingClient
 from .models import Memory, RequestContext, ScoredMemory
 from .text import (
@@ -85,6 +86,21 @@ def _is_high_authority(memory: Memory) -> bool:
     return memory.memory_type in {"goal", "decision"} and memory.importance >= 0.85
 
 
+@dataclass
+class ScanTrace:
+    """Per-call retrieval diagnostics a caller can ask for.
+
+    Pass one to ``search`` to learn whether the request read the whole corpus
+    and stopped at ``ACTIVE_SCAN_LIMIT`` — the signal routes/memory.py publishes
+    as the ``X-Infinitum-Scan-Cap-Reached`` debug header, the Python counterpart
+    of the Go trace's ``scan_cap_reached`` field. It lives here rather than on
+    the retriever because one retriever instance serves concurrent requests, so
+    retriever-level state would attribute another request's scan.
+    """
+
+    scan_capped: bool = False
+
+
 class MemoryRetriever:
     def __init__(self, db: Database, embeddings: EmbeddingClient, config: AppConfig):
         self.db = db
@@ -129,8 +145,12 @@ class MemoryRetriever:
         request_context: RequestContext | None = None,
         temporal_view: Literal["all", "current", "as_of"] = "all",
         as_of: str | None = None,
+        trace: ScanTrace | None = None,
     ) -> list[ScoredMemory]:
         """Hybrid-scored search over active memories.
+
+        ``trace`` is optional per-call diagnostics for the caller that has to
+        report truncation (the memory-search route); see ``ScanTrace``.
 
         ``temporal_view`` never enters base_score or the relevance gates. The
         default ``"all"`` applies no temporal handling and is byte-identical
@@ -197,6 +217,7 @@ class MemoryRetriever:
                 temporal_view,
                 as_of_dt if as_of_dt is not None else now,
                 now,
+                trace=trace,
             )
         return await self._candidate_scan(
             query,
@@ -206,6 +227,7 @@ class MemoryRetriever:
             temporal_view,
             as_of_dt if as_of_dt is not None else now,
             now,
+            trace=trace,
         )
 
     async def _candidate_scan(
@@ -217,6 +239,7 @@ class MemoryRetriever:
         temporal_view: Literal["all", "current", "as_of"],
         as_of_dt: datetime,
         now: datetime,
+        trace: ScanTrace | None = None,
     ) -> list[ScoredMemory]:
         """Candidate-union fast path: scores only a provably-complete shortlist.
 
@@ -283,6 +306,7 @@ class MemoryRetriever:
                 temporal_view,
                 as_of_dt,
                 now,
+                trace=trace,
             )
 
         log.debug("retrieval fast path: mode=candidates n=%d", len(union))
@@ -397,6 +421,7 @@ class MemoryRetriever:
         temporal_view: Literal["all", "current", "as_of"],
         as_of_dt: datetime,
         now: datetime,
+        trace: ScanTrace | None = None,
     ) -> list[ScoredMemory]:
         """Full-scan retreat, warned at most once per (reason, watermark)."""
         key = (reason, await self.db.memory_state_watermark())
@@ -409,7 +434,8 @@ class MemoryRetriever:
                 reason,
             )
         return await self._full_scan(
-            query, result_limit, candidate_limit, request_context, temporal_view, as_of_dt, now
+            query, result_limit, candidate_limit, request_context, temporal_view, as_of_dt, now,
+            trace=trace,
         )
 
     async def _full_scan(
@@ -421,6 +447,7 @@ class MemoryRetriever:
         temporal_view: Literal["all", "current", "as_of"],
         as_of_dt: datetime,
         now: datetime,
+        trace: ScanTrace | None = None,
     ) -> list[ScoredMemory]:
         """Full-corpus scan behind search: scores every active memory.
 
@@ -429,9 +456,13 @@ class MemoryRetriever:
         computed by search and passed in. The shared scoring loop itself lives
         in ``_score_memories``.
         """
-        # ponytail: hard 5000-memory scan cap per retrieval pass, silent above it;
-        # upgrade path: progressive/paginated retrieval (docs/ROADMAP.md). See docs/ARCHITECTURE.md.
-        active = await self.db.list_active_memories(limit=5000)
+        # ponytail: scan capped at ACTIVE_SCAN_LIMIT rows per retrieval pass;
+        # above it the scan says so through ``trace`` (and the store's warning)
+        # instead of truncating silently. Upgrade path: progressive/paginated
+        # retrieval (docs/ROADMAP.md). See docs/ARCHITECTURE.md.
+        active, capped = await self.db.scan_active_memories(limit=ACTIVE_SCAN_LIMIT)
+        if trace is not None:
+            trace.scan_capped = capped
         if not active:
             return []
 

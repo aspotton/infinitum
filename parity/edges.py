@@ -261,10 +261,12 @@ async def scale(binary, tmp):
             conn.execute("INSERT INTO memories_fts SELECT id,content,topic FROM memories")
             conn.commit()
         # The first query admits just one short row. The second saturates
-        # the phrase/window arm. m00000 falls beyond the capped full scan.
+        # the phrase/window arm, so its whole-corpus scan is the one that
+        # has to reach m00000: the scan cap no longer drops it at this size.
         batch = [dict(op="search", query="needle"), dict(op="search", query="needle " + "y" * 20)]
-        # Query a rare row again after priming the full-scan cache. At
-        # 5,001 actives the cached window does not contain that row.
+        # Query a rare row again after priming the full-scan cache. The scan
+        # covered every active row, so the cached id index and window filters
+        # must answer exactly what the direct SQL reads did.
         batch.append(batch[0])
         stats, replies = await compare(binary, path, batch, label=f"scale/{size}")
         require(replies[0] == replies[2], "a warm full scan changed the selective result")
@@ -277,7 +279,9 @@ async def scale(binary, tmp):
         if size > 500:
             require(stats["fallback"] == 1, "saturated arm did not fall back")
         if size == 5001:
-            require(stats["cap"] == 1 and not replies[1]["hits"], "expected reference scan cap")
+            require(
+                not stats["cap"] and replies[1]["hits"], "capped scan still dropped the last row"
+            )
     return totals
 
 

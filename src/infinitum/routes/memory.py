@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from ..models import Memory, MemoryCreateRequest, MemorySearchRequest
 from ..pagination import decode_cursor, encode_cursor
+from ..retrieval import ScanTrace
 from ..runtime import Runtime
 
 router = APIRouter(prefix="/memory", tags=["memory"])
@@ -58,9 +59,11 @@ async def create_memory(request: Request, body: MemoryCreateRequest):
 
 
 @router.post("/search")
-async def search_memory(request: Request, body: MemorySearchRequest):
+async def search_memory(request: Request, body: MemorySearchRequest, response: Response):
     runtime = _runtime(request)
     request_context = runtime.request_context.resolve(request.headers)
+    debug = request.headers.get("x-infinitum-debug", "").strip().lower() in {"on", "true", "1"}
+    trace = ScanTrace() if debug else None
     try:
         results = await runtime.retriever.search(
             body.query,
@@ -68,9 +71,14 @@ async def search_memory(request: Request, body: MemorySearchRequest):
             request_context=request_context,
             temporal_view=body.temporal_view,
             as_of=body.as_of,
+            trace=trace,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    if trace is not None and trace.scan_capped:
+        # Mirrors the Go proxy, which sets this header only when a whole-corpus
+        # scan stopped at the cap (internal/proxy/service.go debugHeaders).
+        response.headers["X-Infinitum-Scan-Cap-Reached"] = "true"
     return [item.model_dump() for item in results]
 
 

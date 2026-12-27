@@ -73,6 +73,15 @@ _CONSOLIDATION_META_PREFIX = "consolidation:last:"
 # consolidation.py so churn ranking matches the run-time churn floor.
 _CONSOLIDATION_EPOCH = "0001-01-01T00:00:00+00:00"
 
+# Ceiling for one full active-memory scan. Single home for the cap: the
+# retriever's whole-corpus path passes it explicitly and every other caller
+# takes it as the list_active_memories default. An order of magnitude above the
+# parity scale fixtures, where a complete scan still costs tens of milliseconds
+# warm (see parity/scan_bench.py), so hitting it means a store is genuinely past
+# what a per-request scan should read. Mirrored by scanLimit in
+# internal/store/search.go so both runtimes truncate at the same row.
+ACTIVE_SCAN_LIMIT = 50000
+
 
 def _encode_event_content(text: str) -> bytes:
     """Codec convention shared by add_event and the batch migrator (no drift)."""
@@ -812,15 +821,32 @@ class Database:
         )
         return await self._rows_to_memories(rows)
 
-    async def list_active_memories(self, limit: int = 5000) -> list[Memory]:
-        result = await self.list_memories(limit=limit, status="active")
+    async def list_active_memories(self, limit: int = ACTIVE_SCAN_LIMIT) -> list[Memory]:
+        result, _ = await self.scan_active_memories(limit=limit)
+        return result
+
+    async def scan_active_memories(
+        self, limit: int = ACTIVE_SCAN_LIMIT
+    ) -> tuple[list[Memory], bool]:
+        """Active-memory scan plus a truncated flag: did rows exist past the cap?
+
+        One probe row beyond ``limit`` is fetched and dropped, so completeness
+        costs no second count query and the caller never infers truncation from a
+        row count an exactly-full store also produces. The warning keeps the
+        looser "scan filled the limit" condition — an exactly-full scan is worth
+        logging too — while the flag stays the strict "rows left unread"
+        statement the retrieval trace and the Go runtime report.
+        """
+        rows = await self.list_memories(limit=limit + 1, status="active")
+        truncated = len(rows) > limit
+        result = rows[:limit]
         if len(result) == limit:
             log.warning(
                 "active memory scan hit limit=%d; results are truncated past the cap"
                 " - see N2 candidate retrieval",
                 limit,
             )
-        return result
+        return result, truncated
 
     async def list_active_topic_memories(self, topic: str, limit: int = 100) -> list[Memory]:
         return await self.list_memories(limit=limit, status="active", topic=topic)
