@@ -102,7 +102,7 @@ def request(port, route, body=None, headers=None):
 
 
 @contextmanager
-def service(command, tmp, snapshot=None):
+def service(command, tmp, snapshot=None, *, serve_args=()):
     with ThreadingHTTPServer((HOST, 0), Scripted) as mock:
         mock.seen = Queue()
         with socket.socket() as sock:
@@ -126,7 +126,7 @@ def service(command, tmp, snapshot=None):
         thread = threading.Thread(target=mock.serve_forever, daemon=True)
         thread.start()
         try:
-            argv = [*command, "serve", "--config", str(cfg)]
+            argv = [*command, "serve", "--config", str(cfg), *serve_args]
             if snapshot:
                 argv.extend(["--listen", f"{HOST}:{port}", "--snapshot", str(snapshot)])
             with subprocess.Popen(argv, env=env) as child:

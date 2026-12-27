@@ -7,6 +7,7 @@ runs is pinned in the harness process, so the runtimes stay untouched:
 
     python -m parity.db_diff              # both self-test gates
     python -m parity.db_diff --keep       # same, keeping the temp lanes
+    python -m parity.db_diff --binary build/infinitum  # also check Go chat IDs
 
 Gate one: two identical reruns produce an EMPTY decoded row diff.
 Gate two: one seeded single-row mutation on one side is reported as the FIRST
@@ -57,6 +58,7 @@ import lzma
 import re
 import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -67,12 +69,15 @@ from pathlib import Path
 from tempfile import mkdtemp
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
+
 from infinitum import database, learning, models, retrieval
 from infinitum.app import create_app
 from infinitum.config import AppConfig
 from infinitum.routes import openai as openai_route
 
+from .http_contract import CHAT, service
 from .reference import verify
 
 HOST = "127.0.0.1"
@@ -126,6 +131,11 @@ ID_COLUMNS: dict[str, tuple[str, ...]] = {
     "jobs": ("id",),
 }
 MINTED_ID = re.compile(r"(?:evt|mem|obs|job|req|ses|chatcmpl)_(\d{4})_(\d{5})")
+
+# Original Go --test-ids recordings used a zero-based, 32-digit hex counter.
+# Only recognize small counters on actual request rows, never arbitrary UUIDs.
+OLD_GO_REQUEST = re.compile(r"req_0{24}([0-9a-f]{8})")
+
 
 # The scenario: three ordinary turns (create, reinforce, explicit supersede)
 # plus one oversized turn that forces lzma-compressed event content, so the
@@ -537,9 +547,13 @@ def _id_map(conn) -> dict[str, str]:
                 if not isinstance(value, str) or value in mapping:
                     continue
                 match = MINTED_ID.fullmatch(value)
-                mapping[value] = (
-                    f"{value.rsplit('_', 2)[0]}#{match[1]}#{match[2]}" if match else value
-                )
+                if match:
+                    mapping[value] = f"{value.rsplit('_', 2)[0]}#{match[1]}#{match[2]}"
+                elif (table, column) == ("requests", "id") and (
+                    counter := OLD_GO_REQUEST.fullmatch(value)
+                ):
+                    turn = int(counter[1], 16) + 1
+                    mapping[value] = f"req#{turn:04d}#{turn:05d}"
     return mapping
 
 
@@ -747,7 +761,36 @@ def seed_mutation(db_path: Path) -> None:
 LANES = {"python": run_python_lane}
 
 
-def selftest(keep: bool = False) -> int:
+def check_go_request_ids(binary: Path, root: Path, db_path: Path) -> None:
+    """Compare actual Go response headers with the Python lane's written IDs."""
+    backup = root / "go.db"
+    subprocess.run(
+        [binary, "snapshot", "--source", db_path, "--out", backup], check=True, timeout=15
+    )
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        requests = conn.execute("SELECT id, query FROM requests ORDER BY rowid").fetchall()
+    if len(requests) != len(SCENARIO.turns):
+        raise RuntimeError("expected one recorded Python request per turn")
+    flags = ("--now", CLOCK.isoformat(), "--test-ids")
+    with service([binary], root, backup, serve_args=flags) as (port, _), httpx.Client(
+        base_url=f"http://{HOST}:{port}", timeout=15, trust_env=False
+    ) as client:
+        for expected, query in requests:
+            # A retrieval probe between turns must never shift the chat IDs.
+            client.post("/memory/search", json={"query": "reports"}).raise_for_status()
+            body = {
+                "model": "diff-chat",
+                "fixture": "default",
+                "messages": [{"role": "user", "content": query}],
+            }
+            reply = client.post(CHAT, json=body).raise_for_status()
+            actual = reply.headers.get("x-infinitum-request-id")
+            if actual != expected:
+                raise RuntimeError(f"chat request ID mismatch: Python {expected}, Go {actual}")
+    print(f"PASS {len(requests)} pinned Go chat IDs match Python request rows")
+
+
+def selftest(keep: bool = False, binary: Path | None = None) -> int:
     # The same checkout guard the other parity lanes use: the runtime whose
     # modules get frozen here must be this pinned reference, not some other
     # editable install that happens to sort first on sys.path.
@@ -766,6 +809,9 @@ def selftest(keep: bool = False) -> int:
             print(f"FAIL identical reruns diverged ({len(diffs)} rows):\n  " + "\n  ".join(map(str, diffs[:5])))
             return 1
         print(f"PASS identical reruns: {len(left)} checkpoints, {compared} rows compared, empty decoded row diff")
+
+        if binary is not None:
+            check_go_request_ids(binary.resolve(), root, root / "left" / "lane.db")
 
         seeded = run_python_lane(SCENARIO, root / "seeded", mutate=seed_mutation)
         diffs = diff(left, seeded)
@@ -786,8 +832,9 @@ def selftest(keep: bool = False) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--keep", action="store_true", help="keep the disposable lane databases for inspection")
+    parser.add_argument("--binary", type=Path, help="also compare pinned Go chat request IDs")
     args = parser.parse_args()
-    return selftest(keep=args.keep)
+    return selftest(keep=args.keep, binary=args.binary)
 
 
 if __name__ == "__main__":

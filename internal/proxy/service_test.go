@@ -343,6 +343,22 @@ func TestPinnedServeMintsStableRequestIDs(t *testing.T) {
 	}
 }
 
+func TestPinnedChatIDsIgnoreProbes(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	upstream := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, answer)
+	}
+	s := setupWith(t, upstream, nil, now, true)
+	for _, want := range []string{"req_0001_00001", "req_0002_00002"} {
+		send(s, "/memory/search", `{"query":"reports"}`, nil)
+		w := send(s, chatPath, prompt, nil)
+		if w.Code != 200 || w.Header().Get("X-Infinitum-Request-Id") != want {
+			t.Fatal(w.Code, w.Header(), w.Body)
+		}
+	}
+}
+
 func TestScanCacheDebug(t *testing.T) {
 	s := setup(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") }, nil)
 	for _, tc := range []struct{ term, cache string }{{"reports", "built"}, {"database", "hit"}, {"reports", "hit"}} {

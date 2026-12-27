@@ -88,3 +88,21 @@ async def test_diff_detects_dropped_empty_table_and_missing_checkpoint(lane):
     (change,) = db_diff.diff([original], [db_diff.dump(path)])
     assert (change.table, change.column) == ("topic_updates", "<table>")
     assert db_diff.diff([original], [])[0].table == "<checkpoint>"
+
+
+async def test_diff_aligns_recorded_go_request_counters_and_keeps_wrong_links_visible(lane):
+    db, path = lane
+    python_id = "req_0001_00001"
+    old_go_id = "req_" + "0" * 32
+    await db.execute(
+        "INSERT INTO requests(id, session_id, created_at) VALUES (?, 's', '2026-01-01')",
+        (python_id,),
+    )
+    await db.execute("UPDATE events SET request_id=?", (python_id,))
+    original = db_diff.dump(path)
+    await db.execute("UPDATE requests SET id=?", (old_go_id,))
+    await db.execute("UPDATE events SET request_id=?", (old_go_id,))
+    assert db_diff.diff([original], [db_diff.dump(path)]) == []
+    await db.execute("UPDATE events SET request_id=? WHERE id=?", ("req_" + "a" * 32, SHORT))
+    (change,) = db_diff.diff([original], [db_diff.dump(path)])
+    assert (change.table, change.column) == ("events", "request_id")

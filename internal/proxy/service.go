@@ -40,7 +40,7 @@ type Server struct {
 	timings                                    bool
 	tokenizer, version                         string
 	fixed                                      *time.Time
-	sequence                                   atomic.Uint64
+	chatSequence, probeSequence                atomic.Uint64
 	testIDs                                    bool
 	active                                     atomic.Int64
 	completed, scans, fallbacks, embedFailures atomic.Uint64
@@ -57,11 +57,12 @@ func validate(base string, seconds float64) error {
 	return nil
 }
 
-// New builds the read-only proxy. A non-zero now pins every minted id and
-// timestamp to that instant (serve --now); testIDs additionally replaces the
-// random request-id source with a per-process counter and requires the same
-// pinning, so both runtimes can be diffed over one deterministic clock.
+// New builds the read-only proxy. A non-zero now pins the retrieval clock
+// and response timestamps. Deterministic IDs require a pinned clock.
 func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timings bool, now time.Time, testIDs bool) (*Server, error) {
+	if testIDs && now.IsZero() {
+		return nil, errors.New("test IDs require a non-zero frozen clock")
+	}
 	if err := validate(cfg.Upstream.BaseURL, cfg.Upstream.Timeout); err != nil {
 		return nil, fmt.Errorf("upstream: %w", err)
 	}
@@ -240,7 +241,7 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 	user, derived := resolve(r.Header, s.cfg.Affinity)
 	t := &turn{
 		Server: s, r: r, identity: user, derived: derived,
-		id: s.mintID(), startTime: time.Now(),
+		id: s.mintID(r.URL.Path), startTime: time.Now(),
 		embedState: "unused", debug: strings.EqualFold(r.Header.Get("X-Infinitum-Debug"), "true"),
 	}
 	t.engine = s.base.ForRequest(r.Context(), t.embed, func(tr recall.Trace, elapsed time.Duration) {
@@ -261,14 +262,17 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 
 func randKey() (key [16]byte) { rand.Read(key[:]); return }
 
-// mintID keeps the random request-id shape by default. Under --test-ids it
-// counts from zero in the same 32-hex-digit field, so two runs of one scripted
-// scenario mint byte-identical ids for the database diff to align.
-func (s *Server) mintID() string {
+// In parity runs each scripted chat is one turn with one request, matching
+// parity.db_diff._Determinism. Search and model probes cannot advance a turn.
+func (s *Server) mintID(path string) string {
 	if !s.testIDs {
 		return fmt.Sprintf("req_%x", randKey())
 	}
-	return fmt.Sprintf("req_%032x", s.sequence.Add(1)-1)
+	if path == "/v1/chat/completions" {
+		turn := s.chatSequence.Add(1)
+		return fmt.Sprintf("req_%04d_%05d", turn, turn)
+	}
+	return fmt.Sprintf("req_%032x", s.probeSequence.Add(1)-1)
 }
 
 // stamp is the process clock for comparable artifacts: the frozen --now instant

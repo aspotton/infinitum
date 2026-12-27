@@ -29,6 +29,9 @@ func TestServeTestIDsRequiresNow(t *testing.T) {
 			t.Fatal("accepted --test-ids without --now", err)
 		}
 	}
+	if err := serve(t.Context(), []string{"--snapshot", "unused.db", "--test-ids", "--now", "0001-01-01T00:00:00Z"}, io.Discard); err == nil || !strings.Contains(err.Error(), "zero time") {
+		t.Fatal("accepted the unpinned clock sentinel", err)
+	}
 	if err := serve(t.Context(), []string{"--snapshot", "unused.db", "--now", "not-a-time"}, io.Discard); err == nil {
 		t.Fatal("accepted an unparseable --now")
 	}
