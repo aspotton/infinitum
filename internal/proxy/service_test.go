@@ -463,7 +463,7 @@ func TestEmbeddingCoverageRefreshAfterCommit(t *testing.T) {
 	vector[0] = 1
 	writes := []store.MemoryRow{{Type: "fact", Topic: "deploy", Content: "Juniper staging deploys with Podman Quadlet.",
 		Meta: `{}`, Importance: .5, Confidence: .7, Sources: []string{"s1"}, Vector: vector, VectorModel: "fixture"}}
-	if err := q.CommitLearn(ctx, claim, writes, time.Now()); err != nil {
+	if _, _, err := q.CommitLearn(ctx, claim, writes, 0, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if got := coverage(); len(got) != 2 || got["2"] != 1 || got["1024"] != 1 {

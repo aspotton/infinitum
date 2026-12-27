@@ -19,6 +19,8 @@ type learnQueue struct {
 	learnClaims        []*store.Claim
 	commits            int
 	commitAt           time.Time
+	commitRows         int
+	commitSkips        int
 	dones              int
 	failReason         string
 	failRetry          time.Time
@@ -37,12 +39,15 @@ func (q *learnQueue) ClaimLearn(context.Context, time.Time, time.Duration, func(
 	return c, nil
 }
 
-func (q *learnQueue) CommitLearn(_ context.Context, _ *store.Claim, _ []store.MemoryRow, at time.Time) error {
+func (q *learnQueue) CommitLearn(_ context.Context, _ *store.Claim, rows []store.MemoryRow, _ uint64, _ store.CommitGuard, at time.Time) (int, int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.commits++
 	q.commitAt = at
-	return q.commitErr
+	if q.commitErr != nil {
+		return 0, 0, q.commitErr
+	}
+	return len(rows), q.commitSkips, nil
 }
 
 func (q *learnQueue) LearnDone(context.Context, *store.Claim) error {
@@ -63,7 +68,7 @@ func (q *learnQueue) CountEligible(context.Context) (int, error) { return q.elig
 
 func (q *learnQueue) Counts(context.Context) (store.JobCounts, error) { return store.JobCounts{}, nil }
 
-func learnPool(q *learnQueue, fn func(context.Context, string) ([]store.MemoryRow, error)) *Pool {
+func learnPool(q *learnQueue, fn func(context.Context, string) (learn.Result, error)) *Pool {
 	cfg := config.Defaults().Learning
 	cfg.SkipBusy = false
 	p := &Pool{queue: q, cfg: cfg, workers: 1, now: time.Now, start: time.Now(),
@@ -77,7 +82,7 @@ func TestLearnPhaseScheduling(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		claim      *store.Claim
-		fn         func(context.Context, string) ([]store.MemoryRow, error)
+		fn         func(context.Context, string) (learn.Result, error)
 		commitErr  error
 		doneErr    error
 		wantWrites int
@@ -86,26 +91,30 @@ func TestLearnPhaseScheduling(t *testing.T) {
 		wantRetry  bool
 	}{
 		{name: "writes commit", claim: &store.Claim{ID: "j", Attempts: 1},
-			fn: func(context.Context, string) ([]store.MemoryRow, error) {
-				return []store.MemoryRow{{Topic: "t"}}, nil
+			fn: func(context.Context, string) (learn.Result, error) {
+				return learn.Result{Writes: []store.MemoryRow{{Topic: "t"}}}, nil
 			}, wantWrites: 1},
 		{name: "empty ends done", claim: &store.Claim{ID: "j", Attempts: 1},
-			fn: func(context.Context, string) ([]store.MemoryRow, error) { return nil, nil }, wantDones: 1},
+			fn: func(context.Context, string) (learn.Result, error) { return learn.Result{}, nil }, wantDones: 1},
 		{name: "retryable transport", claim: &store.Claim{ID: "j", Attempts: 1},
-			fn:         func(context.Context, string) ([]store.MemoryRow, error) { return nil, errors.New("http 502") },
+			fn:         func(context.Context, string) (learn.Result, error) { return learn.Result{}, errors.New("http 502") },
 			wantReason: "learning failed", wantRetry: true},
 		{name: "config refusal is terminal", claim: &store.Claim{ID: "j", Attempts: 1},
-			fn: func(context.Context, string) ([]store.MemoryRow, error) {
-				return nil, errors.Join(learn.ErrConfig, errors.New("HTTP 400"))
+			fn: func(context.Context, string) (learn.Result, error) {
+				return learn.Result{}, errors.Join(learn.ErrConfig, errors.New("HTTP 400"))
 			}, wantReason: "learning model rejected request configuration"},
+		{name: "provenance failure is terminal", claim: &store.Claim{ID: "j", Attempts: 1},
+			fn: func(context.Context, string) (learn.Result, error) {
+				return learn.Result{}, errors.Join(learn.ErrProvenance, errors.New("internal detail"))
+			}, wantReason: "learn payload provenance failed"},
 		{name: "ceiling", claim: &store.Claim{ID: "j", Attempts: 6},
 			wantReason: "max attempts exceeded"},
 		{name: "lost commit claim", claim: &store.Claim{ID: "j", Attempts: 1}, wantWrites: 1,
-			fn: func(context.Context, string) ([]store.MemoryRow, error) {
-				return []store.MemoryRow{{}}, nil
+			fn: func(context.Context, string) (learn.Result, error) {
+				return learn.Result{Writes: []store.MemoryRow{{}}}, nil
 			}, commitErr: store.ErrLostClaim},
 		{name: "lost done claim", claim: &store.Claim{ID: "j", Attempts: 1}, wantDones: 1,
-			fn: func(context.Context, string) ([]store.MemoryRow, error) { return nil, nil }, doneErr: store.ErrLostClaim},
+			fn: func(context.Context, string) (learn.Result, error) { return learn.Result{}, nil }, doneErr: store.ErrLostClaim},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q := &learnQueue{commitErr: tc.commitErr, doneErr: tc.doneErr}
@@ -115,7 +124,7 @@ func TestLearnPhaseScheduling(t *testing.T) {
 				t.Fatal(q.commits, q.dones)
 			}
 			switch tc.name {
-			case "retryable transport", "config refusal is terminal", "ceiling":
+			case "retryable transport", "config refusal is terminal", "provenance failure is terminal", "ceiling":
 				if q.failReason != tc.wantReason {
 					t.Fatal(q.failReason)
 				}
@@ -141,8 +150,8 @@ func TestLearnPhaseScheduling(t *testing.T) {
 func TestCommitStampFollowsThePinnedArtifactClock(t *testing.T) {
 	frozen := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
 	q := &learnQueue{}
-	p := learnPool(q, func(context.Context, string) ([]store.MemoryRow, error) {
-		return []store.MemoryRow{{Topic: "t"}}, nil
+	p := learnPool(q, func(context.Context, string) (learn.Result, error) {
+		return learn.Result{Writes: []store.MemoryRow{{Topic: "t"}}}, nil
 	})
 	p.fixed = &frozen
 	start := p.start
@@ -155,8 +164,8 @@ func TestCommitStampFollowsThePinnedArtifactClock(t *testing.T) {
 		t.Fatal("committed memory timestamps drifted from the pinned instant", q.commitAt)
 	}
 	q = &learnQueue{}
-	p = learnPool(q, func(context.Context, string) ([]store.MemoryRow, error) {
-		return []store.MemoryRow{{Topic: "t"}}, nil
+	p = learnPool(q, func(context.Context, string) (learn.Result, error) {
+		return learn.Result{Writes: []store.MemoryRow{{Topic: "t"}}}, nil
 	})
 	p.processLearn(t.Context(), &store.Claim{ID: "j", Attempts: 1})
 	if !q.commitAt.After(frozen) {
@@ -166,7 +175,7 @@ func TestCommitStampFollowsThePinnedArtifactClock(t *testing.T) {
 
 func TestLearnStatusSeparatesEligible(t *testing.T) {
 	q := &learnQueue{eligible: 3}
-	p := learnPool(q, func(context.Context, string) ([]store.MemoryRow, error) { return nil, nil })
+	p := learnPool(q, func(context.Context, string) (learn.Result, error) { return learn.Result{}, nil })
 	p.learner = nil
 	stats, err := p.Status(t.Context())
 	if err != nil {

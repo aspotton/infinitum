@@ -120,7 +120,7 @@ func (c *coherence) enroll(t *testing.T, jobID string) *store.Claim {
 
 func (c *coherence) commit(t *testing.T, row store.MemoryRow) {
 	t.Helper()
-	if err := c.queue.CommitLearn(t.Context(), c.enroll(t, "job-"+row.Topic), []store.MemoryRow{row}, c.now); err != nil {
+	if _, _, err := c.queue.CommitLearn(t.Context(), c.enroll(t, "job-"+row.Topic), []store.MemoryRow{row}, 0, nil, c.now); err != nil {
 		t.Fatal(err)
 	}
 }

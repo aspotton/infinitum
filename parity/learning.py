@@ -1129,6 +1129,7 @@ def _model_faults(binary: Path, tmp: Path) -> None:
 # Fixed terminal reasons Go may store; none of them can carry user content.
 REASONS = {"max attempts exceeded", "learning failed", "learning timed out",
            "learning commit failed", "learning model rejected request configuration",
+           "learn payload provenance failed",
            "interaction preparation failed", "job publication failed", ""}
 
 
@@ -1286,15 +1287,16 @@ def _embedding_outage(binary: Path, tmp: Path) -> None:
 
 # A crafted learn job whose source events do not exist: meta-row ownership is
 # the whole point, so Go must consume this row through the same eligibility
-# join and then have its commit transaction roll back entirely on the
-# foreign-key violation a missing evidence row causes.
+# join and then reject it fail-closed with zero outbound calls, because a
+# durable payload from a copied store is untrusted data and its evidence
+# must hold up against the recorded events before anything is asked or written.
 GHOST = ("ghost-job", "ghost-session", "The Juniper staging evidence for this job is gone.",
          "Noted anyway.", ["evt-missing0000000000000000000000a",
                            "evt-missing0000000000000000000000b"])
 
 
 def _ghost_provenance(binary: Path, tmp: Path) -> None:
-    """A forced database write failure ends terminal and writes nothing at all."""
+    """A crafted malformed payload is rejected before any call and writes nothing."""
     database = fresh(tmp, "ghost-evidence")
     job, session, user_text, assistant_text, sources = GHOST
     payload = {"model": LEARN_CHAT, "session_id": session, "user_text": user_text,
@@ -1305,27 +1307,25 @@ def _ghost_provenance(binary: Path, tmp: Path) -> None:
                    (job, json.dumps(payload), CLOCK.isoformat()))
         db.execute("INSERT INTO meta(key,value) VALUES('go_learn_eligible|' || ?, '1')", (job,))
     control = Control()
-    control.fault(payload=answer(candidate(
-        "A write-set over missing evidence rows must never persist.", "juniper-ghost")))
     with recorder(binary, tmp, database, control, learning={"max_attempts": 1}) as (port, _seen):
         # The row is claimable at startup, so this stint asserts absolute
         # counters from a fresh process rather than a delta: the worker may
-        # settle it before any first status read. Created counts here because
-        # the learner accepted the candidate; the commit then failed, which is
-        # the half of the boundary that must have written nothing.
+        # settle it before any first status read. Provenance is validated
+        # before any outbound call, so the extraction endpoint must never be
+        # reached, and a rejected payload writes nothing anywhere.
         wait_for("the ghost learn ending terminal without a write",
                  lambda: view(port, control),
-                 lambda seen: seen["learn_calls"] == 1 and seen["learn_failures"] == 1)
+                 lambda seen: seen["learn_calls"] == 0 and seen["learn_failures"] == 1)
         stats = status(port)["jobs"]
-        require(stats["store_errors"] == 1 and stats["queue"]["pending_eligible_learn_interaction"]
+        require(not stats["store_errors"] and stats["queue"]["pending_eligible_learn_interaction"]
                 == 0, f"ghost terminal shape: {stats}")
         control.fault(payload=answer(candidate(
             "Juniper staging flows after a rolled-back commit.", "juniper-later")))
         before = view(port, control)
         reply = chat(port, "A later valid chat must still learn.")
         require(reply.status_code == 200, f"work after a failed commit: HTTP {reply.status_code}")
-        # _settled's process-wide store_errors assertion cannot apply to a stint
-        # that deliberately broke one commit: pin the movement and the queue.
+        # Pin the movement and the queue exactly as elsewhere: a rejected
+        # payload cost no storage error and no claim.
         wait_for("valid work after a rolled-back commit",
                  lambda: delta(before, view(port, control)),
                  lambda seen: seen == {"enqueued": 1, "published": 1, "done": 1, "created": 1,
@@ -1339,10 +1339,11 @@ def _ghost_provenance(binary: Path, tmp: Path) -> None:
         residue = db.execute("SELECT count(*) FROM memories WHERE topic='juniper-ghost'").fetchone()[0]
         orphans = db.execute("SELECT count(*) FROM memory_sources WHERE memory_id NOT IN"
                              " (SELECT id FROM memories)").fetchone()[0]
-    require(ghost == ("failed", "learning commit failed", 1), f"ghost job terminal state: {ghost}")
-    require(residue == orphans == 0, "the rolled-back write set left memories or orphan links behind")
-    print("PASS a forced commit failure over missing evidence rows rolls back entirely, ends the"
-          " job failed with a fixed reason, and later valid work still flows")
+    require(ghost == ("failed", "learn payload provenance failed", 1),
+            f"ghost job terminal state: {ghost}")
+    require(residue == orphans == 0, "the rejected payload left memories or orphan links behind")
+    print("PASS a crafted learn payload over missing evidence rows is rejected before any"
+          " outbound call, ends the job failed with a fixed reason, and later valid work still flows")
 
 
 def _incompatible_store(binary: Path, tmp: Path) -> None:

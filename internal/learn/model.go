@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -108,23 +109,26 @@ func (l *Learner) learningTimeout() time.Duration {
 	return time.Duration(l.cfg.Learning.Timeout * float64(time.Second))
 }
 
+// MaxEmbeddingResponse bounds one embeddings response body on every path.
+const MaxEmbeddingResponse = maxEmbeddingResponse
+
 // embed mirrors EmbeddingClient.embed: disabled or blank input never calls
-// the endpoint; any failure degrades to no vector rather than an error, so
-// learning stays available without embeddings.
-// embed mirrors EmbeddingClient.embed: disabled or blank input never calls
-// the endpoint; any failure — including a non-finite result, which the
-// reference stores but the learning write-set must reject — degrades to an
-// empty vector so search proceeds without semantics and the row stays
-// lexical. Empty, never nil, so engine.Search sees a completed call.
-func (l *Learner) embed(text string) []float32 {
-	if !l.cfg.Embeddings.Enabled || strings.TrimSpace(text) == "" {
+// the endpoint; any failure — including a non-finite or malformed result,
+// which the reference stores but the learning write-set must reject —
+// degrades to an empty vector so search proceeds without semantics and the
+// row stays lexical. Empty, never nil, so engine.Search sees a completed
+// call. The deadline is a child of the caller's context, so worker shutdown
+// or cancellation interrupts a held embeddings response instead of waiting
+// out the configured timeout (PR #69 defect 5).
+func (l *Learner) embed(ctx context.Context, text string) []float32 {
+	if !l.cfg.Embeddings.Enabled || strings.TrimSpace(text) == "" || ctx.Err() != nil {
 		return []float32{}
 	}
 	if l.cfg.Embeddings.MaxInput > 0 {
 		text = clipRunes(text, l.cfg.Embeddings.MaxInput)
 	}
 	body, _ := json.Marshal(map[string]any{"model": l.cfg.Embeddings.Model, "input": text})
-	ctx, cancel := context.WithTimeout(context.Background(),
+	ctx, cancel := context.WithTimeout(ctx,
 		time.Duration(l.cfg.Embeddings.Timeout*float64(time.Second)))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
@@ -144,19 +148,47 @@ func (l *Learner) embed(text string) []float32 {
 	if resp.StatusCode/100 != 2 {
 		return []float32{}
 	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEmbeddingResponse+1))
+	if err != nil || len(raw) > maxEmbeddingResponse {
+		return []float32{}
+	}
+	vector, err := DecodeEmbedding(raw)
+	if err != nil {
+		return []float32{}
+	}
+	return vector
+}
+
+// DecodeEmbedding reads data[0].embedding from raw JSON before any float
+// conversion (PR #69 defect 6): every component must be a strictly finite
+// JSON number. Decoding straight into []float32 would silently turn a null
+// element into 0.0, and the response is untrusted data. Shared by the
+// learning and foreground embedding paths so neither can accept a malformed
+// vector.
+func DecodeEmbedding(raw []byte) ([]float32, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
 	var out struct {
 		Data []struct {
-			Embedding []float32 `json:"embedding"`
+			Embedding []any `json:"embedding"`
 		} `json:"data"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, maxEmbeddingResponse)).Decode(&out) != nil ||
-		len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
-		return []float32{}
+	if decoder.Decode(&out) != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+		return nil, errors.New("embedding response has no vector")
 	}
-	if !allFinite(out.Data[0].Embedding) {
-		return []float32{}
+	vector := make([]float32, 0, len(out.Data[0].Embedding))
+	for _, item := range out.Data[0].Embedding {
+		number, ok := item.(json.Number)
+		if !ok {
+			return nil, errors.New("embedding component is not a number")
+		}
+		value, err := number.Float64()
+		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, errors.New("embedding component is not finite")
+		}
+		vector = append(vector, float32(value))
 	}
-	return out.Data[0].Embedding
+	return vector, nil
 }
 
 func clipRunes(text string, limit int) string {
@@ -216,29 +248,27 @@ func extractAssistant(body *chatResponse) (string, map[string]json.RawMessage) {
 	return text, meta
 }
 
-// responseDiagnostics reproduces learning.py::_response_diagnostics for
-// log lines: finish reason shape only, never message content.
+// responseDiagnostics classifies a failed extraction response for the
+// empty-answer warning line. Unlike Python _response_diagnostics
+// (learning.py:859-889, which prints returned tool names) this is an
+// intentional Go-stricter divergence: the response is untrusted data, so
+// the line carries only counts, strictly typed numeric usage and a
+// finish-reason category from a fixed allowlist - never a provider-supplied
+// string of any kind (PR #69 defect 9; the divergence is documented in
+// docs/GO_PORT.md).
 func responseDiagnostics(body *chatResponse) string {
 	if body == nil || len(body.Choices) == 0 {
-		return "finish_reason=None, tool_calls=0, tool_names=[], reasoning_chars=0, completion_tokens=None"
+		return "finish_reason=None, tool_calls=0, reasoning_chars=0, completion_tokens=None"
 	}
 	choice := body.Choices[0]
-	names := []string{}
-	var calls []struct {
-		Function struct {
-			Name string `json:"name"`
-		} `json:"function"`
-	}
-	var fn struct {
-		Name string `json:"name"`
-	}
-	if json.Unmarshal(choice.Message.ToolCalls, &calls) == nil {
-		for _, call := range calls {
-			names = append(names, clipRunes(call.Function.Name, 80))
+	calls := 0
+	if raw := choice.Message.ToolCalls; len(raw) > 0 && string(raw) != "null" {
+		var list []json.RawMessage
+		if json.Unmarshal(raw, &list) == nil {
+			calls = len(list)
 		}
-	}
-	if json.Unmarshal(choice.Message.FunctionCall, &fn) == nil && fn.Name != "" {
-		names = append(names, clipRunes(fn.Name, 80))
+	} else if raw := choice.Message.FunctionCall; len(raw) > 0 && string(raw) != "null" {
+		calls = 1
 	}
 	reasoning := choice.Message.ReasoningContent
 	if reasoning == nil {
@@ -248,15 +278,35 @@ func responseDiagnostics(body *chatResponse) string {
 	if reasoning != nil {
 		reasoningChars = len(*reasoning)
 	}
-	return fmt.Sprintf("finish_reason=%q, tool_calls=%d, tool_names=%v, reasoning_chars=%d, completion_tokens=%v",
-		choice.FinishReason, len(calls), names, reasoningChars, choiceCompletionTokens(body))
+	return fmt.Sprintf("finish_reason=%s, tool_calls=%d, reasoning_chars=%d, completion_tokens=%s",
+		finishCategory(choice.FinishReason), calls, reasoningChars, completionTokensKind(body))
 }
 
-func choiceCompletionTokens(body *chatResponse) any {
-	if body.Usage.CompletionTokens == nil {
+// finishCategory maps a provider finish reason onto the allowlisted
+// categories; every other value, including unknown or hostile strings,
+// collapses to a constant.
+func finishCategory(reason string) string {
+	switch reason {
+	case "stop", "length", "tool_calls", "content_filter", "function_call":
+		return reason
+	case "":
 		return "None"
+	default:
+		return "other"
 	}
-	return body.Usage.CompletionTokens
+}
+
+// completionTokensKind emits only an integer or a constant: a provider can
+// put arbitrary content in usage fields, and it must never reach a log line.
+func completionTokensKind(body *chatResponse) string {
+	switch value := body.Usage.CompletionTokens.(type) {
+	case nil:
+		return "None"
+	case float64:
+		return strconv.FormatInt(int64(value), 10)
+	default:
+		return "invalid"
+	}
 }
 
 func clone(in map[string]any) map[string]any {

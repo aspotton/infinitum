@@ -423,7 +423,7 @@ func TestCommitLearnWriteSetAndFence(t *testing.T) {
 	// A bad dependent row aborts the entire write-set: the first candidate's
 	// INSERTs and the fenced transition all roll back together (crash side
 	// one of the commit boundary).
-	if err = q.CommitLearn(ctx, c, []MemoryRow{row, row}, eventTime(answer)); err == nil {
+	if _, _, err = q.CommitLearn(ctx, c, []MemoryRow{row, row}, 0, nil, eventTime(answer)); err == nil {
 		t.Fatal("foreign key violation committed")
 	}
 	var rows int
@@ -432,7 +432,7 @@ func TestCommitLearnWriteSetAndFence(t *testing.T) {
 	}
 	row.Sources = []string{"u-chat", "a-chat"}
 	now := eventTime(answer).Add(time.Hour)
-	if err = q.CommitLearn(ctx, c, []MemoryRow{row}, now); err != nil {
+	if _, _, err = q.CommitLearn(ctx, c, []MemoryRow{row}, 0, nil, now); err != nil {
 		t.Fatal(err)
 	}
 	if s.Generation() == 0 {
@@ -511,7 +511,7 @@ func TestCommitLearnWriteSetAndFence(t *testing.T) {
 	if live.ID != "contested" {
 		t.Fatal(live)
 	}
-	if err = q.CommitLearn(ctx, stale, []MemoryRow{row}, eventTime(contestedAnswer).Add(2*time.Hour)); !errors.Is(err, ErrLostClaim) {
+	if _, _, err = q.CommitLearn(ctx, stale, []MemoryRow{row}, 0, nil, eventTime(contestedAnswer).Add(2*time.Hour)); !errors.Is(err, ErrLostClaim) {
 		t.Fatal("stale worker committed", err)
 	}
 	if err = s.db.QueryRow("SELECT count(*) FROM memories WHERE topic='juniper-staging'").Scan(&rows); err != nil || rows != 1 {
@@ -523,7 +523,7 @@ func TestCommitLearnWriteSetAndFence(t *testing.T) {
 	if err = q.LearnFail(ctx, stale, "late", time.Time{}); !errors.Is(err, ErrLostClaim) {
 		t.Fatal("stale fail accepted", err)
 	}
-	if err = q.CommitLearn(ctx, live, []MemoryRow{row}, eventTime(contestedAnswer).Add(11*time.Hour)); err != nil {
+	if _, _, err = q.CommitLearn(ctx, live, []MemoryRow{row}, 0, nil, eventTime(contestedAnswer).Add(11*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -562,6 +562,43 @@ func TestEmptyLearnKeepsTheCorpusGeneration(t *testing.T) {
 	}
 }
 
+// TestLearnStartupRefusedBeforeRecovery is the PR #69 defect 7 regression:
+// learn-new startup must complete every read-only validation before its
+// first recovery mutation. An interrupted preparing row in a store that the
+// learning mode refuses must come back byte-identical in every job column.
+func TestLearnStartupRefusedBeforeRecovery(t *testing.T) {
+	ctx := t.Context()
+	s := learnStore(t, false)
+	if _, err := s.db.Exec(`DROP TABLE memory_embeddings`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO jobs VALUES('interrupted','go_prepare_interaction',
+		'preparing','{}','2026-12-01T09:00:00+00:00','2026-12-01T09:30:00+00:00',3,
+		'2026-12-01T09:30:00+00:00','earlier error')`); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := func() string {
+		var row string
+		if err := s.db.QueryRow(`SELECT quote(status)||'|'||quote(locked_at)||'|'||quote(last_error)||
+			'|'||quote(run_after)||'|'||quote(attempts) FROM jobs WHERE id='interrupted'`).Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	before := fingerprint()
+	if _, _, _, err := s.OpenQueueLearn(ctx); err == nil || !strings.Contains(err.Error(), "learning schema") {
+		t.Fatal("missing memory_embeddings accepted", err)
+	}
+	if got := fingerprint(); got != before {
+		t.Fatalf("refused startup mutated the preparing row:\n before %s\n  after %s", before, got)
+	}
+	// Plain recording mode is unaffected by the reorder and keeps recovering
+	// its own preparing rows.
+	if _, n, err := s.OpenQueue(ctx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}
+
 func TestEmbeddingStorageFormat(t *testing.T) {
 	ctx := t.Context()
 	s := learnStore(t, false)
@@ -590,7 +627,7 @@ func TestEmbeddingStorageFormat(t *testing.T) {
 	}
 	row := MemoryRow{Type: "fact", Topic: "t", Content: "c", Meta: "{}", Importance: .5,
 		Confidence: .7, Sources: []string{"u-chat"}, Vector: vector, VectorModel: "embed-model"}
-	if err = q.CommitLearn(ctx, c, []MemoryRow{row}, eventTime(answer)); err != nil {
+	if _, _, err = q.CommitLearn(ctx, c, []MemoryRow{row}, 0, nil, eventTime(answer)); err != nil {
 		t.Fatal(err)
 	}
 	var (
@@ -633,7 +670,7 @@ func TestEmbeddingStorageFormat(t *testing.T) {
 		return n
 	}
 	before := badID()
-	if err = q.CommitLearn(ctx, c2, []MemoryRow{bad}, eventTime(answer).Add(2*time.Hour)); err == nil {
+	if _, _, err = q.CommitLearn(ctx, c2, []MemoryRow{bad}, 0, nil, eventTime(answer).Add(2*time.Hour)); err == nil {
 		t.Fatal("non-finite vector committed")
 	}
 	if badID() != before {

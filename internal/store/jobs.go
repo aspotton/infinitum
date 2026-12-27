@@ -52,34 +52,69 @@ type Queue struct{ store *Snapshot }
 
 // OpenQueue requires exclusive recorder ownership and an existing Python
 // jobs table. Recover only our own interrupted work, preserving attempt counts.
+// Validation is fully read-only and completes before the recovery mutation:
+// first access under the exclusive lock is what acquires it, and a store that
+// will be refused must never be edited on the way out (PR #69 defect 7).
 func (s *Snapshot) OpenQueue(ctx context.Context) (*Queue, int64, error) {
+	if err := s.checkJobs(ctx); err != nil {
+		return nil, 0, err
+	}
+	q := &Queue{s}
+	n, _, err := q.recoverQueued(ctx, false)
+	return q, n, err
+}
+
+// checkJobs performs every read-only jobs-table validation.
+func (s *Snapshot) checkJobs(ctx context.Context) error {
 	if !s.recording {
-		return nil, 0, errors.New("jobs require a writable recorder")
+		return errors.New("jobs require a writable recorder")
 	}
 	var safe bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND lower(name)='jobs')
         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND lower(tbl_name)='jobs')`).Scan(&safe)
 	if err != nil {
-		return nil, 0, err
+		return err
 	}
 	if !safe {
-		return nil, 0, errors.New("missing jobs table or unexpected jobs triggers")
+		return errors.New("missing jobs table or unexpected jobs triggers")
 	}
 	rows, err := s.db.QueryContext(ctx, "EXPLAIN "+stageSQL, nil, nil, nil, nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("incompatible jobs schema: %w", err)
+		return fmt.Errorf("incompatible jobs schema: %w", err)
 	}
-	if err = rows.Close(); err != nil {
-		return nil, 0, err
+	return rows.Close()
+}
+
+// recoverQueued requeues interrupted preparation rows, and with learn the
+// Go-eligible interrupted learn claims too. The requeues run as one
+// transaction: either every recovery move lands or none does.
+func (q *Queue) recoverQueued(ctx context.Context, learn bool) (int64, int64, error) {
+	tx, err := q.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE jobs SET status='staged',locked_at=NULL,
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE jobs SET status='staged',locked_at=NULL,
         last_error='interrupted mid-flight; requeued after restart'
         WHERE job_type='go_prepare_interaction' AND status='preparing'`)
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
 	n, err := result.RowsAffected()
-	return &Queue{s}, n, err
+	if err != nil {
+		return 0, 0, err
+	}
+	m := int64(0)
+	if learn {
+		result, err := tx.ExecContext(ctx, requeueLearnSQL)
+		if err != nil {
+			return 0, 0, err
+		}
+		if m, err = result.RowsAffected(); err != nil {
+			return 0, 0, err
+		}
+	}
+	return n, m, tx.Commit()
 }
 
 func (q *Queue) AppendAnswer(ctx context.Context, request string, events []NewEvent, job InteractionJob) error {

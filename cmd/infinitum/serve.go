@@ -142,9 +142,8 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 			return err
 		}
 		mode += fmt.Sprintf(", preparing jobs with %d worker(s)", *workers)
-		if *learnNew {
-			mode += ", learning new memories"
-		}
+		// The learning state is stated once, in the suffix below: appending
+		// "learning new memories" here too printed it twice per startup.
 	}
 	srv := &http.Server{Handler: proxyServer, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 90 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
