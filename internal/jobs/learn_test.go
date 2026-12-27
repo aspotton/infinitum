@@ -18,6 +18,7 @@ type learnQueue struct {
 	mu                 sync.Mutex
 	learnClaims        []*store.Claim
 	commits            int
+	commitAt           time.Time
 	dones              int
 	failReason         string
 	failRetry          time.Time
@@ -36,10 +37,11 @@ func (q *learnQueue) ClaimLearn(context.Context, time.Time, time.Duration, func(
 	return c, nil
 }
 
-func (q *learnQueue) CommitLearn(context.Context, *store.Claim, []store.MemoryRow, time.Time) error {
+func (q *learnQueue) CommitLearn(_ context.Context, _ *store.Claim, _ []store.MemoryRow, at time.Time) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.commits++
+	q.commitAt = at
 	return q.commitErr
 }
 
@@ -130,6 +132,35 @@ func TestLearnPhaseScheduling(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A pinned fixture clock must not leak into stored rows: the memory a learn
+// commit writes carries the same frozen instant the events of its own turn
+// carry, while leases and retry deadlines still advance in real time.
+func TestCommitStampFollowsThePinnedArtifactClock(t *testing.T) {
+	frozen := time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC)
+	q := &learnQueue{}
+	p := learnPool(q, func(context.Context, string) ([]store.MemoryRow, error) {
+		return []store.MemoryRow{{Topic: "t"}}, nil
+	})
+	p.fixed = &frozen
+	start := p.start
+	p.now = func() time.Time { return frozen.Add(time.Since(start)) }
+	p.processLearn(t.Context(), &store.Claim{ID: "j", Attempts: 1})
+	if q.commits != 1 {
+		t.Fatal(q.commits)
+	}
+	if !q.commitAt.Equal(frozen) {
+		t.Fatal("committed memory timestamps drifted from the pinned instant", q.commitAt)
+	}
+	q = &learnQueue{}
+	p = learnPool(q, func(context.Context, string) ([]store.MemoryRow, error) {
+		return []store.MemoryRow{{Topic: "t"}}, nil
+	})
+	p.processLearn(t.Context(), &store.Claim{ID: "j", Attempts: 1})
+	if !q.commitAt.After(frozen) {
+		t.Fatal("unpinned runs must keep using the wall clock", q.commitAt)
 	}
 }
 
