@@ -315,7 +315,7 @@ type turn struct {
 	guard                                              bool
 	results                                            []string
 	streamStarted, chatTracked, jobStaged              bool
-	streamWanted, streamIncomplete                     bool
+	streamWanted                                       bool
 }
 
 func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {

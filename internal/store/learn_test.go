@@ -191,7 +191,7 @@ func TestLearnClaimOnlyConsumesEligible(t *testing.T) {
 	}
 	// The unfinished own claim's lease has expired, so a takeover may
 	// re-claim that row; every foreign row stays byte-identical either way.
-	next := claim(now.Add(2*time.Hour))
+	next := claim(now.Add(2 * time.Hour))
 	if next == nil || next.ID != "own" || next.Attempts != 2 {
 		t.Fatal("stale takeover did not find the same eligible row", next)
 	}

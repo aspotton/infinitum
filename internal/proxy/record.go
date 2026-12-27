@@ -139,8 +139,6 @@ func (t *turn) recordAnswer(text string, meta fields, events []store.NewEvent, c
 	}
 	if job != nil {
 		t.jobStaged = true
-	} else if t.preparation != nil && !complete {
-		t.streamIncomplete = true
 	}
 	t.answers.Add(1)
 	return nil

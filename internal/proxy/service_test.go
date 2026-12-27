@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -477,4 +478,63 @@ func marshalField(t *testing.T, value any) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+// TestLearningSkipCounters proves the four pre-enqueue skip reasons are
+// mutually exclusive per chat (Q4): explicit off and sub-session suppression
+// win at record-start, and the terminal outcome names the remaining reason
+// exactly once. All counters are per-process.
+func TestLearningSkipCounters(t *testing.T) {
+	db := fixture(t, true)
+	if _, err := db.ExecForTest(t.Context(), `CREATE TABLE jobs(id TEXT PRIMARY KEY,job_type TEXT NOT NULL,
+		status TEXT NOT NULL,payload_json TEXT,created_at TEXT NOT NULL,run_after TEXT,
+		attempts INTEGER NOT NULL DEFAULT 0,locked_at TEXT,last_error TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	s := setupDatabase(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.Header.Get("X-Script"), "5xx"):
+			w.WriteHeader(503)
+			io.WriteString(w, `{"error":{"message":"upstream unavailable"}}`)
+		case strings.Contains(r.Header.Get("X-Script"), "nocontent"):
+			io.WriteString(w, `{"choices":[{"finish_reason":"length"}]}`)
+		case strings.Contains(r.Header.Get("X-Script"), "stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		default:
+			io.WriteString(w, answer)
+		}
+	}, nil, time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC), true, db)
+	if err := s.StartJobs(t.Context(), 1, false); err != nil {
+		t.Fatal(err)
+	}
+	streamPrompt := `{"model":"test","stream":true,"messages":[{"role":"user","content":"database for reports"}]}`
+	for _, tc := range []struct {
+		name, body string
+		header     map[string]string
+	}{
+		{"off", prompt, map[string]string{"X-Infinitum-Learning": "off"}},
+		{"subsession", prompt, map[string]string{"X-Infinitum-Parent-Session-Id": "parent"}},
+		{"interrupted-stream", streamPrompt, map[string]string{"X-Script": "stream"}},
+		{"failed-upstream", prompt, map[string]string{"X-Script": "5xx"}},
+		{"no-content", prompt, map[string]string{"X-Script": "nocontent"}},
+	} {
+		if w := send(s, chatPath, tc.body, tc.header); w.Code >= 500 && tc.name != "failed-upstream" {
+			t.Fatalf("%s chat: %d", tc.name, w.Code)
+		}
+	}
+	snap := send(s, "/status", "", nil)
+	want := map[string]uint64{
+		"learning_off": 1, "subsession_suppressed": 1,
+		"stream_incomplete": 1, "no_terminal_message": 2,
+	}
+	var status struct {
+		LearningSkips map[string]uint64 `json:"learning_skips"`
+	}
+	if err := json.Unmarshal(snap.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(status.LearningSkips, want) {
+		t.Fatalf("skips %v want %v", status.LearningSkips, want)
+	}
 }
