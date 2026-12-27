@@ -2,12 +2,14 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/learn"
 	"github.com/aspotton/infinitum/internal/store"
 )
 
@@ -19,20 +21,29 @@ type backend interface {
 	Fail(context.Context, *store.Claim, string, time.Time) error
 	AppendAnswer(context.Context, string, []store.NewEvent, store.InteractionJob) error
 	Counts(context.Context) (store.JobCounts, error)
+	ClaimLearn(context.Context, time.Time, time.Duration, func() bool) (*store.Claim, error)
+	CommitLearn(context.Context, *store.Claim, []store.MemoryRow, time.Time) error
+	LearnDone(context.Context, *store.Claim) error
+	LearnFail(context.Context, *store.Claim, string, time.Time) error
+	CountEligible(context.Context) (int, error)
 }
 
 type Pool struct {
 	queue                                             backend
 	cfg                                               config.Learning
+	learner                                           *learn.Learner
 	workers                                           int
 	recovered                                         int64
+	learnRecovered                                    int64
 	staged, published, retries, failures, storeErrors atomic.Uint64
+	learnRetries, learnFailures, learnDone            atomic.Uint64
 
 	busy       func() bool
 	start      time.Time
 	lastFinish atomic.Int64
 	now        func() time.Time
 	handle     func(context.Context, *store.Claim) ([]byte, error)
+	learnFn    func(context.Context, string) ([]store.MemoryRow, error)
 
 	stop context.CancelFunc
 	done chan struct{}
@@ -53,17 +64,30 @@ func validate(cfg config.Learning, workers int) error {
 	return nil
 }
 
-func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers int, fixed *time.Time, busy func() bool) (*Pool, error) {
+func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers int, fixed *time.Time, busy func() bool, learner *learn.Learner) (*Pool, error) {
 	if err := validate(cfg, workers); err != nil {
 		return nil, err
 	}
-	q, recovered, err := db.OpenQueue(ctx)
+	var q *store.Queue
+	var recovered, learnRecovered int64
+	var err error
+	if learner == nil {
+		q, recovered, err = db.OpenQueue(ctx)
+	} else {
+		q, recovered, learnRecovered, err = db.OpenQueueLearn(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
-	p := &Pool{queue: q, cfg: cfg, workers: workers, recovered: recovered,
+	p := &Pool{queue: q, cfg: cfg, learner: learner, workers: workers, recovered: recovered, learnRecovered: learnRecovered,
 		busy: busy, start: time.Now(), now: time.Now,
 		handle: func(ctx context.Context, c *store.Claim) ([]byte, error) { return prepare(ctx, db, c) },
+	}
+	if learner != nil {
+		p.learnFn = func(ctx context.Context, payload string) ([]store.MemoryRow, error) {
+			res, err := learner.Learn(ctx, []byte(payload))
+			return res.Writes, err
+		}
 	}
 	if fixed != nil {
 		// Pinned fixtures still need advancing leases and retry deadlines.
@@ -109,6 +133,7 @@ func (p *Pool) ready() bool {
 }
 
 func (p *Pool) AppendAnswer(ctx context.Context, request string, events []store.NewEvent, j store.InteractionJob) error {
+	j.Learn = p.learner != nil
 	if err := p.queue.AppendAnswer(ctx, request, events, j); err != nil {
 		return err
 	}
@@ -121,12 +146,43 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"workers": p.workers, "queue": counts, "recovered": p.recovered,
+	out := map[string]any{"workers": p.workers, "queue": counts, "recovered": p.recovered,
 		"enqueued": p.staged.Load(), "published": p.published.Load(), "retries": p.retries.Load(),
-		"failures": p.failures.Load(), "store_errors": p.storeErrors.Load()}, nil
+		"failures": p.failures.Load(), "store_errors": p.storeErrors.Load()}
+	if p.learner != nil {
+		// Newly eligible work is reported separately from historical pending
+		// rows so an operator can see what this runtime may consume. Queue
+		// counts are SQL-derived and survive restarts; the outcome counters
+		// are per-process and zero on restart.
+		eligible, err := p.queue.CountEligible(ctx)
+		if err != nil {
+			return nil, err
+		}
+		queue, _ := json.Marshal(counts)
+		var queueMap map[string]any
+		if json.Unmarshal(queue, &queueMap) != nil {
+			return nil, err
+		}
+		queueMap["pending_eligible_learn_interaction"] = eligible
+		out["queue"] = queueMap
+		out["learn_recovered"] = p.learnRecovered
+		c := p.learner.Counters()
+		out["learning"] = map[string]any{
+			"created": c.Created, "empty": c.Empty, "invalid": c.Invalid,
+			"duplicate": c.Duplicate + c.EpisodicSkips, "unsupported": c.Unsupported,
+			"no_model": c.NoModel, "no_assistant": c.NoAssistant, "empty_final": c.EmptyFinal,
+			"embedding_degraded": c.Degraded, "episodic_skips": c.EpisodicSkips,
+			"lost_claims": c.LostClaims, "done": p.learnDone.Load(),
+			"retries": p.learnRetries.Load(), "failures": p.learnFailures.Load(),
+		}
+	}
+	return out, nil
 }
 
 func (p *Pool) loop(polls, work context.Context) {
+	// U4: the claim lease stays learning.timeout_seconds + 60s, matching the
+	// Python worker's derived lease. Takeover safety comes from the fenced
+	// commit transaction, so the lease only bounds takeover latency.
 	lease := seconds(p.cfg.Timeout) + time.Minute
 	for polls.Err() == nil {
 		if p.ready() {
@@ -139,6 +195,18 @@ func (p *Pool) loop(polls, work context.Context) {
 			} else if c != nil {
 				p.process(work, c)
 				continue
+			}
+			if p.learner != nil {
+				c, err = p.queue.ClaimLearn(polls, p.now(), lease, p.ready)
+				if err != nil {
+					if polls.Err() != nil {
+						return
+					}
+					p.storeErrors.Add(1)
+				} else if c != nil {
+					p.processLearn(work, c)
+					continue
+				}
 			}
 		}
 		select {
@@ -198,5 +266,68 @@ func (p *Pool) process(work context.Context, c *store.Claim) {
 		p.failures.Add(1)
 	} else {
 		p.retries.Add(1)
+	}
+}
+
+// processLearn consumes one eligible published job. The learner has already
+// done every model and embedding call outside SQLite; the terminal
+// transition commits atomically with the creation write-set, fenced on this
+// exact claim so a taken-over worker can never double-apply.
+func (p *Pool) processLearn(work context.Context, c *store.Claim) {
+	reason := "max attempts exceeded"
+	terminal := false
+	if c.Attempts > 0 && c.Attempts <= p.cfg.Attempts {
+		ctx, cancel := context.WithTimeout(work, seconds(p.cfg.Timeout))
+		writes, err := p.learnFn(ctx, c.Payload)
+		if errors.Is(err, learn.ErrConfig) {
+			// A refusal naming max_tokens is a config diagnostic, not a
+			// transport failure: retrying the identical request cannot help.
+			reason, terminal = "learning model rejected request configuration", true
+		} else if err == nil && ctx.Err() == nil {
+			if len(writes) > 0 {
+				err = p.queue.CommitLearn(work, c, writes, p.now())
+			} else {
+				err = p.queue.LearnDone(work, c)
+			}
+			if err == nil {
+				p.learnDone.Add(1)
+				cancel()
+				return
+			}
+			if errors.Is(err, store.ErrLostClaim) {
+				if p.learner != nil {
+					p.learner.LostClaim()
+				}
+				cancel()
+				return
+			}
+			p.storeErrors.Add(1)
+			reason = "learning commit failed"
+		} else {
+			if ctx.Err() != nil {
+				reason = "learning timed out"
+			} else {
+				reason = "learning failed"
+			}
+		}
+		cancel()
+	}
+	if work.Err() != nil {
+		return
+	}
+	var retry time.Time
+	if c.Attempts > 0 && !terminal {
+		retry = retryTime(p.now(), c.Attempts, p.cfg.Attempts)
+	}
+	if err := p.queue.LearnFail(work, c, reason, retry); err != nil {
+		if work.Err() == nil && !errors.Is(err, store.ErrLostClaim) {
+			p.storeErrors.Add(1)
+		}
+		return
+	}
+	if retry.IsZero() {
+		p.learnFailures.Add(1)
+	} else {
+		p.learnRetries.Add(1)
 	}
 }

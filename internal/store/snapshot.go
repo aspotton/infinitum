@@ -1,5 +1,9 @@
 // Package store reads Infinitum SQLite databases and optionally appends interactions. It never boots a
-// service, runs migrations, touches memories, claims Python jobs or rebuilds FTS.
+// service or runs migrations. The recording path never touches memories, claims
+// Python jobs or rebuilds FTS. The --learn-new learning phase deliberately
+// narrows those non-goals: it creates memory rows (with their sources, one
+// observation and FTS maintenance) and consumes only Go-enrolled learn
+// interaction jobs, without ever writing schema. See internal/store/learn.go.
 package store
 
 import (
@@ -10,17 +14,29 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"modernc.org/sqlite"
 )
+
+// _pragma DSN values double as SQL text, so reject multi-statement pragmas
+// process-wide before any connection opens. Our DSNs are fixed constants.
+func init() { sqlite.StrictPragmas(true) }
 
 type Snapshot struct {
 	db        *sql.DB
 	FTS       bool
 	recording bool
+	// generation counts successful memory-corpus commits. Corpus caches stamp
+	// it at build time and revalidate lazily (see internal/recall generation
+	// guards); only the learning write path advances it.
+	generation atomic.Uint64
 }
 
 func (s *Snapshot) Close() error { return s.db.Close() }
+
+// Generation is the corpus coherence stamp. It never resets within a process.
+func (s *Snapshot) Generation() uint64 { return s.generation.Load() }
 
 func uri(path string, query string) string {
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query}).String()

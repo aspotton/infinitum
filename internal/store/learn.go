@@ -1,0 +1,369 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Namespaced ownership record. A learn-eligible job is identified only by
+// this meta row, written in the same transaction that stages the reference:
+// after Publish rewrites job_type in place, a Go-enrolled row is schema-
+// identical to a Python legacy pending row. Ownership is never inferred from
+// a timestamp, ID prefix, status or payload shape. Rows are inert after the
+// terminal transition, so a rollback to Python leaves them unused; a store
+// restored from a pre-learn backup simply under-learns (never double-learns).
+const learnEligiblePrefix = "go_learn_eligible|"
+
+const insertEligible = `INSERT INTO meta(key,value) VALUES(?, '1')
+    ON CONFLICT(key) DO UPDATE SET value='1'`
+
+const (
+	insertMemory = `INSERT INTO memories(id,memory_type,topic,content,status,importance,confidence,
+        observation_count,created_at,updated_at,last_accessed_at,superseded_by,metadata_json,
+        valid_from,valid_until,observed_at) VALUES(?,?,?,?,'active',?,?,?,?,?,NULL,NULL,?,?,?,?)`
+	insertMemorySource = "INSERT OR IGNORE INTO memory_sources(memory_id,event_id) VALUES(?,?)"
+	insertObservation  = `INSERT OR IGNORE INTO memory_observations(id,memory_id,observed_at,session_id,
+        evidence_type,evidence_weight,confidence,fingerprint,metadata_json)
+        VALUES(?,?,?,?, 'user_assertion',1.0,?,?,?)`
+	insertObservationSource = "INSERT OR IGNORE INTO memory_observation_sources(observation_id,event_id) VALUES(?,?)"
+	insertEmbedding         = `INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at)
+        VALUES(?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET model=excluded.model,dim=excluded.dim,
+        vector=excluded.vector,updated_at=excluded.updated_at`
+	deleteFTSMemory = "DELETE FROM memories_fts WHERE memory_id=?"
+	insertFTSMemory = "INSERT INTO memories_fts(memory_id,content,topic) VALUES(?,?,?)"
+	selectObserved  = "SELECT MIN(created_at) FROM events WHERE id IN (%s)"
+	setMetaCount    = `INSERT INTO meta(key,value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1`
+
+	// The claim mirrors the Python worker (pending or expired-lease running,
+	// run_after always binds now, the cutoff binds locked_at only) but adds
+	// the eligibility join. Lease U4: timeout+60s keeps takeover latency only;
+	// correctness comes from the fenced commit, where a taken-over worker's
+	// whole transaction rolls back.
+	claimLearnSQL = `UPDATE jobs SET status='running', attempts=attempts+1, locked_at=?
+        WHERE id=(SELECT j.id FROM jobs j WHERE j.job_type='learn_interaction' AND j.run_after<=?
+        AND (j.status='pending' OR (j.status='running' AND j.locked_at<?))
+        AND EXISTS(SELECT 1 FROM meta m WHERE m.key='go_learn_eligible|'||j.id)
+        ORDER BY j.created_at,j.rowid LIMIT 1)
+        RETURNING id, payload_json, attempts, locked_at`
+
+	learnDoneSQL = `UPDATE jobs SET status='done', locked_at=NULL, last_error=NULL
+        WHERE id=? AND job_type='learn_interaction' AND status='running' AND locked_at=?`
+	learnFailRetrySQL = `UPDATE jobs SET status='pending', locked_at=NULL, last_error=?, run_after=?
+        WHERE id=? AND job_type='learn_interaction' AND status='running' AND locked_at=?`
+	learnFailSQL = `UPDATE jobs SET status='failed', locked_at=NULL, last_error=?
+        WHERE id=? AND job_type='learn_interaction' AND status='running' AND locked_at=?`
+	requeueLearnSQL = `UPDATE jobs SET status='pending', locked_at=NULL,
+        last_error='interrupted mid-flight; requeued after restart'
+        WHERE job_type='learn_interaction' AND status='running'
+        AND EXISTS(SELECT 1 FROM meta m WHERE m.key='go_learn_eligible|'||jobs.id)`
+	countEligiblePending = `SELECT count(*) FROM jobs j WHERE j.job_type='learn_interaction'
+        AND j.status='pending' AND EXISTS(SELECT 1 FROM meta m WHERE m.key='go_learn_eligible|'||j.id)`
+)
+
+// learnProbeStatements are EXPLAIN-resolved before the first learning
+// mutation. Every target column and foreign key must exist without a probe
+// write, mirroring the checkWriter pattern used for recording tables.
+var learnProbeStatements = []string{
+	insertEligible, insertMemory, insertMemorySource, insertObservation,
+	insertObservationSource, insertEmbedding, setMetaCount, learnDoneSQL,
+	learnFailRetrySQL, learnFailSQL, requeueLearnSQL, countEligiblePending,
+}
+
+// checkLearner validates every table the creation write set touches, with no
+// triggers, and resolves the fixed statements without writing.
+func checkLearner(db *sql.DB, fts bool) error {
+	var triggers int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND lower(tbl_name) IN
+        ('meta','memories','memory_sources','memory_observations','memory_observation_sources','memory_embeddings')`).Scan(&triggers); err != nil {
+		return err
+	}
+	if triggers != 0 {
+		return errors.New("unexpected triggers on learning tables")
+	}
+	for _, stmt := range learnProbeStatements {
+		rows, err := db.Query("EXPLAIN "+stmt, make([]any, strings.Count(stmt, "?"))...)
+		if err != nil {
+			return fmt.Errorf("incompatible learning schema: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+	}
+	if fts {
+		for _, stmt := range []string{deleteFTSMemory, insertFTSMemory} {
+			rows, err := db.Query("EXPLAIN "+stmt, make([]any, strings.Count(stmt, "?"))...)
+			if err != nil {
+				return fmt.Errorf("incompatible learning FTS schema: %w", err)
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// OpenQueueLearn keeps the preparation queue contract and adds the learning
+// phase: writer validation for the creation tables plus a requeue limited to
+// Go-eligible interrupted learn claims. Foreign pending or running Python
+// rows stay byte-identical; the copied backlog is never drained.
+func (s *Snapshot) OpenQueueLearn(ctx context.Context) (q *Queue, recovered, learnRecovered int64, err error) {
+	if q, recovered, err = s.OpenQueue(ctx); err != nil {
+		return nil, 0, 0, err
+	}
+	if err = checkLearner(s.db, s.FTS); err != nil {
+		return nil, 0, 0, err
+	}
+	result, err := s.db.ExecContext(ctx, requeueLearnSQL)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	learnRecovered, err = result.RowsAffected()
+	return q, recovered, learnRecovered, err
+}
+
+// stageLearning is called on the staging transaction only for jobs enrolled
+// while --learn-new was active. A collision with an old Python meta key is
+// impossible: the namespaced prefix is unique to this Go runtime.
+func stageLearning(ctx context.Context, tx *sql.Tx, jobID string) error {
+	_, err := tx.ExecContext(ctx, insertEligible, learnEligiblePrefix+jobID)
+	return err
+}
+
+// ClaimLearn returns an eligible due job or nil. It is one statement, so
+// competing workers cannot both win, and it never touches ineligible rows.
+// The lease (U4) affects only takeover latency: the fenced commit transaction
+// makes a late worker's writes roll back entirely.
+func (q *Queue) ClaimLearn(ctx context.Context, now time.Time, lease time.Duration, ready func() bool) (*Claim, error) {
+	conn, err := q.store.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if !ready() {
+		return nil, nil
+	}
+	stamp := ISOTime(now)
+	var c Claim
+	err = conn.QueryRowContext(ctx, claimLearnSQL, stamp, stamp, ISOTime(now.Add(-lease))).
+		Scan(&c.ID, &c.Payload, &c.Attempts, &c.locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (q *Queue) learnFence(ctx context.Context, exec, done func(*sql.Tx) error) error {
+	tx, err := q.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, step := range []func(*sql.Tx) error{exec, done} {
+		if step != nil {
+			if err := step(tx); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	q.store.generation.Add(1)
+	return nil
+}
+
+// CommitLearn applies the whole accepted creation write-set plus the terminal
+// done transition in one transaction fenced on the live claim. A taken-over
+// worker's transaction rolls back entirely (ErrLostClaim), so a retry can
+// never observe half-committed memories or an inflated evidence chain.
+func (q *Queue) CommitLearn(ctx context.Context, c *Claim, rows []MemoryRow, now time.Time) error {
+	stamp := ISOTime(now)
+	return q.learnFence(ctx, func(tx *sql.Tx) error {
+		for _, row := range rows {
+			if err := createMemoryTx(ctx, tx, q.store, row, stamp); err != nil {
+				return err
+			}
+		}
+		return fenceRows(ctx, tx, learnDoneSQL, c.ID, c.locked)
+	}, nil)
+}
+
+// LearnDone ends a job that produced no writes without leaving it pending:
+// Python's claim_job has no job_type filter and would re-extract it.
+func (q *Queue) LearnDone(ctx context.Context, c *Claim) error {
+	return q.learnFence(ctx, nil, func(tx *sql.Tx) error {
+		return fenceRows(ctx, tx, learnDoneSQL, c.ID, c.locked)
+	})
+}
+
+// LearnFail accepts a fixed reason only, never content or provider data.
+// A zero retry time is terminal; otherwise the row returns to Python-claimable
+// shape with the same backoff ceiling the preparation phase uses.
+func (q *Queue) LearnFail(ctx context.Context, c *Claim, reason string, retry time.Time) error {
+	return q.learnFence(ctx, nil, func(tx *sql.Tx) error {
+		if retry.IsZero() {
+			return fenceRows(ctx, tx, learnFailSQL, reason, c.ID, c.locked)
+		}
+		return fenceRows(ctx, tx, learnFailRetrySQL, reason, ISOTime(retry), c.ID, c.locked)
+	})
+}
+
+func fenceRows(ctx context.Context, tx *sql.Tx, stmt string, args ...any) error {
+	result, err := tx.ExecContext(ctx, stmt, args...)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrLostClaim
+	}
+	return nil
+}
+
+func (q *Queue) CountEligible(ctx context.Context) (int, error) {
+	var n int
+	err := q.store.db.QueryRowContext(ctx, countEligiblePending).Scan(&n)
+	return n, err
+}
+
+// IncrementMeta mirrors database.increment_meta_value for shared diagnostics.
+func (q *Queue) IncrementMeta(ctx context.Context, key string) error {
+	_, err := q.store.db.ExecContext(ctx, setMetaCount, key)
+	return err
+}
+
+// MemoryRow is one accepted candidate in its final, validated, persisted
+// shape. Vector is nil when embeddings are disabled, unavailable or invalid;
+// the memory then stays lexical. A malformed vector never recreates a row.
+type MemoryRow struct {
+	Type, Topic, Content   string
+	Meta                   string
+	Importance, Confidence float64
+	From, Until, Observed  *string
+	Sources                []string
+	Session                *string
+	Vector                 []float32
+	VectorModel            string
+}
+
+// observationFingerprint matches database._observation_fingerprint: the same
+// memory, evidence kind and exact source-event set can never be recorded
+// twice. It embeds the minted memory id, which is why replay convergence is
+// provided by the fenced commit transaction, not by this key.
+func observationFingerprint(memoryID string, sourceIDs []string) string {
+	ids := slices.Clone(sourceIDs)
+	slices.Sort(ids)
+	payload := memoryID + "|user_assertion|" + strings.Join(ids, "|")
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
+}
+
+func jsonValid(data string) bool { return json.Valid([]byte(data)) }
+
+func newID(prefix string) (string, error) {
+	var key [16]byte
+	if _, err := rand.Read(key[:]); err != nil {
+		return "", err
+	}
+	return prefix + "_" + hex.EncodeToString(key[:]), nil
+}
+
+func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow, stamp string) error {
+	if !jsonValid(row.Meta) {
+		return errors.New("invalid memory metadata")
+	}
+	memoryID, err := newID("mem")
+	if err != nil {
+		return err
+	}
+	observed := row.Observed
+	if observed == nil && len(row.Sources) > 0 {
+		args := make([]any, len(row.Sources))
+		for i, id := range row.Sources {
+			args[i] = id
+		}
+		var value *string
+		query := fmt.Sprintf(selectObserved, placeholders(len(args)))
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&value); err != nil {
+			return err
+		}
+		observed = value
+	}
+	if _, err := tx.ExecContext(ctx, insertMemory, memoryID, row.Type, row.Topic, row.Content,
+		row.Importance, row.Confidence, 1, stamp, stamp, row.Meta, row.From, row.Until, observed); err != nil {
+		return err
+	}
+	observationID, err := newID("obs")
+	if err != nil {
+		return err
+	}
+	fingerprint := observationFingerprint(memoryID, row.Sources)
+	res, err := tx.ExecContext(ctx, insertObservation, observationID, memoryID, stamp, row.Session,
+		row.Confidence, fingerprint, `{}`)
+	if err != nil {
+		return err
+	}
+	wrote, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if wrote == 1 {
+		for _, id := range row.Sources {
+			if _, err := tx.ExecContext(ctx, insertObservationSource, observationID, id); err != nil {
+				return err
+			}
+		}
+	}
+	for _, id := range row.Sources {
+		if _, err := tx.ExecContext(ctx, insertMemorySource, memoryID, id); err != nil {
+			return err
+		}
+	}
+	if s.FTS {
+		if _, err := tx.ExecContext(ctx, deleteFTSMemory, memoryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, insertFTSMemory, memoryID, row.Content, row.Topic); err != nil {
+			return err
+		}
+	}
+	if len(row.Vector) > 0 {
+		raw := make([]byte, 0, len(row.Vector)*4)
+		for _, x := range row.Vector {
+			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+				return fmt.Errorf("non-finite embedding for %s", memoryID)
+			}
+			var bits [4]byte
+			binary.LittleEndian.PutUint32(bits[:], math.Float32bits(x))
+			raw = append(raw, bits[:]...)
+		}
+		if _, err := tx.ExecContext(ctx, insertEmbedding, memoryID, row.VectorModel, len(row.Vector), raw, stamp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// IncrementLearnerMeta mirrors database.increment_meta_value for shared
+// diagnostics. It writes only an integer counter; never user content.
+func (s *Snapshot) IncrementLearnerMeta(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, setMetaCount, key)
+	return err
+}

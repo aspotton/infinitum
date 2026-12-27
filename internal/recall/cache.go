@@ -7,24 +7,58 @@ import (
 	"github.com/aspotton/infinitum/internal/store"
 )
 
-// One generation per immutable snapshot and fixed retrieval settings. Only
-// a full scan pays to prepare the corpus. A selective first request still
-// reads only its own candidates. Publication is all-or-nothing.
+// Corpus caches are stamped with the store's commit generation. Recording
+// never advances it, so a fixed snapshot keeps the historical build-once
+// behavior. A learning commit invalidates every surface lazily: in-flight
+// builds at an older generation never publish pre-write data, and the next
+// selective reader rebuilds the whole index (no append hybrid, including a
+// scan-threshold crossing). Publication is all-or-nothing.
 type scanCache struct {
-	count func() (int, error)
+	db    *store.Snapshot
 	init  sync.Mutex
 	ready atomic.Pointer[scanIndex]
+	count atomic.Pointer[countStamp]
+}
+
+type countStamp struct {
+	generation uint64
+	rows       int
+}
+
+// activeCount re-reads only when the corpus generation moved. The stamp uses
+// the generation captured before the query, so a racing commit is re-read
+// rather than hidden.
+func (c *scanCache) activeCount() (int, error) {
+	generation := c.db.Generation()
+	if v := c.count.Load(); v != nil && v.generation == generation {
+		return v.rows, nil
+	}
+	n, err := c.db.ActiveCount()
+	if err != nil {
+		return 0, err
+	}
+	c.count.Store(&countStamp{generation, n})
+	return n, nil
 }
 
 type scanIndex struct {
-	rows    []store.Candidate
-	filters *store.ScanFilters
-	byID    map[string]int
-	content map[string]features
-	topics  map[string]features
+	generation uint64
+	rows       []store.Candidate
+	filters    *store.ScanFilters
+	byID       map[string]int
+	content    map[string]features
+	topics     map[string]features
 	// truncated records that the prepared scan left active rows unread, so a
 	// later request reusing this index reports the cap it did not see.
 	truncated bool
+}
+
+// fresh reports whether the published index still matches the corpus.
+func (c *scanCache) fresh() *scanIndex {
+	if index := c.ready.Load(); index != nil && index.generation == c.db.Generation() {
+		return index
+	}
+	return nil
 }
 
 // Bound the amount of raw text expanded into token maps and position lists.
@@ -39,7 +73,7 @@ func (e *Engine) candidates(ids []string, tr *Trace) ([]store.Candidate, *scanIn
 	tr.Cache = "hit"
 	evidence := e.cfg.Weights.Evidence != 0
 	if ids != nil {
-		if index := cache.ready.Load(); index != nil && index.byID != nil {
+		if index := cache.fresh(); index != nil && index.byID != nil {
 			rows := make([]store.Candidate, 0, len(ids))
 			for _, id := range ids {
 				if i, ok := index.byID[id]; ok {
@@ -52,13 +86,14 @@ func (e *Engine) candidates(ids []string, tr *Trace) ([]store.Candidate, *scanIn
 		rows, _, err := e.db.Candidates(ids, evidence)
 		return rows, nil, err
 	}
-	if index := cache.ready.Load(); index != nil {
+	generation := e.db.Generation()
+	if index := cache.fresh(); index != nil {
 		tr.Capped = index.truncated
 		return index.rows, index, nil
 	}
 	cache.init.Lock()
 	defer cache.init.Unlock()
-	if index := cache.ready.Load(); index != nil {
+	if index := cache.fresh(); index != nil {
 		tr.Capped = index.truncated
 		return index.rows, index, nil
 	}
@@ -70,15 +105,16 @@ func (e *Engine) candidates(ids []string, tr *Trace) ([]store.Candidate, *scanIn
 		return nil, nil, err
 	}
 	tr.Capped = truncated
-	n, err := cache.count()
+	n, err := cache.activeCount()
 	if err != nil {
 		return nil, nil, err
 	}
 	index := &scanIndex{
-		rows:      rows,
-		truncated: truncated,
-		content:   make(map[string]features),
-		topics:    make(map[string]features),
+		generation: generation,
+		rows:       rows,
+		truncated:  truncated,
+		content:    make(map[string]features),
+		topics:     make(map[string]features),
 	}
 	// A capped scan cannot answer a later selective query outside its window.
 	if !truncated && n > e.cfg.Memory.Threshold && e.cfg.Memory.Relevance >= .08 && e.db.FTS {
@@ -104,7 +140,11 @@ func (e *Engine) candidates(ids []string, tr *Trace) ([]store.Candidate, *scanIn
 		}
 	}
 	tr.Cache = "built"
-	cache.ready.Store(index)
+	// A commit while this index was in flight makes it stale: never publish
+	// pre-write data over the new corpus; the next reader rebuilds.
+	if e.db.Generation() == generation {
+		cache.ready.Store(index)
+	}
 	return rows, index, nil
 }
 

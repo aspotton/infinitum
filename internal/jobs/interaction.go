@@ -23,6 +23,23 @@ func Eligible(header string, parent, skipSubsessions bool) bool {
 	}
 }
 
+// SkipReason names the mutually exclusive pre-enqueue reason a chat was not
+// enrolled: explicit off outranks sub-session suppression, matching the
+// header precedence. An empty string means the chat is eligible.
+func SkipReason(header string, parent, skipSubsessions bool) string {
+	switch strings.ToLower(strings.TrimSpace(header)) {
+	case "off", "false", "0":
+		return "learning_off"
+	case "on", "true", "1":
+		return ""
+	default:
+		if parent && skipSubsessions {
+			return "subsession_suppressed"
+		}
+		return ""
+	}
+}
+
 type eventSource interface {
 	EventContext(context.Context, string) (store.Event, error)
 }

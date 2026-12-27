@@ -62,8 +62,13 @@ func EncodeEvent(text string) (string, []byte, error) {
 	return "", buf.Bytes(), nil
 }
 
+// decodeVector mirrors np.frombuffer(raw, float32, count=dim): an empty
+// BLOB with dim 0 (which Python writes when a model returns an empty
+// vector) reads as an empty slice, while any byte/length disagreement
+// fails loud on both sides. Cosine scores an empty operand at zero, so
+// the memory stays usable lexically.
 func decodeVector(raw []byte, dim int) ([]float32, error) {
-	if dim < 1 || len(raw)%4 != 0 || len(raw)/4 != dim {
+	if dim < 0 || len(raw)%4 != 0 || len(raw)/4 != dim {
 		return nil, errors.New("invalid float32 vector length")
 	}
 	v := make([]float32, dim)
