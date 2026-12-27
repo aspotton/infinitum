@@ -42,7 +42,9 @@ Clock and id pinning, and why each site is covered:
   consolidation sweep stays disabled by config, and the one unfrozen clock
   read on a recording path, ``int(time.time())`` for a synthesized
   ``chatcmpl.created`` in ``routes/openai.py``, never lands in a recorded row:
-  that field is response-body only, while events record message text.
+   that field is response-body only, while events record message text. The job
+   queue is not the only background writer, so every snapshot also waits for
+   the startup event-compression pass in ``app.py`` to stamp its done flag.
 """
 
 from __future__ import annotations
@@ -418,6 +420,35 @@ def drain(db_path: Path, timeout: float = 60.0, quiet_rounds: int = 4, interval:
         time.sleep(interval)
 
 
+def wait_for_maintenance(db_path: Path, timeout: float = 30.0) -> None:
+    """Wait for the startup event-compression pass to stamp its done flag.
+
+    The maintenance task in app.py is not a job-queue worker, so the drain
+    above cannot see it: it stamps ``meta.event_compression_done`` once its
+    first batch finds nothing left to compress. Without this gate a snapshot
+    can be taken on either side of that stamp, which is a timing difference
+    between lanes rather than a runtime difference.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        with contextlib.closing(sqlite3.connect(db_path, timeout=10)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            stamped = conn.execute(
+                "SELECT 1 FROM meta WHERE key='event_compression_done'"
+            ).fetchone()
+        if stamped:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("startup event maintenance never stamped its done flag")
+        time.sleep(0.02)
+
+
+def snapshot(db_path: Path) -> Checkpoint:
+    """A row dump taken only after every background writer has gone idle."""
+    wait_for_maintenance(db_path)
+    return dump(db_path)
+
+
 def dump(db_path: Path) -> Checkpoint:
     """Every compared row, decoded and id-remapped, keyed by primary key."""
     with contextlib.closing(sqlite3.connect(db_path, timeout=10)) as conn:
@@ -623,7 +654,7 @@ def run_python_lane(scenario: Scenario, lane_dir: Path, *, mutate=None) -> list[
         app = create_app(_config(db_path, port))
         with TestClient(app) as client:
             determinism.turn = 0
-            checkpoints.append(_labeled("boot", dump(db_path)))
+            checkpoints.append(_labeled("boot", snapshot(db_path)))
             headers = {"X-Infinitum-User-ID": "diff-user", "X-Infinitum-Project-ID": "diff-project"}
             for index, turn in enumerate(scenario.turns):
                 determinism.turn = index + 1
@@ -640,10 +671,10 @@ def run_python_lane(scenario: Scenario, lane_dir: Path, *, mutate=None) -> list[
                 if reply.status_code != 200:
                     raise RuntimeError(f"turn {index}: HTTP {reply.status_code} {reply.text[:200]}")
                 drain(db_path)
-                checkpoints.append(_labeled(f"turn-{index}", dump(db_path)))
+                checkpoints.append(_labeled(f"turn-{index}", snapshot(db_path)))
     if mutate is not None:
         mutate(db_path)
-    checkpoints.append(_labeled("final", dump(db_path)))
+    checkpoints.append(_labeled("final", snapshot(db_path)))
     return checkpoints
 
 
