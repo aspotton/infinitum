@@ -22,9 +22,10 @@ type InteractionJob struct {
 	Received  string `json:"received_event_id"`
 	User      string `json:"user_event_id"`
 	Assistant string `json:"assistant_event_id"`
-	// Learn marks enrollment under --learn-new. It never enters the payload:
+	// Learn marks enrollment under the selected learning mode. It never enters the payload:
 	// eligibility is the namespaced meta row written on this same transaction.
-	Learn bool `json:"-"`
+	Learn  bool `json:"-"`
+	evolve bool
 }
 
 func (j InteractionJob) stage(ctx context.Context, tx *sql.Tx, request string, events []NewEvent) error {
@@ -45,10 +46,19 @@ func (j InteractionJob) stage(ctx context.Context, tx *sql.Tx, request string, e
 	}
 	// Eligibility survives interruption before and after publication because
 	// it shares this terminal-answer transaction (critic D1).
-	return stageLearning(ctx, tx, j.ID)
+	if j.evolve {
+		// Bind permission to the original turn, not just its job ID.
+		_, err = tx.ExecContext(ctx, insertEvolutionEligible, evolveEligiblePrefix+j.ID, request)
+	} else {
+		_, err = tx.ExecContext(ctx, insertEligible, learnEligiblePrefix+j.ID)
+	}
+	return err
 }
 
-type Queue struct{ store *Snapshot }
+type Queue struct {
+	store       *Snapshot
+	eligibility string
+}
 
 // OpenQueue requires exclusive recorder ownership and an existing Python
 // jobs table. Recover only our own interrupted work, preserving attempt counts.
@@ -59,7 +69,7 @@ func (s *Snapshot) OpenQueue(ctx context.Context) (*Queue, int64, error) {
 	if err := s.checkJobs(ctx); err != nil {
 		return nil, 0, err
 	}
-	q := &Queue{s}
+	q := &Queue{store: s}
 	n, _, err := q.recoverQueued(ctx, false)
 	return q, n, err
 }
@@ -106,7 +116,7 @@ func (q *Queue) recoverQueued(ctx context.Context, learn bool) (int64, int64, er
 	}
 	m := int64(0)
 	if learn {
-		result, err := tx.ExecContext(ctx, requeueLearnSQL)
+		result, err := tx.ExecContext(ctx, requeueLearnSQL, q.eligibility)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -118,6 +128,7 @@ func (q *Queue) recoverQueued(ctx context.Context, learn bool) (int64, int64, er
 }
 
 func (q *Queue) AppendAnswer(ctx context.Context, request string, events []NewEvent, job InteractionJob) error {
+	job.evolve = q.eligibility == evolveEligiblePrefix
 	return q.store.record(ctx, request, nil, events, nil, &job)
 }
 
@@ -131,9 +142,10 @@ func ISOTime(t time.Time) string {
 }
 
 type Claim struct {
-	ID, Payload string
-	Attempts    int
-	locked      string
+	ID, Payload     string
+	EnrolledRequest string
+	Attempts        int
+	locked          string
 }
 
 // Claim checks foreground activity again after waiting for the connection.

@@ -25,6 +25,10 @@ import (
 // restored from a pre-learn backup simply under-learns (never double-learns).
 const learnEligiblePrefix = "go_learn_eligible|"
 
+// A different enrollment namespace prevents a mode switch from silently
+// widening the permissions of already queued interactions.
+const evolveEligiblePrefix = "go_evolve_eligible|"
+
 const insertEligible = `INSERT INTO meta(key,value) VALUES(?, '1')
     ON CONFLICT(key) DO UPDATE SET value='1'`
 
@@ -53,9 +57,9 @@ const (
 	claimLearnSQL = `UPDATE jobs SET status='running', attempts=attempts+1, locked_at=?
         WHERE id=(SELECT j.id FROM jobs j WHERE j.job_type='learn_interaction' AND j.run_after<=?
         AND (j.status='pending' OR (j.status='running' AND j.locked_at<?))
-        AND EXISTS(SELECT 1 FROM meta m WHERE m.key='go_learn_eligible|'||j.id)
+        AND EXISTS(SELECT 1 FROM meta m WHERE m.key=?||j.id)
         ORDER BY j.created_at,j.rowid LIMIT 1)
-        RETURNING id, payload_json, attempts, locked_at`
+        RETURNING id, payload_json, attempts, locked_at, (SELECT value FROM meta WHERE key=?||jobs.id)`
 
 	learnDoneSQL = `UPDATE jobs SET status='done', locked_at=NULL, last_error=NULL
         WHERE id=? AND job_type='learn_interaction' AND status='running' AND locked_at=?`
@@ -66,16 +70,16 @@ const (
 	requeueLearnSQL = `UPDATE jobs SET status='pending', locked_at=NULL,
         last_error='interrupted mid-flight; requeued after restart'
         WHERE job_type='learn_interaction' AND status='running'
-        AND EXISTS(SELECT 1 FROM meta m WHERE m.key='go_learn_eligible|'||jobs.id)`
+        AND EXISTS(SELECT 1 FROM meta m WHERE m.key=?||jobs.id)`
 	countEligiblePending = `SELECT count(*) FROM jobs j WHERE j.job_type='learn_interaction'
-        AND j.status='pending' AND EXISTS(SELECT 1 FROM meta m WHERE m.key='go_learn_eligible|'||j.id)`
+        AND j.status='pending' AND EXISTS(SELECT 1 FROM meta m WHERE m.key=?||j.id)`
 )
 
 // learnProbeStatements are EXPLAIN-resolved before the first learning
 // mutation. Every target column and foreign key must exist without a probe
 // write, mirroring the checkWriter pattern used for recording tables.
 var learnProbeStatements = []string{
-	insertEligible, insertMemory, insertMemorySource, insertObservation,
+	claimLearnSQL, insertEligible, insertMemory, insertMemorySource, insertObservation,
 	insertObservationSource, insertEmbedding, setMetaCount, learnDoneSQL,
 	learnFailRetrySQL, learnFailSQL, requeueLearnSQL, countEligiblePending,
 }
@@ -124,25 +128,30 @@ func checkLearner(db *sql.DB, fts bool) error {
 // mutation, and both requeues commit as one transaction: a store that this
 // mode must refuse is left exactly as found (PR #69 defect 7).
 func (s *Snapshot) OpenQueueLearn(ctx context.Context) (q *Queue, recovered, learnRecovered int64, err error) {
+	return s.openLearning(ctx, learnEligiblePrefix)
+}
+
+func (s *Snapshot) OpenQueueEvolution(ctx context.Context) (*Queue, int64, int64, error) {
+	return s.openLearning(ctx, evolveEligiblePrefix)
+}
+
+func (s *Snapshot) openLearning(ctx context.Context, prefix string) (q *Queue, recovered, learnRecovered int64, err error) {
 	if err = s.checkJobs(ctx); err != nil {
 		return nil, 0, 0, err
 	}
 	if err = checkLearner(s.db, s.FTS); err != nil {
 		return nil, 0, 0, err
 	}
-	q = &Queue{s}
+	if prefix == evolveEligiblePrefix {
+		if err = checkEvolution(ctx, s.db); err != nil {
+			return nil, 0, 0, err
+		}
+	}
+	q = &Queue{store: s, eligibility: prefix}
 	if recovered, learnRecovered, err = q.recoverQueued(ctx, true); err != nil {
 		return nil, 0, 0, err
 	}
 	return q, recovered, learnRecovered, nil
-}
-
-// stageLearning is called on the staging transaction only for jobs enrolled
-// while --learn-new was active. A collision with an old Python meta key is
-// impossible: the namespaced prefix is unique to this Go runtime.
-func stageLearning(ctx context.Context, tx *sql.Tx, jobID string) error {
-	_, err := tx.ExecContext(ctx, insertEligible, learnEligiblePrefix+jobID)
-	return err
 }
 
 // ClaimLearn returns an eligible due job or nil. It is one statement, so
@@ -160,8 +169,8 @@ func (q *Queue) ClaimLearn(ctx context.Context, now time.Time, lease time.Durati
 	}
 	stamp := ISOTime(now)
 	var c Claim
-	err = conn.QueryRowContext(ctx, claimLearnSQL, stamp, stamp, ISOTime(now.Add(-lease))).
-		Scan(&c.ID, &c.Payload, &c.Attempts, &c.locked)
+	err = conn.QueryRowContext(ctx, claimLearnSQL, stamp, stamp, ISOTime(now.Add(-lease)), q.eligibility, q.eligibility).
+		Scan(&c.ID, &c.Payload, &c.Attempts, &c.locked, &c.EnrolledRequest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -261,7 +270,7 @@ func (q *Queue) CommitLearn(ctx context.Context, c *Claim, rows []MemoryRow, dec
 			accepted = keep
 		}
 		for _, row := range accepted {
-			if err := createMemoryTx(ctx, tx, q.store, row, stamp); err != nil {
+			if _, err := createMemoryTx(ctx, tx, q.store, row, stamp); err != nil {
 				return err
 			}
 		}
@@ -321,7 +330,7 @@ func fenceRows(ctx context.Context, tx *sql.Tx, stmt string, args ...any) error 
 
 func (q *Queue) CountEligible(ctx context.Context) (int, error) {
 	var n int
-	err := q.store.db.QueryRowContext(ctx, countEligiblePending).Scan(&n)
+	err := q.store.db.QueryRowContext(ctx, countEligiblePending, q.eligibility).Scan(&n)
 	return n, err
 }
 
@@ -439,13 +448,13 @@ func newID(prefix string) (string, error) {
 	return prefix + "_" + hex.EncodeToString(key[:]), nil
 }
 
-func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow, stamp string) error {
+func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow, stamp string) (string, error) {
 	if !jsonValid(row.Meta) {
-		return errors.New("invalid memory metadata")
+		return "", errors.New("invalid memory metadata")
 	}
 	memoryID, err := newID("mem")
 	if err != nil {
-		return err
+		return "", err
 	}
 	observed := row.Observed
 	if observed == nil && len(row.Sources) > 0 {
@@ -456,40 +465,60 @@ func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow,
 		var value *string
 		query := fmt.Sprintf(selectObserved, placeholders(len(args)))
 		if err := tx.QueryRowContext(ctx, query, args...).Scan(&value); err != nil {
-			return err
+			return "", err
 		}
 		observed = value
 	}
 	if _, err := tx.ExecContext(ctx, insertMemory, memoryID, row.Type, row.Topic, row.Content,
 		row.Importance, row.Confidence, 1, stamp, stamp, row.Meta, row.From, row.Until, observed); err != nil {
-		return err
+		return "", err
 	}
+	inserted, err := recordEvidence(ctx, tx, memoryID, row, stamp, row.Confidence)
+	if err != nil {
+		return "", err
+	}
+	if !inserted {
+		return "", errors.New("initial observation missing")
+	}
+	if err := refreshIndex(ctx, tx, s, memoryID, row, stamp); err != nil {
+		return "", err
+	}
+	return memoryID, nil
+}
+
+// A fingerprint identifies one assertion regardless of source ordering,
+// job ID or retry count. Reinforcement records the pre-merge confidence.
+func recordEvidence(ctx context.Context, tx *sql.Tx, memoryID string, row MemoryRow, stamp string, confidence float64) (bool, error) {
 	observationID, err := newID("obs")
 	if err != nil {
-		return err
+		return false, err
 	}
 	fingerprint := observationFingerprint(memoryID, row.Sources)
 	res, err := tx.ExecContext(ctx, insertObservation, observationID, memoryID, stamp, row.Session,
-		row.Confidence, fingerprint, `{}`)
+		confidence, fingerprint, `{}`)
 	if err != nil {
-		return err
+		return false, err
 	}
 	wrote, err := res.RowsAffected()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if wrote == 1 {
 		for _, id := range row.Sources {
 			if _, err := tx.ExecContext(ctx, insertObservationSource, observationID, id); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
 	for _, id := range row.Sources {
 		if _, err := tx.ExecContext(ctx, insertMemorySource, memoryID, id); err != nil {
-			return err
+			return false, err
 		}
 	}
+	return wrote == 1, nil
+}
+
+func refreshIndex(ctx context.Context, tx *sql.Tx, s *Snapshot, memoryID string, row MemoryRow, stamp string) error {
 	if s.FTS {
 		if _, err := tx.ExecContext(ctx, deleteFTSMemory, memoryID); err != nil {
 			return err
