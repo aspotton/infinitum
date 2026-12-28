@@ -2389,14 +2389,14 @@ def _recovery_replay(binary: Path, tmp: Path) -> None:
                 "the tool turn never recorded its tool evidence in the payload")
         db.execute("UPDATE jobs SET status='pending', attempts=0, run_after='', locked_at=NULL,"
                    " last_error=NULL WHERE id=?", (job,))
-        drifted["clean"] = owned["recover-clean"][0]
+        drifted["clean"], clean_payload = owned["recover-clean"]
         db.execute("UPDATE jobs SET status='pending', attempts=0, run_after='', locked_at=NULL,"
                    " last_error=NULL WHERE id=?", (drifted["clean"],))
         # A byte-clone of the clean payload as fresh pending work: it must
         # flow after every rejection and settle as the duplicate it is.
         db.execute("INSERT INTO jobs(id,job_type,status,payload_json,created_at,run_after,"
                    "attempts) VALUES('recovery-flow','learn_interaction','pending',?,?,?,0)",
-                   (raw, CLOCK.isoformat(), ""))
+                   (clean_payload, CLOCK.isoformat(), ""))
         db.execute("INSERT INTO meta(key,value) VALUES('go_learn_eligible|recovery-flow','1')")
     control = Control()
     for payload in (answer(candidate(CLEAN_FACT, "osprey-recovery")),

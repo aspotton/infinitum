@@ -63,6 +63,11 @@ func (c *sessionCache) take(gen uint64, k key, budget int) (Block, bool) {
 		if v.key != k {
 			continue
 		}
+		// A reader can be preempted after sampling the generation. It
+		// cannot use a newer pin, but it must leave it in the cache.
+		if v.gen > gen {
+			return Block{}, false
+		}
 		c.entries = slices.Delete(c.entries, i, i+1)
 		if v.gen != gen || v.Tokens > budget {
 			break
