@@ -25,7 +25,7 @@ const (
         WHERE id=(SELECT j.id` + ownedConsolidations + ` AND ((j.status='pending' AND j.run_after<=?)
         OR (j.status='running' AND j.locked_at<?)) ORDER BY j.run_after,j.rowid LIMIT 1)
         RETURNING id,payload_json,attempts,locked_at,(SELECT value FROM meta WHERE key='go_consolidation_job|'||jobs.id)`
-	consolidationFence = ` WHERE id=? AND job_type='consolidate_topic' AND status='running' AND locked_at=?`
+	consolidationFence = ` WHERE id=? AND job_type='consolidate_topic' AND status='running' AND locked_at=? AND attempts=? AND payload_json=? AND EXISTS(SELECT 1 FROM meta WHERE key=? AND value=?)`
 	// Rank by churn, not total size. Filter busy topics after grouping.
 	dueTopic = `WITH due AS (
         SELECT m.topic, sum(m.created_at>coalesce(t.value,?) OR m.updated_at>coalesce(t.value,?)) AS changed
@@ -37,7 +37,7 @@ const (
             AND CASE WHEN json_valid(j.payload_json) THEN json_extract(j.payload_json,'$.topic') END=due.topic)
         ORDER BY changed DESC,topic LIMIT 1`
 	selectPage = memorySelect + `WHERE status='active' AND topic=? ORDER BY updated_at,id LIMIT ?`
-	churnCount = `SELECT count(*) FROM memories WHERE status='active' AND topic=? AND (created_at>? OR updated_at>?)`
+	churnCount = `SELECT count(*) FILTER(WHERE created_at>? OR updated_at>?), coalesce(max(updated_at),''),count(*) FROM memories WHERE status='active' AND topic=?`
 	auditSQL   = `INSERT INTO events(id,session_id,event_type,role,content,metadata_json,created_at,content_blob)
         VALUES(?,'consolidation',?,'system',?,?,?,?)`
 )
@@ -146,6 +146,8 @@ func (q *Queue) ScheduleConsolidation(ctx context.Context, now time.Time) (bool,
 }
 
 type ConsolidationBatch struct {
+	latest     string
+	total      int
 	claim      Claim
 	enrollment string
 	consolidationPayload
@@ -207,7 +209,7 @@ func (c *consolidationQueue) readPage(ctx context.Context, tx *sql.Tx, b *Consol
 	if err != nil {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, churnCount, b.Topic, b.checkpoint, b.checkpoint).Scan(&b.Changed); err != nil {
+	if err := tx.QueryRowContext(ctx, churnCount, b.checkpoint, b.checkpoint, b.Topic).Scan(&b.Changed, &b.latest, &b.total); err != nil {
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, selectPage, b.Topic, c.cfg.Limit)
@@ -222,6 +224,7 @@ func (c *consolidationQueue) readPage(ctx context.Context, tx *sql.Tx, b *Consol
 		if err != nil {
 			return err
 		}
+		m.Accessed = nil // Foreground touches do not change a proposal.
 		b.Page = append(b.Page, m)
 		ids = append(ids, m.ID)
 	}

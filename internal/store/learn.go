@@ -39,7 +39,7 @@ const (
 	insertMemorySource = "INSERT OR IGNORE INTO memory_sources(memory_id,event_id) VALUES(?,?)"
 	insertObservation  = `INSERT OR IGNORE INTO memory_observations(id,memory_id,observed_at,session_id,
         evidence_type,evidence_weight,confidence,fingerprint,metadata_json)
-        VALUES(?,?,?,?, 'user_assertion',1.0,?,?,?)`
+        VALUES(?,?,?,?,?,?,?,?,?)`
 	insertObservationSource = "INSERT OR IGNORE INTO memory_observation_sources(observation_id,event_id) VALUES(?,?)"
 	insertEmbedding         = `INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at)
         VALUES(?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET model=excluded.model,dim=excluded.dim,
@@ -431,10 +431,10 @@ type MemoryRow struct {
 // memory, evidence kind and exact source-event set can never be recorded
 // twice. It embeds the minted memory id, which is why replay convergence is
 // provided by the fenced commit transaction, not by this key.
-func observationFingerprint(memoryID string, sourceIDs []string) string {
+func observationFingerprint(memoryID, kind string, sourceIDs []string) string {
 	ids := slices.Clone(sourceIDs)
 	slices.Sort(ids)
-	payload := memoryID + "|user_assertion|" + strings.Join(ids, "|")
+	payload := memoryID + "|" + kind + "|" + strings.Join(ids, "|")
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
 }
 
@@ -489,12 +489,16 @@ func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow,
 // A fingerprint identifies one assertion regardless of source ordering,
 // job ID or retry count. Reinforcement records the pre-merge confidence.
 func recordEvidence(ctx context.Context, tx *sql.Tx, memoryID string, row MemoryRow, stamp string, confidence float64) (bool, error) {
+	return recordObservation(ctx, tx, memoryID, row, stamp, confidence, "user_assertion", 1)
+}
+
+func recordObservation(ctx context.Context, tx *sql.Tx, memoryID string, row MemoryRow, stamp string, confidence float64, kind string, weight float64) (bool, error) {
 	observationID, err := newID("obs")
 	if err != nil {
 		return false, err
 	}
-	fingerprint := observationFingerprint(memoryID, row.Sources)
-	res, err := tx.ExecContext(ctx, insertObservation, observationID, memoryID, stamp, row.Session,
+	fingerprint := observationFingerprint(memoryID, kind, row.Sources)
+	res, err := tx.ExecContext(ctx, insertObservation, observationID, memoryID, stamp, row.Session, kind, weight,
 		confidence, fingerprint, `{}`)
 	if err != nil {
 		return false, err
