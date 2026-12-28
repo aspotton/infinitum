@@ -26,7 +26,7 @@ func (s *Snapshot) OpenQueueMaintenance(ctx context.Context, cfg config.Summarie
 	if !s.recording {
 		return nil, 0, 0, errors.New("maintenance requires a writable copy")
 	}
-	for _, stmt := range []string{touchMemory, archiveMemory, putMeta, `UPDATE events SET content='',content_blob=? WHERE id=?`, `DELETE FROM jobs WHERE id=?`} {
+	for _, stmt := range []string{touchMemory, archiveMemory, putMeta, legacyEvents, compressEvent, purgeSelection, "SELECT m.content" + missingVectors, `DELETE FROM jobs WHERE id=?`} {
 		rows, e := s.db.QueryContext(ctx, "EXPLAIN "+stmt, make([]any, strings.Count(stmt, "?"))...)
 		if e != nil {
 			return nil, 0, 0, fmt.Errorf("incompatible maintenance schema: %w", e)
@@ -64,7 +64,7 @@ func withinCutoff(value string, cutoff time.Time, inclusive bool) bool {
 // are serialized with foreground touches and concurrent learning commits.
 func (q *Queue) RetireEpisodes(ctx context.Context, cutoff, stamp, now time.Time, model string) (int, error) {
 	if !q.maintenance {
-		return 0, errors.New("maintenance disabled")
+		return 0, errMaintenanceOff
 	}
 	var n int
 	err := q.learnFence(ctx, func(tx *sql.Tx) error {

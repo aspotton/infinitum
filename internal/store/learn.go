@@ -527,17 +527,21 @@ func refreshIndex(ctx context.Context, tx *sql.Tx, s *Snapshot, memoryID string,
 			return err
 		}
 	}
-	if len(row.Vector) > 0 {
-		raw := make([]byte, 0, len(row.Vector)*4)
-		for _, x := range row.Vector {
+	return writeEmbedding(ctx, tx, memoryID, row.VectorModel, row.Vector, stamp)
+}
+
+func writeEmbedding(ctx context.Context, tx *sql.Tx, memoryID, model string, vector []float32, stamp string) error {
+	if len(vector) > 0 {
+		raw := make([]byte, 0, len(vector)*4)
+		for _, x := range vector {
 			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
-				return fmt.Errorf("non-finite embedding for %s", memoryID)
+				return ErrInvalidEmbedding
 			}
 			var bits [4]byte
 			binary.LittleEndian.PutUint32(bits[:], math.Float32bits(x))
 			raw = append(raw, bits[:]...)
 		}
-		if _, err := tx.ExecContext(ctx, insertEmbedding, memoryID, row.VectorModel, len(row.Vector), raw, stamp); err != nil {
+		if _, err := tx.ExecContext(ctx, insertEmbedding, memoryID, model, len(vector), raw, stamp); err != nil {
 			return err
 		}
 	}
