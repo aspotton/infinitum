@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -405,5 +407,184 @@ func TestScanCacheDebug(t *testing.T) {
 	}
 	if w := send(s, "/memory/search", `{"query":"reports"}`, nil); w.Header().Get("X-Infinitum-Scan-Cache") != "" {
 		t.Fatal("unexpected debug header")
+	}
+}
+
+// A learning commit must refresh the once-read embedding coverage surface:
+// /status coverage and the dimension gate both revalidate against the corpus
+// generation (U3). Without the generation guard this test's second assertion
+// would keep showing the pre-commit map forever.
+func TestEmbeddingCoverageRefreshAfterCommit(t *testing.T) {
+	db := fixture(t, true)
+	s := setupDatabase(t, func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected upstream") },
+		func(c *config.Config) { c.Embeddings.Enabled = true }, time.Time{}, false, db)
+	ctx := t.Context()
+	coverage := func() map[string]int {
+		var status fields
+		if err := json.Unmarshal(send(s, "/status", "", nil).Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]int{}
+		if err := json.Unmarshal(marshalField(t, status["active_vectors_by_dimension"]), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got := coverage(); len(got) != 1 || got["2"] != 1 {
+		t.Fatalf("pre-commit coverage %v", got)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE jobs(id TEXT PRIMARY KEY,job_type TEXT,status TEXT,payload_json TEXT,created_at TEXT,
+		    run_after TEXT,attempts INTEGER DEFAULT 0,locked_at TEXT,last_error TEXT)`,
+		`CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL)`,
+		`INSERT INTO jobs(id,job_type,status,payload_json,created_at,run_after,attempts)
+		    VALUES ('job-1','learn_interaction','pending','{}','2000-01-01T00:00:00+00:00','2000-01-01T00:00:00+00:00',0)`,
+		`INSERT INTO meta(key,value) VALUES ('go_learn_eligible|job-1','1')`,
+		// The shared fixture's embeddings table is a stripped-down stand-in;
+		// learning writes need the real Python table shape below.
+		`DROP TABLE memory_embeddings`,
+		`CREATE TABLE memory_embeddings(memory_id TEXT PRIMARY KEY,model TEXT NOT NULL,dim INTEGER NOT NULL,
+		    vector BLOB NOT NULL,updated_at TEXT NOT NULL,
+		    FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE)`,
+		`INSERT INTO memory_embeddings VALUES('m1','fixture',2,X'0000803F00000000','2026-01-01T00:00:00+00:00')`,
+	} {
+		if _, err := db.ExecForTest(ctx, ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q, _, err := db.OpenQueue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := q.ClaimLearn(ctx, time.Now(), time.Hour, func() bool { return true })
+	if err != nil || claim == nil {
+		t.Fatalf("eligible claim: %v %v", claim, err)
+	}
+	vector := make([]float32, 1024)
+	vector[0] = 1
+	writes := []store.MemoryRow{{Type: "fact", Topic: "deploy", Content: "Juniper staging deploys with Podman Quadlet.",
+		Meta: `{}`, Importance: .5, Confidence: .7, Sources: []string{"s1"}, Vector: vector, VectorModel: "fixture"}}
+	if _, _, err := q.CommitLearn(ctx, claim, writes, 0, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := coverage(); len(got) != 2 || got["2"] != 1 || got["1024"] != 1 {
+		t.Fatalf("post-commit coverage %v", got)
+	}
+}
+
+func marshalField(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// TestLearningSkipCounters proves the four pre-enqueue skip reasons are
+// mutually exclusive per chat (Q4): explicit off and sub-session suppression
+// win at record-start, and the terminal outcome names the remaining reason
+// exactly once. All counters are per-process.
+func TestLearningSkipCounters(t *testing.T) {
+	db := fixture(t, true)
+	if _, err := db.ExecForTest(t.Context(), `CREATE TABLE jobs(id TEXT PRIMARY KEY,job_type TEXT NOT NULL,
+		status TEXT NOT NULL,payload_json TEXT,created_at TEXT NOT NULL,run_after TEXT,
+		attempts INTEGER NOT NULL DEFAULT 0,locked_at TEXT,last_error TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	s := setupDatabase(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.Header.Get("X-Script"), "5xx"):
+			w.WriteHeader(503)
+			io.WriteString(w, `{"error":{"message":"upstream unavailable"}}`)
+		case strings.Contains(r.Header.Get("X-Script"), "nocontent"):
+			io.WriteString(w, `{"choices":[{"finish_reason":"length"}]}`)
+		case strings.Contains(r.Header.Get("X-Script"), "stream"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+		default:
+			io.WriteString(w, answer)
+		}
+	}, nil, time.Date(2026, 12, 24, 18, 0, 0, 0, time.UTC), true, db)
+	if err := s.StartJobs(t.Context(), 1, false); err != nil {
+		t.Fatal(err)
+	}
+	streamPrompt := `{"model":"test","stream":true,"messages":[{"role":"user","content":"database for reports"}]}`
+	for _, tc := range []struct {
+		name, body string
+		header     map[string]string
+	}{
+		{"off", prompt, map[string]string{"X-Infinitum-Learning": "off"}},
+		{"subsession", prompt, map[string]string{"X-Infinitum-Parent-Session-Id": "parent"}},
+		{"interrupted-stream", streamPrompt, map[string]string{"X-Script": "stream"}},
+		{"failed-upstream", prompt, map[string]string{"X-Script": "5xx"}},
+		{"no-content", prompt, map[string]string{"X-Script": "nocontent"}},
+	} {
+		if w := send(s, chatPath, tc.body, tc.header); w.Code >= 500 && tc.name != "failed-upstream" {
+			t.Fatalf("%s chat: %d", tc.name, w.Code)
+		}
+	}
+	snap := send(s, "/status", "", nil)
+	want := map[string]uint64{
+		"learning_off": 1, "subsession_suppressed": 1,
+		"stream_incomplete": 1, "no_terminal_message": 2,
+	}
+	var status struct {
+		LearningSkips map[string]uint64 `json:"learning_skips"`
+	}
+	if err := json.Unmarshal(snap.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(status.LearningSkips, want) {
+		t.Fatalf("skips %v want %v", status.LearningSkips, want)
+	}
+}
+
+// TestWriteJSONEncodingFallback is the response choke-point regression for
+// the second review finding 1: JSON bodies are marshaled before status and
+// headers are committed, so an unencodable value produces a content-free
+// 500 problem body instead of an empty 200 hidden behind a discarded Encode
+// error, and normal successes stay byte-identical.
+func TestWriteJSONEncodingFallback(t *testing.T) {
+	good := httptest.NewRecorder()
+	writeJSON(good, 200, fields{"ok": true})
+	if good.Code != 200 || good.Body.String() != `{"ok":true}` || good.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("normal encode: %d %s", good.Code, good.Body)
+	}
+	bad := httptest.NewRecorder()
+	writeJSON(bad, 200, fields{"score": math.Inf(1)})
+	if bad.Code != 500 || bad.Body.Len() == 0 || !strings.Contains(bad.Body.String(), `"infinitum_error"`) {
+		t.Fatalf("encode failure must yield a content-free error body, not an empty %d: %q", bad.Code, bad.Body.String())
+	}
+	if strings.Contains(bad.Body.String(), "+Inf") || strings.Contains(bad.Body.String(), "score") {
+		t.Fatalf("failed value leaked: %s", bad.Body)
+	}
+	// Error-path statuses stay reachable and unchanged: TestReadOnlySurface
+	// pins the 400/404/405/413 bodies byte-for-byte against these helpers.
+}
+
+// TestForegroundOverflowEmbedStaysUsable is the second review finding 1
+// foreground proof: an embeddings response whose first component overflows
+// float32 degrades exactly like every other malformed vector - usable
+// lexical hits, X-Infinitum-Embedding unavailable and one counted failure -
+// never a poisoned scorer or an empty 200. The background path counts the
+// same reject through TestOverflowEmbeddingStaysLexical in internal/learn.
+func TestForegroundOverflowEmbedStaysUsable(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/embeddings" {
+			io.WriteString(w, `{"data":[{"embedding":[1e100,1]}]}`)
+			return
+		}
+		t.Error("unexpected upstream call", r.URL.Path)
+	}, func(c *config.Config) { c.Embeddings.Enabled = true })
+	got := send(s, "/memory/search", `{"query":"database for reports"}`, map[string]string{"X-Infinitum-Debug": "true"})
+	if got.Code != 200 || got.Body.Len() == 0 {
+		t.Fatalf("overflow embed broke search: %d %q", got.Code, got.Body.String())
+	}
+	if !strings.Contains(got.Body.String(), "m1") {
+		t.Fatalf("lexical hits lost: %s", got.Body)
+	}
+	if got.Header().Get("X-Infinitum-Embedding") != "unavailable" || s.embedFailures.Load() != 1 {
+		t.Fatalf("foreground degrade not counted: %s %d", got.Header().Get("X-Infinitum-Embedding"), s.embedFailures.Load())
 	}
 }

@@ -1,6 +1,6 @@
 # Try the Go proxy alongside Python
 
-Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go reads a fixed memory corpus in all modes. Only the recorder can [prepare learning jobs](#prepare-learning-jobs), and only when explicitly enabled. Memory extraction, consolidation and memory management stay disabled. Choose exactly one input.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go reads a memory corpus in all modes and writes to it only in the [learn-new trial](#learn-new-memories), where it creates genuinely new memories and nothing else. Only the recorder can [prepare learning jobs](#prepare-learning-jobs). Reinforcement, refinement, supersession, topic summaries, consolidation and memory management stay disabled. Choose exactly one input.
 
 | Serve option | Database | Chat history |
 | --- | --- | --- |
@@ -82,7 +82,7 @@ Send one [complete chat](#test-recall-and-streaming) without a parent session. L
 curl -fsS http://127.0.0.1:8789/status | python3 -m json.tool
 ```
 
-Expect `jobs_enabled=true` and `learning_enabled=false`. An eligible chat adds one to `jobs.enqueued`. When preparation finishes, `jobs.published` and `jobs.queue.pending_learn_interaction` increase by one. The latter includes pending jobs from the original backup. **Pending is the expected endpoint.** Go makes no background model calls and creates no memories. Previous chats recorded with workers off are never backfilled.
+Expect `jobs_enabled=true` and `learning_enabled=false`. An eligible chat adds one to `jobs.enqueued`. When preparation finishes, `jobs.published` and `jobs.queue.pending_learn_interaction` increase by one. The latter includes pending jobs from the original backup. In this preparation-only mode, **pending is the expected endpoint.** Go makes no background model calls and creates no memories. Previous chats recorded with workers off are never backfilled. Add `--learn-new` to [continue past pending into extraction](#learn-new-memories).
 
 | Field under `jobs` | Meaning |
 | --- | --- |
@@ -99,7 +99,39 @@ Expect `jobs_enabled=true` and `learning_enabled=false`. An eligible chat adds o
 
 **Restart.** The final assistant event and the staged references commit together in the existing schema. Only Go processes `go_prepare_interaction` rows. It replaces each successful preparation in place with one pending `learn_interaction` and a fresh attempt count. Ctrl+C stops claims and allows five seconds for active work before cancellation. Restart with the same worker flag to resume unfinished preparations. Omitting the flag leaves those rows untouched. Existing Python jobs keep their status.
 
-Before opening the trial copy with Python, let `staged` and `preparing` reach zero and check `prepare_failed`. Stop Go. A Python service with learning enabled can process **all** pending learning jobs on this copy, including ones from the original backup, and send their contents to its configured learner. To return your client to the original Python service, simply restore the original URL and leave the trial database separate.
+Before opening the trial copy with Python, let `staged` and `preparing` reach zero and check `prepare_failed`. Stop Go. A Python service with learning enabled can process **all** pending learning jobs on this copy, including ones from the original backup, and send their contents to its configured learner. To return your client to the original Python service, simply restore the original URL and leave the trial database separate. With `--learn-new` active, also let `pending_eligible_learn_interaction` reach zero before the handoff.
+
+## Learn new memories
+
+This milestone extends the trial past pending. Stop the recorder and restart it on the same trial copy with one more flag.
+
+```sh
+./build/infinitum serve --record-db "$HOME/infinitum-go-trial/history.db" \
+  --config "$HOME/infinitum.yaml" --timings --job-workers 1 --learn-new
+```
+
+`--learn-new` is off by default and requires all three of a dedicated `--record-db` (never `--source` or `--snapshot`), a positive `--job-workers` count, and `learning.enabled: true` in the YAML. An incompatible combination is refused before any database is opened or mutated, naming the missing requirement. YAML keys or HTTP headers alone never enable extraction. `/status` reports `learning_enabled: true` only while this flag is active in the running process.
+
+**Enrolment.** Only chats completed while the flag was on can ever be learned. Each one records its ownership, under a `go_learn_eligible|`-prefixed key, in the same transaction that stages its prepared reference, so eligibility survives a crash before or after publication. Claims consult only those rows, never a timestamp, ID prefix, status or payload shape. Pending, running, failed and completed `learn_interaction` jobs copied from a backup stay byte-identical and the copied backlog is never drained. A store restored from a pre-learning backup therefore under-learns rather than double-learns. Every consumed job ends `done` or `failed` with a fixed content-free reason, and an interrupted claim is requeued at startup with its eligibility intact. Restarts and retries cannot duplicate a fact: the accepted write set commits atomically with the job's terminal transition, fenced on the claim, so a taken-over worker's writes roll back entirely. If the corpus changed while a job was extracting, the commit re-runs the content duplicate checks against fresh state before inserting, so two competing jobs proposing the same fact also create exactly one row.
+
+**Learning.** The worker extracts from the sanitized user and assistant text, request context and capped current-turn tool results that preparation already stored, queries nearby memories through the same retrieval engine, and calls the configured `learning.*` model (falling back to the chat's model, and to `upstream` for URL and key). It never reads injected memory blocks, hidden reasoning or the unfiltered request archive, and never executes a returned tool call. Only genuinely new memories are created, with their evidence links, one session-attributed observation and a vector when embeddings are enabled. Correction, update, reinforcement and supersession proposals create no rows. A disabled or unavailable embedding service leaves a usable lexical memory instead of a failure, and a memory is never recreated to retry an embedding. A malformed embedding response — one that is not a single complete JSON document of finite, float32-representable numbers — is rejected before anything is stored: the create still lands as a usable lexical memory counted as degraded, and a foreground search that met the same bad response still answers with lexical hits and reports the embedding as unavailable rather than serving an empty or half-scored success. The foreground response never waits for this work.
+
+**Controls.** The header contract from preparation is unchanged: explicit `X-Infinitum-Learning: off` wins over everything, then explicit `on`, then the parent-session sub-session skip under both header aliases. An incomplete or failed stream, or a chat without a usable final message, enqueues nothing, and private tool rounds never add jobs. `X-Infinitum-Memory: off` controls retrieval independently. On the same running process, a brand-new session immediately sees a committed memory in search, in `GET /memory/{id}` and in chat injection.
+
+| Field | Meaning |
+| --- | --- |
+| `jobs.learning.done`, `created` | Terminal learns and memories actually committed by this process. A create that rolls back never counts, so `created` always equals the created rows in the store. |
+| `jobs.learning.empty`, `invalid`, `duplicate`, `unsupported` | Candidates dropped as empty, unparseable output, duplicate-guard hits (decide-time checks and commit-time revalidation alike), and out-of-milestone operations, all counted apart |
+| `jobs.learning.no_model`, `no_assistant`, `empty_final` | Terminal skips that never enter a retry loop |
+| `jobs.learning.embedding_degraded`, `episodic_skips`, `lost_claims` | Vectorless-but-usable creates, including creates whose embedding response was rejected as malformed (the same rejection on a foreground query is counted in the top-level `embedding_failures` and reads back as `unavailable` in the `x-infinitum-embedding` header), deterministic episodic duplicate skips counted once whether the twin was a persisted row or a sibling in the same answer (counted in `duplicate`, listed apart as a diagnostic, never added twice), and commits refused by claim takeover |
+| `jobs.learning.retries`, `failures` | Transport-style learn retries and terminal learn failures. A payload whose evidence does not match the recorded events is rejected before any model or embedding call, ending failed immediately with its own fixed reason rather than a retry loop. |
+| `jobs.learn_recovered` | This runtime's own interrupted claims requeued at startup |
+| `jobs.queue.pending_eligible_learn_interaction` | Pending learns owned by this runtime. SQL-derived, so it survives restarts, unlike every counter above |
+| `learning_skips.*` | Mutually exclusive pre-enqueue skips per chat: `learning_off`, `subsession_suppressed`, `stream_incomplete`, `no_terminal_message` |
+
+Queue counts persist in the store. The outcome, skip and recovery counters are per-process and read zero after every restart. No diagnostic or log line carries prompts, memory text, keys or raw provider errors, and provider-supplied strings such as returned tool names, finish reasons or usage values are reduced to counts and fixed categories before they could.
+
+**Pause, resume and rollback.** Restart without the flag for preparation-only behavior: eligible jobs stay pending for this runtime or a later Python learner, and the same chats keep recording history. Restart with it to resume. Dropping the flag, or reverting the binary, is a complete rollback: memory rows are ordinary reference-schema rows that Python reads and retrieves normally, and the eligibility keys are inert to Python. The [parity lane](GO_PORT.md#reference-material-and-tests) rehearses that reopening, and `inspect` verifies Go-learned stores pass integrity and foreign-key checks.
 
 ## Check the connection
 
@@ -111,7 +143,7 @@ curl -fsS "$base/status"
 curl -fsS "$base/v1/models"
 ```
 
-Expect `runtime` to be `go` and `learning_enabled` to be false. Only `--record-db` reports `read_only=false` and `recording_enabled=true`. The status check is local. A successful model listing tests the upstream connection. If your gateway requires client credentials, include your usual authorization header on model and chat requests. With `upstream.passthrough_authorization` enabled, a client bearer token takes precedence over `upstream.api_key`. Embedding calls use only `embeddings.api_key`.
+Expect `runtime` to be `go` and `learning_enabled` to be false, which stays true only under [the learn-new flag](#learn-new-memories). Only `--record-db` reports `read_only=false` and `recording_enabled=true`. The status check is local. A successful model listing tests the upstream connection. If your gateway requires client credentials, include your usual authorization header on model and chat requests. With `upstream.passthrough_authorization` enabled, a client bearer token takes precedence over `upstream.api_key`. Embedding calls use only `embeddings.api_key`.
 
 For semantic retrieval, check `embeddings.enabled`, `embeddings.base_url` and the exact stored `embeddings.model` identifier. When enabled, `active_vectors_by_dimension` counts vectors for that model among active memories. For example, `{"1024":1939}` means 1,939 active memories have matching 1,024-dimensional vectors. An empty map means no stored model match.
 
@@ -132,7 +164,7 @@ curl -sS -iN "$base/v1/chat/completions" \
 1. Check the top hits locally. `GET /memory/{id}` returns memory details and associated evidence. Keep these responses private.
 2. Check `X-Infinitum-Memories-Injected` and `X-Infinitum-Memory-Tokens`. Expect a single final `[DONE]` in a complete stream. Retry with `"stream":false` for a JSON response. Repeat with `-H 'X-Infinitum-Memory: off'` as a control.
 3. Try your usual project, user and session headers in one client. Session pinning stays in memory for up to 64 sessions and resets on restart. Test a follow-up question, a client tool and cancellation. Private memory tool calls are handled inside Go. With the guard enabled, use a single completion per request. Go permits four tool rounds before requesting a final answer.
-4. Check `/status` again for full scans, fallbacks and embedding failures. Compare cold and repeated requests. An embedding status of `ok` means a usable vector with matching dimensions was returned. It does not guarantee a semantic hit. `unavailable`, `no-model-match` or `dimension-mismatch` can still yield lexical matches.
+4. Check `/status` again for full scans, fallbacks and embedding failures. Compare cold and repeated requests. An embedding status of `ok` means a usable vector with matching dimensions was returned. It does not guarantee a semantic hit. `unavailable`, `no-model-match` or `dimension-mismatch` can still yield lexical matches. A provider response that is not one complete JSON document of float32-representable numbers is rejected whole by the same shared decoder the learner uses — nothing partially decoded is stored or scored — so the search stays a usable lexical answer counted in `embedding_failures`, and no response is ever served as an empty success.
 
 ## Measure independent retrieval
 

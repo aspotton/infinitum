@@ -290,3 +290,30 @@ func (m Memory) Clone() Memory {
 	}
 	return m
 }
+
+type TopicCount struct {
+	Topic    string
+	Count    int
+	Earliest string
+}
+
+// TopicCounts matches database.list_topic_counts: the snapshot that feeds
+// both the extraction prompt's reusable-topic list and apply-time
+// canonicalization, ordered by active count DESC then topic ASC.
+func (s *Snapshot) TopicCounts() ([]TopicCount, error) {
+	rows, err := s.db.Query("SELECT topic,COUNT(*) AS c,MIN(created_at) FROM memories" +
+		" WHERE status='active' GROUP BY topic ORDER BY c DESC, topic ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []TopicCount
+	for rows.Next() {
+		var t TopicCount
+		if err = rows.Scan(&t.Topic, &t.Count, &t.Earliest); err != nil {
+			return nil, err
+		}
+		result = append(result, t)
+	}
+	return result, rows.Err()
+}

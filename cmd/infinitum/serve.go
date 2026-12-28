@@ -31,6 +31,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	timings := fs.Bool("timings", false, "log per-request timing and retrieval diagnostics without payloads")
 	clock := fs.String("now", "", "freeze retrieval and response timestamps at an RFC3339 instant")
 	testIDs := fs.Bool("test-ids", false, "deterministic minted request ids; requires --now")
+	learnNew := fs.Bool("learn-new", false, "extract and create new memories from chats enrolled while enabled (requires --record-db, positive --job-workers and YAML learning.enabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -63,6 +64,21 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	cfg, err := config.Load(*settings)
 	if err != nil {
 		return err
+	}
+	if *learnNew {
+		// Rejected here, before any database is opened or mutated: learning
+		// requires a dedicated copy, live workers and enabled YAML learning.
+		// Read-only --snapshot and --source modes never learn, and YAML or a
+		// header alone never enables extraction.
+		if *record == "" {
+			return errors.New("--learn-new requires --record-db (never --snapshot or --source)")
+		}
+		if *workers <= 0 {
+			return errors.New("--learn-new requires a positive --job-workers count")
+		}
+		if !cfg.Learning.Enabled {
+			return errors.New("--learn-new requires learning.enabled in the YAML config")
+		}
 	}
 	if *source != "" {
 		dir, err := os.MkdirTemp("", "infinitum-serve-")
@@ -121,16 +137,22 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		return err
 	}
 	if *workers != 0 {
-		if err := proxyServer.StartJobs(ctx, *workers); err != nil {
+		if err := proxyServer.StartJobs(ctx, *workers, *learnNew); err != nil {
 			_ = ln.Close()
 			return err
 		}
 		mode += fmt.Sprintf(", preparing jobs with %d worker(s)", *workers)
+		// The learning state is stated once, in the suffix below: appending
+		// "learning new memories" here too printed it twice per startup.
 	}
 	srv := &http.Server{Handler: proxyServer, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 90 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	done := make(chan error, 1)
-	fmt.Fprintf(log, "Infinitum Go listening on %s (%s, learning disabled)\n", ln.Addr(), mode)
+	state := "learning disabled"
+	if *learnNew {
+		state = "learning new memories"
+	}
+	fmt.Fprintf(log, "Infinitum Go listening on %s (%s, %s)\n", ln.Addr(), mode, state)
 	go func() { done <- srv.Serve(ln) }()
 	select {
 	case <-ctx.Done():

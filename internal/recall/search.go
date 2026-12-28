@@ -148,7 +148,7 @@ func cosine[T float32 | float64](a, b []float32) float64 {
 
 func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, error) {
 	tr := Trace{Mode: "full"}
-	count, err := e.cache.count()
+	count, err := e.cache.activeCount()
 	if err != nil {
 		return nil, tr, err
 	}
@@ -162,7 +162,7 @@ func (e *Engine) shortlist(q Query, f features, limit int) ([]string, Trace, err
 		terms[part] = true
 	}
 	var filters *store.ScanFilters
-	if index := e.cache.ready.Load(); index != nil {
+	if index := e.cache.fresh(); index != nil {
 		filters = index.filters
 	}
 	ids, reason, err := e.db.Shortlist(slices.Sorted(maps.Keys(terms)), string(f.normalized), ceiling, filters)
@@ -300,7 +300,17 @@ func (e *Engine) score(c store.Candidate, scorer *queryScorer, vector []float32,
 		h.Lexical = min(1, h.Lexical+.15)
 	}
 	h.Topic = scorer.topic(m.Topic)
+	// Go's min/max propagate NaN, so cosine's clamp is not a finiteness
+	// guard: an Inf component in a stored vector yields NaN scores that no
+	// JSON encoder can represent (PR #69 second review finding 1, research
+	// claim r3). The decode gate keeps such vectors out of the store; this
+	// is the score-assembly defense so a poisoned row can never reach an
+	// encoder, while the NumPy-boundary rounding for valid inputs stays
+	// byte-identical.
 	h.Semantic = cosine[float32](vector, e.vectors[m.ID])
+	if !isFinite(h.Semantic) {
+		h.Semantic = 0
+	}
 	authority := (m.Type == "goal" || m.Type == "decision") && m.Importance >= .85
 	if !authority && max(h.Semantic, h.Lexical, h.Topic) < cfg.Memory.Relevance {
 		return h, false, nil
@@ -339,5 +349,14 @@ func (e *Engine) score(c store.Candidate, scorer *queryScorer, vector []float32,
 	}
 	h.Bonus = h.User*cfg.Affinity.User + h.Project*cfg.Affinity.Project + h.CWD*cfg.Affinity.CWD
 	h.Score = min(1, (base+h.Bonus)*factor)
+	if !isFinite(h.Score) || !isFinite(h.Lexical) || !isFinite(h.Topic) || !isFinite(h.Fresh) || !isFinite(h.Evidence) {
+		// Defense in depth after the vector decode gate: a candidate whose
+		// assembled score is not a representable number (e.g. a corrupt
+		// importance column) is dropped rather than encoded (finding 1).
+		return h, false, nil
+	}
 	return h, true, nil
 }
+
+// isFinite reports whether a score component is a JSON-encodable number.
+func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }

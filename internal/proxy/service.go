@@ -12,16 +12,17 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/aspotton/infinitum/internal/config"
 	"github.com/aspotton/infinitum/internal/jobs"
+	"github.com/aspotton/infinitum/internal/learn"
 	"github.com/aspotton/infinitum/internal/recall"
 	"github.com/aspotton/infinitum/internal/store"
 )
@@ -34,7 +35,10 @@ type fields = map[string]any
 type Server struct {
 	jobs                                       *jobs.Pool
 	jobSequence                                atomic.Uint64
-	embeddingDimensions                        map[int]int
+	skipOff, skipSubsession                    atomic.Uint64
+	skipStream, skipNoMessage                  atomic.Uint64
+	learning                                   bool
+	dimensions                                 *dimensionCache
 	cfg                                        config.Config
 	db                                         *store.Snapshot
 	base                                       *recall.Engine
@@ -106,10 +110,12 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		mux:  http.NewServeMux()}
 	if cfg.Embeddings.Enabled {
-		s.embeddingDimensions, err = db.ActiveEmbeddingDimensions(cfg.Embeddings.Model)
+		dims, err := db.ActiveEmbeddingDimensions(cfg.Embeddings.Model)
 		if err != nil {
 			return nil, fmt.Errorf("embedding coverage check: %w", err)
 		}
+		s.dimensions = &dimensionCache{db: db, model: cfg.Embeddings.Model}
+		s.dimensions.cached.Store(&dimensionStamp{db.Generation(), dims})
 	}
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("GET /status", s.health)
@@ -121,15 +127,28 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 }
 
 // StartJobs runs after binding the listener and before accepting requests.
-func (s *Server) StartJobs(ctx context.Context, n int) error {
+// With learning enabled, the same worker pool consumes Go-enrolled
+// learn_interaction jobs after preparation; a second service never exists.
+func (s *Server) StartJobs(ctx context.Context, n int, learning bool) error {
 	if s.jobs != nil {
 		return errors.New("workers already running")
 	}
-	pool, err := jobs.Start(ctx, s.db, s.cfg.Learning, n, s.fixed, func() bool { return s.active.Load() > 0 })
+	var learner *learn.Learner
+	if learning {
+		now := time.Time{}
+		if s.fixed != nil {
+			now = *s.fixed
+		}
+		var err error
+		if learner, err = learn.New(s.db, s.cfg, now, s.http); err != nil {
+			return err
+		}
+	}
+	pool, err := jobs.Start(ctx, s.db, s.cfg.Learning, n, s.fixed, func() bool { return s.active.Load() > 0 }, learner)
 	if err != nil {
 		return err
 	}
-	s.jobs = pool
+	s.jobs, s.learning = pool, learning
 	return nil
 }
 
@@ -162,10 +181,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// writeJSON marshals to a buffer before committing status and headers, so
+// an unencodable value can never surface as an empty 200 with a discarded
+// Encode error after WriteHeader (PR #69 second review finding 1, research
+// claim r4; defense in depth behind the score-assembly finiteness gate). The
+// fallback body is content-free: nothing about the failed value leaks.
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		data = []byte(`{"error":{"message":"response encoding failed","type":"infinitum_error"}}`)
+		status = http.StatusInternalServerError
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(data)
 }
 
 func problem(w http.ResponseWriter, code int, msg string) {
@@ -187,7 +216,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": !s.db.Recording(), "recording_enabled": s.db.Recording(), "learning_enabled": false, "fts_enabled": s.db.FTS,
+	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": !s.db.Recording(), "recording_enabled": s.db.Recording(), "learning_enabled": s.learning, "fts_enabled": s.db.FTS,
 		"embeddings_enabled": s.cfg.Embeddings.Enabled, "tokenizer": s.tokenizer}
 	if r.URL.Path == "/status" {
 		count, err := s.db.ActiveCount()
@@ -197,7 +226,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		}
 		h["active_memories"] = count
 		if s.cfg.Embeddings.Enabled {
-			h["active_vectors_by_dimension"] = s.embeddingDimensions
+			h["active_vectors_by_dimension"] = s.activeDimensions()
 		}
 		h["jobs_enabled"] = s.jobs != nil
 		if s.jobs != nil {
@@ -219,6 +248,14 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			h["recorded_events"] = s.recordedEvents.Load()
 			h["recorded_injections"] = s.recordedLinks.Load()
 			h["recording_failures"] = s.recordFailures.Load()
+			if s.jobs != nil {
+				// Mutually exclusive per chat: exactly one reason wins by
+				// precedence. Per-process counters, zero on restart.
+				h["learning_skips"] = map[string]uint64{
+					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),
+					"stream_incomplete": s.skipStream.Load(), "no_terminal_message": s.skipNoMessage.Load(),
+				}
+			}
 		}
 	}
 	writeJSON(w, 200, h)
@@ -269,6 +306,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 
 type turn struct {
 	preparation *store.InteractionJob
+	skipReason  string
 	ordinal     uint64
 	*Server
 	r                                                  *http.Request
@@ -285,7 +323,8 @@ type turn struct {
 	client                                             map[string]bool
 	guard                                              bool
 	results                                            []string
-	streamStarted                                      bool
+	streamStarted, chatTracked, jobStaged              bool
+	streamWanted                                       bool
 }
 
 func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
@@ -343,6 +382,7 @@ func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond)
 func (t *turn) end() {
 	if t.jobs != nil {
 		t.jobs.ForegroundFinished()
+		t.countLearningSkip()
 	}
 	t.active.Add(-1)
 	t.completed.Add(1)
@@ -416,27 +456,88 @@ func (t *turn) embed(text string) []float32 {
 	if resp.StatusCode/100 != 2 {
 		return []float32{}
 	}
-	var out struct {
-		Data []struct {
-			Embedding []float32 `json:"embedding"`
-		} `json:"data"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out) != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+	// The same raw-JSON validator the learner uses: a null or non-numeric
+	// component must degrade, never arrive as silent zeros (PR #69 defect 6).
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, learn.MaxEmbeddingResponse+1))
+	if err != nil || len(raw) > learn.MaxEmbeddingResponse {
 		return []float32{}
 	}
-	v := out.Data[0].Embedding
-	for _, x := range v {
-		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
-			return []float32{}
-		}
+	v, err := learn.DecodeEmbedding(raw)
+	if err != nil {
+		return []float32{}
 	}
-	if len(t.embeddingDimensions) == 0 {
+	dims := t.activeDimensions()
+	if len(dims) == 0 {
 		t.embedState = "no-model-match"
-	} else if t.embeddingDimensions[len(v)] == 0 {
+	} else if dims[len(v)] == 0 {
 		t.embedState = "dimension-mismatch"
 		return []float32{}
 	} else {
 		t.embedState = "ok"
 	}
 	return v
+}
+
+// countLearningSkip records exactly one reason per tracked chat, by
+// precedence: explicit off, suppressed sub-session, then the terminal
+// outcome. Diagnostics never carry user content.
+func (t *turn) countLearningSkip() {
+	if !t.chatTracked || t.jobStaged {
+		return
+	}
+	switch t.skipReason {
+	case "learning_off":
+		t.skipOff.Add(1)
+	case "subsession_suppressed":
+		t.skipSubsession.Add(1)
+	case "":
+		if t.streamWanted && !t.jobStaged {
+			t.skipStream.Add(1)
+		} else {
+			t.skipNoMessage.Add(1)
+		}
+	}
+}
+
+// dimensionCache replaces the historical read-once coverage map so the
+// dimension gate and /status coverage stay coherent with learning commits
+// (U3). Recording never advances the generation, so a fixed snapshot keeps
+// the old zero-cost profile; a commit reloads exactly once at next use.
+type dimensionCache struct {
+	db       *store.Snapshot
+	model    string
+	building sync.Mutex
+	cached   atomic.Pointer[dimensionStamp]
+}
+
+type dimensionStamp struct {
+	generation uint64
+	dims       map[int]int
+}
+
+// activeDimensions is best-effort diagnostics and gating: a failed reload
+// keeps the last known coverage rather than failing the request.
+func (s *Server) activeDimensions() map[int]int {
+	if s.dimensions == nil {
+		return nil
+	}
+	d := s.dimensions
+	generation := d.db.Generation()
+	if v := d.cached.Load(); v != nil && v.generation == generation {
+		return v.dims
+	}
+	d.building.Lock()
+	defer d.building.Unlock()
+	if v := d.cached.Load(); v != nil && v.generation == d.db.Generation() {
+		return v.dims
+	}
+	dims, err := d.db.ActiveEmbeddingDimensions(d.model)
+	if err != nil {
+		if v := d.cached.Load(); v != nil {
+			return v.dims
+		}
+		return nil
+	}
+	d.cached.Store(&dimensionStamp{generation, dims})
+	return dims
 }
