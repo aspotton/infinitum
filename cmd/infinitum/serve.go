@@ -31,6 +31,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	timings := fs.Bool("timings", false, "log per-request timing and retrieval diagnostics without payloads")
 	clock := fs.String("now", "", "freeze retrieval and response timestamps at an RFC3339 instant")
 	testIDs := fs.Bool("test-ids", false, "deterministic minted request ids; requires --now")
+	summaries := fs.Bool("topic-summaries", false, "refresh summaries for newly changed topics (requires --learn-evolve and learning.topic_summaries)")
 	evolve := fs.Bool("learn-evolve", false, "create, reinforce, refine and supersede memories from newly enrolled chats on a dedicated --record-db")
 	learnNew := fs.Bool("learn-new", false, "extract and create new memories from chats enrolled while enabled (requires --record-db, positive --job-workers and YAML learning.enabled)")
 	if err := fs.Parse(args); err != nil {
@@ -70,6 +71,15 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		return errors.New("select either --learn-new or --learn-evolve")
 	}
 	cfg.Learning.Evolve = *evolve
+	cfg.Learning.Summary.Run = *summaries
+	if *summaries {
+		if !*evolve {
+			return errors.New("--topic-summaries requires --learn-evolve")
+		}
+		if err := cfg.Learning.Summary.Validate(); err != nil {
+			return err
+		}
+	}
 	learning := *learnNew || *evolve
 	if learning {
 		flagName := "--learn-new"
@@ -167,6 +177,9 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	state := "learning disabled"
 	if *evolve {
 		state = "memory evolution enabled"
+		if *summaries {
+			state += " with topic summaries"
+		}
 	} else if *learnNew {
 		state = "learning new memories"
 	}

@@ -282,7 +282,7 @@ func (l *Learner) LearnEnrolled(ctx context.Context, payload []byte, request str
 	}
 
 	if l.cfg.Learning.Evolve {
-		return l.evolutionResult(p.RequestID, items, topicCounts, nearby, rc, sources, session), nil
+		return l.evolutionResult(p.RequestID, model, items, topicCounts, nearby, rc, sources, session), nil
 	}
 	var writes []store.MemoryRow
 	for _, item := range items {

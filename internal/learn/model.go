@@ -47,6 +47,10 @@ type chatResponse struct {
 // configured credentials are used, never a caller bearer token, and no
 // prompt, body or provider error text is logged or returned.
 func (l *Learner) chatCompletion(ctx context.Context, model, prompt string) (*chatResponse, error) {
+	return l.completion(ctx, model, "You are a conservative persistent-memory extraction engine. Output strict JSON directly in assistant content. Do not call tools or functions.", prompt, l.cfg.Learning.MaxTokens)
+}
+
+func (l *Learner) completion(ctx context.Context, model, system, prompt string, maxTokens int) (*chatResponse, error) {
 	base := l.cfg.Learning.BaseURL
 	if base == "" {
 		base = l.cfg.Upstream.BaseURL
@@ -59,13 +63,13 @@ func (l *Learner) chatCompletion(ctx context.Context, model, prompt string) (*ch
 	}
 	body["model"] = model
 	body["messages"] = []map[string]string{
-		{"role": "system", "content": "You are a conservative persistent-memory extraction engine. Output strict JSON directly in assistant content. Do not call tools or functions."},
+		{"role": "system", "content": system},
 		{"role": "user", "content": prompt},
 	}
 	body["temperature"] = 0.0
 	body["stream"] = false
-	if l.cfg.Learning.MaxTokens > 0 {
-		body["max_tokens"] = l.cfg.Learning.MaxTokens
+	if maxTokens > 0 {
+		body["max_tokens"] = maxTokens
 	}
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -231,6 +235,12 @@ func ValidateBaseURL(base string) error {
 // a text-part list; tool_calls and function_call are kept as untrusted data
 // metadata only, and a call is never executed.
 func extractAssistant(body *chatResponse) (string, map[string]json.RawMessage) {
+	return assistantParts(body, false)
+}
+
+// Only final text is eligible for a plain-text topic summary. Some
+// providers put reasoning alongside it in separate text-bearing parts.
+func assistantParts(body *chatResponse, finalOnly bool) (string, map[string]json.RawMessage) {
 	if body == nil || len(body.Choices) == 0 {
 		return "", nil
 	}
@@ -245,10 +255,13 @@ func extractAssistant(body *chatResponse) (string, map[string]json.RawMessage) {
 			var out []string
 			for _, part := range parts {
 				var obj struct {
+					Type string  `json:"type"`
 					Text *string `json:"text"`
 				}
 				if json.Unmarshal(part, &obj) == nil && obj.Text != nil {
-					out = append(out, *obj.Text)
+					if !finalOnly || obj.Type == "" || obj.Type == "text" || obj.Type == "output_text" {
+						out = append(out, *obj.Text)
+					}
 				}
 			}
 			text = strings.Join(out, "\n")
