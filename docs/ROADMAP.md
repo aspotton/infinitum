@@ -6,11 +6,28 @@ The phases are ordered so each one can be built and validated independently.
 
 ---
 
+## Go runtime milestones
+
+The Go migration has a separate sequence from the product phases below. The [Python runtime](ARCHITECTURE.md#python-runtime) still owns the live database and release images. Completed Go milestones describe capabilities in the source tree that can be exercised on a dedicated trial copy. They do not indicate production cutover.
+
+| Milestone | State | Scope and completion check |
+| --- | --- | --- |
+| 1–3 | Implemented | [Single binary, snapshots, retrieval and HTTP](GO_PORT.md). Compare search, context, streaming and tool behavior with Python. |
+| 4 | Implemented | [Chat recording](GO_HTTP.md#record-chat-history). Preserve events, requests and injected memory links. |
+| 5 | Implemented | [Background jobs](GO_HTTP.md#prepare-learning-jobs) and [create-only learning](GO_HTTP.md#learn-new-memories). Recover interrupted Go work and verify evidence. |
+| 6 | Implemented | [Memory evolution](GO_PORT.md#memory-evolution). Reinforce, refine and supersede with evidence, history and immediate invalidation. |
+| 7 | Implemented, opt-in | [Incremental summaries](GO_PORT.md#incremental-topic-summaries). Compare bounded prompts, fallback, recovery and concurrent corrections. Confirm refresh behavior with a local model on a private copy before cutover. |
+| 8 | Next | **Memory lifecycle and maintenance.** Record access timestamps before enabling episodic retirement. Test retention boundaries, embedding backfill, event compression and completed-job cleanup. Keep raw evidence and dirty topics recoverable. |
+| 9 | Planned | **Topic consolidation.** Port bounded clustering, conflict reporting, guarded merges and resumable checkpoints. Compare decisions and evidence against Python. |
+| 10 | Planned | **Production transition.** Finish schema initialization and migration, API and administrative coverage, backlog handoff, real-client validation, backup and rollback drills, binary releases and Docker packaging. Retain Python through the rollback window. |
+
+Use [the trial guide](GO_HTTP.md) for local validation and [the cutover checklist](GO_PORT.md#before-switching-the-live-writer) before changing the live writer.
+
 ## Progress at a glance
 
-Status as of **v0.6.0 (2026-10-09)**. A checked box means the item is shipped; unchecked headings with checked sub-items are partially complete. Details and caveats live in each section below.
+The checklist tracks the Python product phases. Go progress is tracked [separately](#go-runtime-milestones). A checked box means the item is shipped; unchecked headings with checked sub-items are partially complete. Details and caveats live in each section below.
 
-The recommended execution order for the next releases is the evidence-ranked **Immediate next work** section below (N1–N7), which supersedes any implicit ordering in the phase list.
+The recommended execution order for product work is the evidence-ranked **Immediate next work** section below (N1–N7), which supersedes any implicit ordering in the phase list.
 
 - [x] **Phase 0 — Global intelligent memory** — shipped by v0.3
   - [x] Event-sourced global memory, hybrid retrieval, bounded context compilation, async learning

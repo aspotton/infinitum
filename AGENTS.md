@@ -195,6 +195,12 @@ Before packaging a release, verify at minimum:
 - an older SQLite DB opened via an explicit path still migrates in place;
 - all tests pass.
 
+## Go migration
+
+See [Go runtime milestones](docs/ROADMAP.md#go-runtime-milestones), the [implementation notes](docs/GO_PORT.md) and [trial guide](docs/GO_HTTP.md). The Go binary lives under `cmd/infinitum` and `internal/`. Keep the Python reference and pinned corpus intact. Run `make go-check PYTHON=.venv/bin/python3` and `go test -race ./...` for runtime changes.
+
+Learning and summary jobs must retain enrollment and claim checks. Keep model calls outside database transactions. Preserve dirty revisions on errors and invalidate session context when a summary changes. The [summary comparison](parity/summaries.py) includes a correction that commits during generation.
+
 ## Roadmap direction
 
 Read `docs/ROADMAP.md` before implementing larger features. The recommended next-release order is the evidence-ranked **Immediate next work (N1–N7)** section in `docs/ROADMAP.md` (topic canonicalization and FTS-first retrieval candidates are implemented; live embeddings/tools decision, evidence features in ranking, outcome signals v0, history/event drill-down tools, PROJECT-vs-GLOBAL hard eligibility remain); N2's `extra_predicate_sql` candidate seam is where N7's eligibility predicate drops in. Key future work includes:

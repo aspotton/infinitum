@@ -22,14 +22,14 @@ flowchart TD
 
 ### Go recording trial
 
-The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database. Its only writes are inserts into `requests`, `events` and `request_memories`. The exclusive connection keeps retrieval caches valid. Each transaction ends before the next network call.
+The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database. The foreground path records `requests`, `events` and `request_memories`. The recorder holds an exclusive SQLite connection for the trial. Each transaction ends before the next network call.
 
 1. Validate and compile the request. Keep the caller's original messages separate from the injected prompt. A generated session ID supplies provenance only.
 2. Commit the request, `request.received`, `message.user` and all selected links together. Each link retains the one-based rank, retrieval score and rendered token cost. Session cache hits reuse the same selection. Memory-off requests retain the transcript without links.
 3. Persist private `memory.tool_call` events between rounds. Keep mixed-call evidence before filtering the client response. Strip memory echoes from derived text and preserve the original input array. Event content longer than 2,048 characters uses the same XZ format as Python.
 4. Commit `message.assistant` before sending the final JSON or stream terminator. Partial streams are marked incomplete. A failed upstream HTTP request can leave the initial transaction without an assistant reply. Each received chat has its own ID, including client retries.
 
-The Go recorder leaves access timestamps, derived memories, embeddings and job state untouched. Python still handles learning and database initialization.
+With no workers this completes recording. With `--job-workers`, the terminal transaction also stages references for eligible turns. [Create-only learning](GO_HTTP.md#learn-new-memories) adds new memories and evidence. [Evolution](GO_HTTP.md#evolve-existing-memories) can update or replace existing memories, including the associated indexes and topic invalidation. [Summary refresh](GO_HTTP.md#refresh-topic-summaries) is an additional choice in evolution mode. Python still initializes the schema and owns the live store.
 
 ### Context compilation
 
@@ -246,6 +246,30 @@ flowchart TD
 ```
 
 The dirty set is revision-safe: if the same memory changes again while a summary call is running, the newer dirty revision is retained for a follow-up job. Initial topic creation uses a bounded bootstrap sample; subsequent updates do not grow with total topic size.
+
+#### Go summary worker
+
+The Go trial schedules only changes enrolled on the dedicated copy. The worker releases SQLite before calling the model. An edit can proceed during that call and changes the topic revision even under a frozen clock.
+
+```mermaid
+flowchart TD
+    A[Commit memory and mark topic] --> B[Coalesce refresh job]
+    B --> C[Claim due batch]
+    C --> D{Enough active facts?}
+    D -->|Yes| E[Request bounded summary]
+    D -->|No| F{Same claim and revision?}
+    E -->|Final text| F
+    E -->|Empty answer| G[Use active facts]
+    G --> F
+    E -->|Request failed| H[Keep changes for retry]
+    F -->|Yes| I[Commit result and acknowledge batch]
+    F -->|New edit| B
+    F -->|Lost claim| J[Discard response]
+    I -->|More changes| B
+    I -->|Text changed| K[Invalidate chat context]
+```
+
+The [Go worker design](GO_PORT.md#incremental-topic-summaries) explains enrollment, stale response handling, and why a summary update leaves vector and full-scan caches intact.
 
 ### Episodic lifecycle
 
