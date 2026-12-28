@@ -106,7 +106,7 @@ func TestEvolutionSameResponseCorrectionWins(t *testing.T) {
 		map[string]any{"content": old.Content, "topic": "deploy", "operation_hint": "reinforce", "reinforces_memory_id": "a"},
 		map[string]any{"content": "Juniper now uses Nomad instead.", "topic": "deploy", "operation_hint": "supersede", "supersedes_memory_ids": []any{"a"}, "explicit_correction": true},
 	}
-	res := f.learner.evolutionResult("r", proposals, nil, []recall.Hit{{Memory: old.Memory}}, requestContext{}, nil, nil)
+	res := f.learner.evolutionResult("r", "test", proposals, nil, []recall.Hit{{Memory: old.Memory}}, requestContext{}, nil, nil)
 	plan, err := res.Evolution(t.Context())
 	if err != nil || len(plan.Changes) != 1 || plan.Changes[0].Kind != store.Replace || plan.Duplicates != 1 {
 		t.Fatal(plan, err)

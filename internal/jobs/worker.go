@@ -30,6 +30,7 @@ type backend interface {
 }
 
 type Pool struct {
+	summary                                           *summaryWorker
 	queue                                             backend
 	cfg                                               config.Learning
 	learner                                           *learn.Learner
@@ -75,7 +76,12 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 	var q *store.Queue
 	var recovered, learnRecovered int64
 	var err error
-	if learner == nil {
+	if cfg.Summary.Run {
+		if !cfg.Evolve || learner == nil {
+			return nil, errors.New("topic summaries require memory evolution")
+		}
+		q, recovered, learnRecovered, err = db.OpenQueueSummaries(ctx, cfg.Summary)
+	} else if learner == nil {
 		q, recovered, err = db.OpenQueue(ctx)
 	} else if cfg.Evolve {
 		q, recovered, learnRecovered, err = db.OpenQueueEvolution(ctx)
@@ -97,6 +103,9 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 	if fixed != nil {
 		// Pinned fixtures still need advancing leases and retry deadlines.
 		p.now = func() time.Time { return fixed.Add(time.Since(p.start)) }
+	}
+	if cfg.Summary.Run {
+		p.summary = &summaryWorker{q: q}
 	}
 	p.run(shutdownGrace)
 	return p, nil
@@ -204,6 +213,13 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 			learning["episodic_skips"] = p.episodic.Load()
 		}
 		out["learning"] = learning
+		if p.summary != nil {
+			view, err := p.summary.status(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out["summaries"] = view
+		}
 	}
 	return out, nil
 }
@@ -234,6 +250,11 @@ func (p *Pool) loop(polls, work context.Context) {
 					p.storeErrors.Add(1)
 				} else if c != nil {
 					p.processLearn(work, c)
+					// Offer a due refresh one turn even with a learn backlog.
+					p.pollSummary(polls, work, lease)
+					continue
+				}
+				if p.pollSummary(polls, work, lease) {
 					continue
 				}
 			}
@@ -406,6 +427,7 @@ func (p *Pool) commitEvolution(ctx context.Context, c *store.Claim, res learn.Re
 		if err != nil {
 			return err
 		}
+		plan.ScheduleTime = p.now()
 		stats, err := p.queue.CommitEvolution(ctx, c, plan, p.stamp())
 		if errors.Is(err, store.ErrCorpusChanged) {
 			continue

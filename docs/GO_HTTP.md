@@ -1,6 +1,6 @@
 # Try the Go proxy alongside Python
 
-Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Only the two explicit learning flags write to the memory corpus. Topic summary generation, consolidation and administrative memory writes remain disabled. Choose exactly one database input.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Only the two explicit learning flags write to the memory corpus. Evolution also supports [opt-in summary refresh](#refresh-topic-summaries). Consolidation and administrative memory writes remain disabled. Choose exactly one database input.
 
 | Serve option | Database | Chat history |
 | --- | --- | --- |
@@ -171,6 +171,47 @@ A refinement keeps the original validity window. A correction preserves the pred
 Only jobs enrolled in this mode can evolve memories. Create-only jobs, preparation-only jobs and copied Python work retain their original permissions. The total pending count includes jobs from other modes. Check `jobs.queue.pending_eligible_learn_interaction` for pending work in this mode. Restart with the same flag to resume an interrupted evolution job.
 
 To leave the trial, point the client back at Python and stop Go. Switching flags pauses pending jobs in the other mode. It does not undo committed changes. Keep the trial file separate. Nothing is synchronized back to Python. Recreate the trial from a fresh snapshot under a new filename if you need a clean baseline.
+
+## Refresh topic summaries
+
+This optional worker keeps topic summaries current as Go learns. It shares the evolution worker pool and the configured learning endpoint. A summary request can include information from several memories in the global corpus. Use a trusted model endpoint and a private trial copy.
+
+Build once and create a new copy. If you already have a dedicated evolution copy, stop the earlier trial and use that path with `--record-db` instead. The snapshot command refuses to overwrite a file.
+
+```sh
+make go-build
+install -d -m 700 "$HOME/infinitum-go-trial"
+./build/infinitum snapshot --source "$HOME/infinitum.db" \
+  --out "$HOME/infinitum-go-trial/summaries.db"
+```
+
+Start or resume the trial with both flags.
+
+```sh
+./build/infinitum serve \
+  --record-db "$HOME/infinitum-go-trial/summaries.db" \
+  --config "$HOME/infinitum.yaml" \
+  --job-workers 1 --learn-evolve --topic-summaries --timings
+```
+
+Keep `learning.enabled` and `learning.topic_summaries` true. Both default to true. The CLI still requires explicit opt-in. Startup rejects `--topic-summaries` with `--learn-new` or without `--learn-evolve`. See [configuration and bounds](CONFIGURATION.md#go-topic-summary-settings).
+
+### Check a refresh
+
+1. Check `curl -fsS http://127.0.0.1:8789/status`. Expect `evolution_enabled` and `topic_summaries_enabled` to be true. Inspect [jobs.summaries](API.md#go-summary-diagnostics).
+2. Using one client at `http://127.0.0.1:8789/v1`, give three distinct durable facts about the same new topic. Allow the learner to finish. Confirm it actually created three active memories under one topic. Repeating one fact usually reinforces that memory.
+3. Leave the proxy idle. By default three distinct pending changes make a refresh due immediately. Smaller batches wait 60 seconds after the last change. The upstream idle grace still applies. Topics with fewer than three active memories consume the batch without calling the model. Check that `queue.dirty` drains and `written` increases for a new summary.
+4. Correct one of the facts. Once the learning job commits, the obsolete summary should disappear. Once a new summary commits, a relevant follow-up in the same session can use the new text. Relevance and token budget still govern injection. A live model decides which memories to propose.
+
+For a deterministic check, run `.venv/bin/python3 -m parity.summaries --binary build/infinitum` in the [development environment](GO_PORT.md#build-and-test). It uses temporary databases and local scripted endpoints. It needs neither your database nor a running model.
+
+### Pause and recover
+
+Restart without `--topic-summaries` to pause refreshes. Evolution can still clear stale summary text when a fact changes. Restart with both flags to resume owned work. The worker processes changes marked while the flag was enabled. It leaves copied Python jobs and unrelated older changes alone. Enabling the flag does not summarize every existing topic.
+
+A model transport failure follows the learning retry budget. An empty answer uses a bounded fallback from active facts. A terminal failure leaves the changes pending for a future edit to the topic. Inspect `queue.failed` and `queue.dirty` together. A subsequent successful job can drain the dirty rows while the historical failed row remains.
+
+For rollback, stop Go and return the client to Python on the original database. The trial never synchronizes changes back. A Python worker opened on a trial file can consume its pending jobs. Keep any reopening test on a further disposable copy.
 
 ## Check the connection
 

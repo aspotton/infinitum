@@ -4,6 +4,8 @@ Everything Infinitum persists lives in ordinary files you own on the host: one
 config file and one database directory. The container is disposable — remove it,
 re-run it, and the memory store is exactly where you left it.
 
+The release image runs Python. The [Go development binary](GO_HTTP.md#refresh-topic-summaries) runs separately on the host. Use the host path of the mounted SQLite file as the snapshot source and a separate trial path for `--record-db`. Never use the live mount as the Go recording destination.
+
 ## 1. Image
 
 Release images are published automatically when a GitHub release is published:

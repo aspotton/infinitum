@@ -14,7 +14,7 @@ import (
 
 // Only the original prompt authorizes named edits. In particular a retry may
 // discover a new compatible fact, but it cannot expand this set of targets.
-func (l *Learner) evolutionResult(request string, items []any, topics []store.TopicCount, nearby []recall.Hit, rc requestContext, sources []string, session *string) Result {
+func (l *Learner) evolutionResult(request, model string, items []any, topics []store.TopicCount, nearby []recall.Hit, rc requestContext, sources []string, session *string) Result {
 	shown := make(map[string]store.Memory, len(nearby))
 	for _, h := range nearby {
 		shown[h.Memory.ID] = h.Memory
@@ -41,7 +41,7 @@ func (l *Learner) evolutionResult(request string, items []any, topics []store.To
 	}
 	slices.SortStableFunc(candidates, func(a, b candidate) int { return priority(a) - priority(b) })
 	return Result{Evolution: func(ctx context.Context) (store.EvolutionPlan, error) {
-		plan := store.EvolutionPlan{Request: request, Generation: l.db.Generation()}
+		plan := store.EvolutionPlan{Request: request, SummaryModel: model, Generation: l.db.Generation()}
 		reserved := make(map[string]bool)
 		for _, c := range candidates {
 			if err := ctx.Err(); err != nil {

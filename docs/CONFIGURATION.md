@@ -42,6 +42,28 @@ A working setup needs only the two `upstream:` keys below; every other setting s
 | `learning.consolidation_max_tokens` | `2048` | token cap for the consolidation generation itself |
 | `retrieval_weights.evidence` | `0.0` | dormant corroboration term: reorder gate-passed memories by independently evidenced sessions |
 
+## Go topic summary settings
+
+The [Go trial](GO_HTTP.md#refresh-topic-summaries) reads the same `learning` keys listed above. To enable refresh, start `serve` with `--record-db` on a dedicated copy, positive `--job-workers`, `--learn-evolve` and `--topic-summaries`. YAML alone leaves Go refresh off. Merge any settings into the existing `learning` mapping.
+
+```yaml
+learning:
+  enabled: true
+  topic_summaries: true
+  topic_summary_min_memories: 3
+  topic_summary_debounce_seconds: 60
+  topic_summary_update_threshold: 3
+  topic_summary_max_changed_memories: 6
+  topic_summary_context_memories: 4
+  topic_summary_bootstrap_max_memories: 8
+  topic_summary_max_tokens: 512
+  topic_summary_fallback_memories: 12
+```
+
+Go checks the refresh settings before opening a writable copy. Minimum active memories and the distinct-change threshold must be positive. Debounce accepts 0–86,400 seconds. Changed, bootstrap and fallback batches accept 1–256 memories. Context accepts 0–256. The summary output budget accepts 1–65,536 tokens.
+
+`learning.model` overrides the model recorded for the latest eligible edit. Without an override, the worker uses the recorded model. The learning endpoint, key, extra body, timeout, idle grace and retry settings apply to both extraction and summaries. The summary token cap is independent of extraction's `learning.max_tokens`. See [diagnostics](API.md#go-summary-diagnostics).
+
 ## Minimal config
 
 ```yaml

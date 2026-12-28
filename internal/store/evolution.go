@@ -32,6 +32,8 @@ const (
 )
 
 type EvolutionPlan struct {
+	SummaryModel              string
+	ScheduleTime              time.Time
 	Duplicates, EpisodicSkips int
 	Request                   string
 	Generation                uint64
@@ -123,7 +125,7 @@ func (q *Queue) CommitEvolution(ctx context.Context, c *Claim, plan EvolutionPla
 			}
 		}
 		for _, change := range plan.Changes {
-			if err := q.applyChange(ctx, tx, plan.Request, change, stamp, &stats); err != nil {
+			if err := q.applyChange(ctx, tx, plan, change, stamp, &stats); err != nil {
 				return err
 			}
 		}
@@ -149,7 +151,7 @@ func currentTarget(ctx context.Context, tx *sql.Tx, expected Memory) (Memory, bo
 	return current, ok, err
 }
 
-func (q *Queue) applyChange(ctx context.Context, tx *sql.Tx, request string, change Change, stamp string, stats *EvolutionStats) error {
+func (q *Queue) applyChange(ctx context.Context, tx *sql.Tx, plan EvolutionPlan, change Change, stamp string, stats *EvolutionStats) error {
 	row := change.Row
 	if (change.Kind == Create && len(change.Targets) != 0) ||
 		(change.Kind == Replace && len(change.Targets) == 0) ||
@@ -183,7 +185,7 @@ func (q *Queue) applyChange(ctx context.Context, tx *sql.Tx, request string, cha
 		}
 		if change.Kind != Reinforce {
 			var stale bool
-			if err := tx.QueryRowContext(ctx, newerEvidence, current.ID, request).Scan(&stale); err != nil {
+			if err := tx.QueryRowContext(ctx, newerEvidence, current.ID, plan.Request).Scan(&stale); err != nil {
 				return err
 			}
 			if stale {
@@ -194,7 +196,7 @@ func (q *Queue) applyChange(ctx context.Context, tx *sql.Tx, request string, cha
 		target = current
 	}
 	if change.Kind == Reinforce || change.Kind == Refine {
-		return q.updateTarget(ctx, tx, target, change, stamp, stats)
+		return q.updateTarget(ctx, tx, plan, target, change, stamp, stats)
 	}
 	id, err := createMemoryTx(ctx, tx, q.store, row, stamp)
 	if err != nil {
@@ -210,18 +212,18 @@ func (q *Queue) applyChange(ctx context.Context, tx *sql.Tx, request string, cha
 				return err
 			}
 		}
-		if err := markTopic(ctx, tx, old.Topic, old.ID, stamp, true); err != nil {
+		if err := q.markTopic(ctx, tx, plan, old.Topic, old.ID, stamp, true); err != nil {
 			return err
 		}
 		stats.Superseded++
 	}
-	return markTopic(ctx, tx, row.Topic, id, stamp, change.Kind == Replace)
+	return q.markTopic(ctx, tx, plan, row.Topic, id, stamp, change.Kind == Replace)
 }
 
 // Updates retain the original ID, creation and observation timestamps,
 // evidence chain and validity window. No duplicate observation can boost
 // confidence. A replayed refine can still converge the wording.
-func (q *Queue) updateTarget(ctx context.Context, tx *sql.Tx, old Memory, change Change, stamp string, stats *EvolutionStats) error {
+func (q *Queue) updateTarget(ctx context.Context, tx *sql.Tx, plan EvolutionPlan, old Memory, change Change, stamp string, stats *EvolutionStats) error {
 	row := change.Row
 	fresh, err := recordEvidence(ctx, tx, old.ID, row, stamp, old.Confidence)
 	if err != nil {
@@ -274,18 +276,24 @@ func (q *Queue) updateTarget(ctx context.Context, tx *sql.Tx, old Memory, change
 	} else {
 		stats.Reinforced++
 	}
-	return markTopic(ctx, tx, old.Topic, old.ID, stamp, rewrite)
+	return q.markTopic(ctx, tx, plan, old.Topic, old.ID, stamp, rewrite)
 }
 
-// Do not synthesize a new summary or run a summary worker here. Retain a
-// durable delta for incremental refresh, and suppress stale wording now.
-func markTopic(ctx context.Context, tx *sql.Tx, topic, id, stamp string, invalidate bool) error {
+// Suppress obsolete wording immediately. The optional summary job is part
+// of this same commit, so a crash cannot separate a change from its refresh.
+func (q *Queue) markTopic(ctx context.Context, tx *sql.Tx, plan EvolutionPlan, topic, id, stamp string, invalidate bool) error {
 	if _, err := tx.ExecContext(ctx, dirtyTopic, topic, id, stamp); err != nil {
 		return err
 	}
 	if invalidate {
-		_, err := tx.ExecContext(ctx, clearSummary, stamp, topic, topic)
+		if _, err := tx.ExecContext(ctx, clearSummary, stamp, topic, topic); err != nil {
+			return err
+		}
+	}
+	if q.summaries == nil {
+		// Paused changes are not eligible, even under an identical pinned clock.
+		_, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE key=?", summaryDirty+id)
 		return err
 	}
-	return nil
+	return q.summaries.schedule(ctx, tx, topic, id, stamp, plan.SummaryModel, plan.ScheduleTime)
 }

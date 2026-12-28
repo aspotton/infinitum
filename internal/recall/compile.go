@@ -176,7 +176,7 @@ func (e *Engine) Compile(req CompileRequest) (Compiled, error) {
 	// in-flight commit cannot make a stale result look current (PR #69
 	// defect 4). take still validates the stored stamp against the current
 	// generation, so a wrong-generation pin can never serve.
-	gen := e.db.Generation()
+	gen := e.db.ContextGeneration()
 	var ck key
 	if req.Session != nil {
 		ck = key{*req.Session, req.Context.User, req.Context.Project}

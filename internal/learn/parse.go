@@ -44,31 +44,7 @@ func parseJSON(text string) map[string]any {
 // arguments that already match the memory-extraction shape are accepted;
 // arbitrary tool calls are ignored and nothing is ever executed.
 func payloadFromToolCalls(meta map[string]json.RawMessage) map[string]any {
-	if meta == nil {
-		return nil
-	}
-	var payloads []any
-	if raw, ok := meta["tool_calls"]; ok {
-		var calls []struct {
-			Function struct {
-				Arguments json.RawMessage `json:"arguments"`
-			} `json:"function"`
-		}
-		if json.Unmarshal(raw, &calls) == nil {
-			for _, call := range calls {
-				payloads = append(payloads, decodeArguments(call.Function.Arguments))
-			}
-		}
-	}
-	if raw, ok := meta["function_call"]; ok {
-		var fn struct {
-			Arguments json.RawMessage `json:"arguments"`
-		}
-		if json.Unmarshal(raw, &fn) == nil {
-			payloads = append(payloads, decodeArguments(fn.Arguments))
-		}
-	}
-	for _, payload := range payloads {
+	for _, payload := range toolArguments(meta) {
 		if text, isString := payload.(string); isString {
 			// Python first tries a strict json.loads of the string (which may
 			// legitimately return a bare list), then the fenced fallback.
@@ -97,6 +73,35 @@ func payloadFromToolCalls(meta map[string]json.RawMessage) map[string]any {
 		}
 	}
 	return nil
+}
+
+// Decode candidate arguments as data. No call is ever dispatched.
+func toolArguments(meta map[string]json.RawMessage) []any {
+	if meta == nil {
+		return nil
+	}
+	var payloads []any
+	if raw, ok := meta["tool_calls"]; ok {
+		var calls []struct {
+			Function struct {
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"function"`
+		}
+		if json.Unmarshal(raw, &calls) == nil {
+			for _, call := range calls {
+				payloads = append(payloads, decodeArguments(call.Function.Arguments))
+			}
+		}
+	}
+	if raw, ok := meta["function_call"]; ok {
+		var fn struct {
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if json.Unmarshal(raw, &fn) == nil {
+			payloads = append(payloads, decodeArguments(fn.Arguments))
+		}
+	}
+	return payloads
 }
 
 func truthy(value any) bool {

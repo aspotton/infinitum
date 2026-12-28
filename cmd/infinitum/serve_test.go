@@ -153,3 +153,34 @@ func TestServeLearnNewValidation(t *testing.T) {
 		t.Fatalf("YAML gate: %v", err)
 	}
 }
+
+func TestServeSummaryGate(t *testing.T) {
+	t.Setenv("INFINITUM_CONFIG", "")
+	for _, tc := range []struct {
+		yaml   string
+		evolve bool
+		want   string
+	}{
+		{"", false, "requires --learn-evolve"},
+		{"topic_summaries: false", true, "requires learning.topic_summaries"},
+		{"topic_summary_max_changed_memories: 0", true, "invalid topic summary"},
+		{"topic_summary_debounce_seconds: .nan", true, "invalid topic summary"},
+		{"topic_summary_context_memories: -1", true, "invalid topic summary"},
+		{"topic_summary_fallback_memories: 257", true, "invalid topic summary"},
+	} {
+		dir := t.TempDir()
+		config := filepath.Join(dir, "cfg.yaml")
+		if err := os.WriteFile(config, []byte("learning:\n  enabled: true\n  "+tc.yaml+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--config", config, "--record-db", filepath.Join(dir, "absent.db"), "--job-workers", "1", "--topic-summaries"}
+		if tc.evolve {
+			args = append(args, "--learn-evolve")
+		} else {
+			args = append(args, "--learn-new")
+		}
+		if err := serve(t.Context(), args, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatal(tc, err)
+		}
+	}
+}

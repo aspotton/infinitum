@@ -35,6 +35,10 @@ Full release history lives in [CHANGELOG.md](CHANGELOG.md).
 - **Python package:** `infinitum`
 - **CLI:** `infinitum`
 
+### Go development build
+
+See the [Go trial guide](docs/GO_HTTP.md) for building the binary, running against a private copy and [testing topic summaries](docs/GO_HTTP.md#refresh-topic-summaries). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
+
 ## What it does
 
 ```mermaid
@@ -222,7 +226,7 @@ explicit correction / supersede ----------> never reinforce
 
 `observation_count` is deliberately **not** treated as truth or authority. It means that multiple distinct interactions supported the current canonical memory. One newer explicit correction may still supersede a memory that has many older observations. Reprocessing the same source event IDs is idempotent and does not increment the count again.
 
-Tuning knobs are documented in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#reinforcement-tuning-knobs); the first-class `memory_observations` evidence model is roadmap work ([docs/ROADMAP.md](docs/ROADMAP.md)).
+See the [reinforcement settings](docs/CONFIGURATION.md#reinforcement-tuning-knobs) and [evidence ledger](docs/ARCHITECTURE.md#storage-model) for how the runtime tracks observations and sources.
 
 ## A sample setup that works for me
 

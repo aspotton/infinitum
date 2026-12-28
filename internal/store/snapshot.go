@@ -30,13 +30,18 @@ type Snapshot struct {
 	// generation counts successful memory-corpus commits. Corpus caches stamp
 	// it at build time and revalidate lazily (see internal/recall generation
 	// guards); only the learning write path advances it.
-	generation atomic.Uint64
+	generation        atomic.Uint64
+	summaryGeneration atomic.Uint64
 }
 
 func (s *Snapshot) Close() error { return s.db.Close() }
 
 // Generation is the corpus coherence stamp. It never resets within a process.
 func (s *Snapshot) Generation() uint64 { return s.generation.Load() }
+
+// ContextGeneration invalidates compiled session blocks for either kind of
+// commit. Summary writes leave the vector and scan caches valid.
+func (s *Snapshot) ContextGeneration() uint64 { return s.Generation() + s.summaryGeneration.Load() }
 
 func uri(path string, query string) string {
 	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query}).String()

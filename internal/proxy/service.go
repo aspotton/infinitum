@@ -253,6 +253,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 				// precedence. Per-process counters, zero on restart.
 				if s.cfg.Learning.Evolve {
 					h["evolution_enabled"] = true
+					h["topic_summaries_enabled"] = s.cfg.Learning.Summary.Run
 				}
 				h["learning_skips"] = map[string]uint64{
 					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),

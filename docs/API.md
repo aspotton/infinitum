@@ -46,6 +46,24 @@ Read-only consolidated diagnostics: everything `/health` reports, plus store, qu
 
 `store` counts only active memories (`episodic_share` is the episodic fraction of actives, `created_7d` memories created in the last 7 days). `jobs` is the durable queue by state. `consolidation_7d` aggregates `consolidation.pass` events from the last 7 days (executed and no-op passes, plus total memories merged). `skips.episodic_total` is the lifetime count of episodic duplicate-skip guard hits; it is a best-effort diagnostic (a retried learn job can re-count a skip), not a precise ledger.
 
+#### Go summary diagnostics
+
+In [evolution mode](GO_HTTP.md#evolve-existing-memories), `GET /status` reports `topic_summaries_enabled`. When true, `jobs.summaries` contains the following fields. No topic names, prompt text or provider response bodies are exposed by these counters.
+
+| Field under `jobs.summaries` | Meaning |
+| --- | --- |
+| `queue.pending`, `queue.running`, `queue.failed` | Enrolled Go refresh jobs in each persistent state. Pending includes delayed jobs. |
+| `queue.dirty` | Outstanding enrolled memory changes, including changes retained after failure |
+| `queue.recovered` | Interrupted refresh claims requeued at this startup |
+| `done` | Successfully processed batches, including skips below the minimum size |
+| `written` | Batches that changed stored summary text |
+| `fallbacks` | Completed batches using deterministic active facts |
+| `stale` | Responses discarded after a new edit to the same topic |
+| `lost_claims` | Results discarded because the worker no longer owned the lease |
+| `retries`, `failures` | Attempts rescheduled after errors and attempts ending in terminal failure |
+
+Counters outside `queue` restart at zero. A completed batch may have more work queued. For a quiet test, check that pending, running and dirty counts all reach zero and inspect failures separately. See [the local exercise](GO_HTTP.md#check-a-refresh).
+
 ### `GET /memory`
 
 Lists memories. Optional `status` query parameter.
