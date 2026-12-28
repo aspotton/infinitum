@@ -22,6 +22,7 @@ type backend interface {
 	AppendAnswer(context.Context, string, []store.NewEvent, store.InteractionJob) error
 	Counts(context.Context) (store.JobCounts, error)
 	ClaimLearn(context.Context, time.Time, time.Duration, func() bool) (*store.Claim, error)
+	CommitEvolution(context.Context, *store.Claim, store.EvolutionPlan, time.Time) (store.EvolutionStats, error)
 	CommitLearn(context.Context, *store.Claim, []store.MemoryRow, uint64, store.CommitGuard, time.Time) (int, int, error)
 	LearnDone(context.Context, *store.Claim) error
 	LearnFail(context.Context, *store.Claim, string, time.Time) error
@@ -37,6 +38,8 @@ type Pool struct {
 	learnRecovered                                    int64
 	staged, published, retries, failures, storeErrors atomic.Uint64
 	learnRetries, learnFailures, learnDone            atomic.Uint64
+
+	reinforced, refined, superseded, stale, episodic atomic.Uint64
 
 	busy       func() bool
 	start      time.Time
@@ -74,6 +77,8 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 	var err error
 	if learner == nil {
 		q, recovered, err = db.OpenQueue(ctx)
+	} else if cfg.Evolve {
+		q, recovered, learnRecovered, err = db.OpenQueueEvolution(ctx)
 	} else {
 		q, recovered, learnRecovered, err = db.OpenQueueLearn(ctx)
 	}
@@ -180,7 +185,7 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 		out["queue"] = queueMap
 		out["learn_recovered"] = p.learnRecovered
 		c := p.learner.Counters()
-		out["learning"] = map[string]any{
+		learning := map[string]any{
 			"created": c.Created, "empty": c.Empty, "invalid": c.Invalid,
 			// Duplicate already includes episodic duplicate-skips; adding
 			// EpisodicSkips here counted one skip twice (PR #69 defect 8).
@@ -191,6 +196,14 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 			"lost_claims": c.LostClaims, "done": p.learnDone.Load(),
 			"retries": p.learnRetries.Load(), "failures": p.learnFailures.Load(),
 		}
+		if p.cfg.Evolve {
+			learning["reinforced"] = p.reinforced.Load()
+			learning["refined"] = p.refined.Load()
+			learning["superseded"] = p.superseded.Load()
+			learning["stale"] = p.stale.Load()
+			learning["episodic_skips"] = p.episodic.Load()
+		}
+		out["learning"] = learning
 	}
 	return out, nil
 }
@@ -294,7 +307,13 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 	terminal := false
 	if c.Attempts > 0 && c.Attempts <= p.cfg.Attempts {
 		ctx, cancel := context.WithTimeout(work, seconds(p.cfg.Timeout))
-		res, err := p.learnFn(ctx, c.Payload)
+		var res learn.Result
+		var err error
+		if p.cfg.Evolve {
+			res, err = p.learner.LearnEnrolled(ctx, []byte(c.Payload), c.EnrolledRequest)
+		} else {
+			res, err = p.learnFn(ctx, c.Payload)
+		}
 		writes := res.Writes
 		if errors.Is(err, learn.ErrConfig) {
 			// A refusal naming max_tokens is a config diagnostic, not a
@@ -306,7 +325,9 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 			// terminal, so a static row can never become a retry loop.
 			reason, terminal = "learn payload provenance failed", true
 		} else if err == nil && ctx.Err() == nil {
-			if len(writes) > 0 {
+			if res.Evolution != nil {
+				err = p.commitEvolution(ctx, c, res)
+			} else if len(writes) > 0 {
 				var guard store.CommitGuard
 				if p.learner != nil {
 					guard = p.learner.CommitGuard()
@@ -337,8 +358,15 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 				cancel()
 				return
 			}
-			p.storeErrors.Add(1)
-			reason = "learning commit failed"
+			switch {
+			case ctx.Err() != nil:
+				reason = "learning timed out"
+			case errors.Is(err, store.ErrCorpusChanged):
+				reason = "learning corpus changed"
+			default:
+				p.storeErrors.Add(1)
+				reason = "learning commit failed"
+			}
 		} else {
 			if ctx.Err() != nil {
 				reason = "learning timed out"
@@ -366,4 +394,33 @@ func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 	} else {
 		p.learnRetries.Add(1)
 	}
+}
+
+// A competing creation may supply the very fact we would otherwise insert.
+// Match the original proposals again without repeating the model call or
+// holding SQLite over embedding I/O. Bound contention by the job deadline
+// and retry budget. Counters advance only for committed changes.
+func (p *Pool) commitEvolution(ctx context.Context, c *store.Claim, res learn.Result) error {
+	for range 3 {
+		plan, err := res.Evolution(ctx)
+		if err != nil {
+			return err
+		}
+		stats, err := p.queue.CommitEvolution(ctx, c, plan, p.stamp())
+		if errors.Is(err, store.ErrCorpusChanged) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		p.learner.Created(stats.Created)
+		p.learner.Duplicates(stats.Duplicate)
+		p.reinforced.Add(uint64(stats.Reinforced))
+		p.refined.Add(uint64(stats.Refined))
+		p.superseded.Add(uint64(stats.Superseded))
+		p.stale.Add(uint64(stats.Stale))
+		p.episodic.Add(uint64(stats.EpisodicSkips))
+		return nil
+	}
+	return store.ErrCorpusChanged
 }

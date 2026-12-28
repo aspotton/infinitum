@@ -1,9 +1,5 @@
-// Package learn extracts durable memories from one completed interaction
-// and creates genuinely new memories. It is the --learn-new phase of the Go
-// worker: the create branch of MemoryLearner in src/infinitum/learning.py,
-// with reinforcement, refine, supersession, archival, topic summaries and
-// consolidation deliberately out of scope. Operation hints from the model
-// are proposals only; every mutation passes the deterministic gates here.
+// Package learn derives proposals from recorded turns. The default learning
+// mode only creates memories. Evolution separately gates every proposed edit.
 package learn
 
 import (
@@ -104,6 +100,8 @@ func New(db *store.Snapshot, cfg config.Config, now time.Time, client *http.Clie
 type Result struct {
 	Writes     []store.MemoryRow
 	Generation uint64
+	// Evolution reuses the extraction across optimistic commit retries.
+	Evolution func(context.Context) (store.EvolutionPlan, error)
 }
 
 type requestContext struct {
@@ -167,9 +165,18 @@ func (p learnPayload) context() requestContext {
 // never reach here: they are stripped at record time, and the unfiltered
 // request.received archive is read only for this check, never prompted.
 func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
+	return l.LearnEnrolled(ctx, payload, "")
+}
+
+// LearnEnrolled also checks the request bound to the original evolution
+// enrollment. Swapping two otherwise authentic payloads is not a valid replay.
+func (l *Learner) LearnEnrolled(ctx context.Context, payload []byte, request string) (Result, error) {
 	var p learnPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return Result{}, errors.New("invalid learn payload")
+	}
+	if l.cfg.Learning.Evolve && (request == "" || request != p.RequestID || len(p.SourceEventIDs) != 2) {
+		return Result{}, ErrProvenance
 	}
 	sources := []string{}
 	for _, id := range p.SourceEventIDs {
@@ -274,6 +281,9 @@ func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
 		}
 	}
 
+	if l.cfg.Learning.Evolve {
+		return l.evolutionResult(p.RequestID, items, topicCounts, nearby, rc, sources, session), nil
+	}
 	var writes []store.MemoryRow
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
@@ -540,14 +550,21 @@ func (l *Learner) incrementMeta(key string) {
 // active memory of the configured embedding model carries is a mismatch, not
 // a fresh coverage start — same gate the foreground applies (PR #69 defect 6).
 func (l *Learner) buildRow(ctx context.Context, c candidate, sources []string, session *string, rc requestContext) store.MemoryRow {
-	row := store.MemoryRow{
+	return l.embedRow(ctx, baseRow(c, sources, session, rc))
+}
+
+func baseRow(c candidate, sources []string, session *string, rc requestContext) store.MemoryRow {
+	return store.MemoryRow{
 		Type: c.Type, Topic: c.Topic, Content: c.Content,
 		Meta: memoryMeta(c.Reason, rc.compact()), Importance: c.Importance,
 		Confidence: c.Confidence, From: c.From, Until: c.Until,
 		Sources: slices.Clip(sources), Session: session,
 	}
+}
+
+func (l *Learner) embedRow(ctx context.Context, row store.MemoryRow) store.MemoryRow {
 	if l.cfg.Embeddings.Enabled {
-		vector := l.embed(ctx, c.Content)
+		vector := l.embed(ctx, row.Content)
 		switch {
 		case ctx.Err() != nil:
 			// A cancellation is not an embedding outage: it never counts as

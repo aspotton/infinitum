@@ -69,7 +69,7 @@ func (s *Snapshot) OpenQueue(ctx context.Context) (*Queue, int64, error) {
 	if err := s.checkJobs(ctx); err != nil {
 		return nil, 0, err
 	}
-	q := &Queue{store: s}
+	q := &Queue{store: s, eligibility: learnEligiblePrefix}
 	n, _, err := q.recoverQueued(ctx, false)
 	return q, n, err
 }

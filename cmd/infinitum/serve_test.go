@@ -126,6 +126,9 @@ func TestServeLearnNewValidation(t *testing.T) {
 		want string
 	}{
 		{[]string{"--learn-new"}, "exactly one"},
+		{[]string{"--snapshot", "unused.db", "--learn-evolve"}, "--learn-evolve requires --record-db"},
+		{[]string{"--record-db", "unused.db", "--learn-evolve"}, "positive --job-workers"},
+		{[]string{"--record-db", "unused.db", "--learn-new", "--learn-evolve"}, "select either"},
 		{[]string{"--snapshot", "unused.db", "--learn-new"}, "--learn-new requires --record-db"},
 		{[]string{"--source", "unused.db", "--learn-new"}, "--learn-new requires --record-db"},
 		{[]string{"--record-db", "unused.db", "--learn-new"}, "positive --job-workers"},

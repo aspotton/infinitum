@@ -31,6 +31,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	timings := fs.Bool("timings", false, "log per-request timing and retrieval diagnostics without payloads")
 	clock := fs.String("now", "", "freeze retrieval and response timestamps at an RFC3339 instant")
 	testIDs := fs.Bool("test-ids", false, "deterministic minted request ids; requires --now")
+	evolve := fs.Bool("learn-evolve", false, "create, reinforce, refine and supersede memories from newly enrolled chats on a dedicated --record-db")
 	learnNew := fs.Bool("learn-new", false, "extract and create new memories from chats enrolled while enabled (requires --record-db, positive --job-workers and YAML learning.enabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -65,19 +66,34 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if *learnNew {
+	if *learnNew && *evolve {
+		return errors.New("select either --learn-new or --learn-evolve")
+	}
+	cfg.Learning.Evolve = *evolve
+	learning := *learnNew || *evolve
+	if learning {
+		flagName := "--learn-new"
+		if *evolve {
+			flagName = "--learn-evolve"
+			m := cfg.Memory
+			for _, v := range []float64{m.Reinforce, m.ReinforceSemantic, m.HintMinScore, m.HintMinLexical, m.HintMinSemantic, m.SupersedeFloor, m.Dedup} {
+				if !(v >= 0 && v <= 1) {
+					return errors.New("invalid memory evolution similarity threshold")
+				}
+			}
+		}
 		// Rejected here, before any database is opened or mutated: learning
 		// requires a dedicated copy, live workers and enabled YAML learning.
 		// Read-only --snapshot and --source modes never learn, and YAML or a
 		// header alone never enables extraction.
 		if *record == "" {
-			return errors.New("--learn-new requires --record-db (never --snapshot or --source)")
+			return errors.New(flagName + " requires --record-db (never --snapshot or --source)")
 		}
 		if *workers <= 0 {
-			return errors.New("--learn-new requires a positive --job-workers count")
+			return errors.New(flagName + " requires a positive --job-workers count")
 		}
 		if !cfg.Learning.Enabled {
-			return errors.New("--learn-new requires learning.enabled in the YAML config")
+			return errors.New(flagName + " requires learning.enabled in the YAML config")
 		}
 	}
 	if *source != "" {
@@ -137,7 +153,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		return err
 	}
 	if *workers != 0 {
-		if err := proxyServer.StartJobs(ctx, *workers, *learnNew); err != nil {
+		if err := proxyServer.StartJobs(ctx, *workers, learning); err != nil {
 			_ = ln.Close()
 			return err
 		}
@@ -149,7 +165,9 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	done := make(chan error, 1)
 	state := "learning disabled"
-	if *learnNew {
+	if *evolve {
+		state = "memory evolution enabled"
+	} else if *learnNew {
 		state = "learning new memories"
 	}
 	fmt.Fprintf(log, "Infinitum Go listening on %s (%s, %s)\n", ln.Addr(), mode, state)

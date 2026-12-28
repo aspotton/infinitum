@@ -251,6 +251,9 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 			if s.jobs != nil {
 				// Mutually exclusive per chat: exactly one reason wins by
 				// precedence. Per-process counters, zero on restart.
+				if s.cfg.Learning.Evolve {
+					h["evolution_enabled"] = true
+				}
 				h["learning_skips"] = map[string]uint64{
 					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),
 					"stream_incomplete": s.skipStream.Load(), "no_terminal_message": s.skipNoMessage.Load(),

@@ -29,12 +29,14 @@ const (
 )
 
 type EvolutionPlan struct {
-	Request    string
-	Generation uint64
-	Changes    []Change
+	Duplicates, EpisodicSkips int
+	Request                   string
+	Generation                uint64
+	Changes                   []Change
 }
 
 type EvolutionStats struct {
+	EpisodicSkips                                              int
 	Created, Reinforced, Refined, Superseded, Duplicate, Stale int
 }
 
@@ -109,6 +111,12 @@ func (q *Queue) CommitEvolution(ctx context.Context, c *Claim, plan EvolutionPla
 				if change.Kind == Create {
 					return ErrCorpusChanged
 				}
+			}
+		}
+		stats.Duplicate, stats.EpisodicSkips = plan.Duplicates, plan.EpisodicSkips
+		for i := 0; i < plan.EpisodicSkips; i++ {
+			if _, err := tx.ExecContext(ctx, setMetaCount, "episodic_skips_total"); err != nil {
+				return err
 			}
 		}
 		for _, change := range plan.Changes {
