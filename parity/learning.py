@@ -236,6 +236,9 @@ class Control:
         """Queue one behavior for the next extraction call."""
         self.faults.append(action)
 
+    def summary(self, body: dict):
+        raise AssertionError("topic work reached the loopback outside the summary trial")
+
     def learn(self, body: dict):
         """Answer one extraction call: the scenario's answer, or the queued fault.
 
@@ -331,7 +334,7 @@ def scripted_handler(control: Control):
                                      "embedding": db_diff._vector(text)}]}
                 return self._send(200, "application/json", json.dumps(payload).encode())
             if kind == "summary":
-                raise AssertionError("topic work reached the loopback; both lanes must stay create-only")
+                return self._json(control.summary(body))
             if kind == "chat" and "fixture" in body:
                 mime, data = upstream_response(body["fixture"])
                 return self._send(200, mime, data)

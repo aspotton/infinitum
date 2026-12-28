@@ -28,5 +28,6 @@ go-parity: go-build
 	$(PYTHON) -m parity.jobs --binary build/infinitum
 	$(PYTHON) -m parity.learning --binary build/infinitum
 	$(PYTHON) -m parity.evolution --binary build/infinitum
+	$(PYTHON) -m parity.summaries --binary build/infinitum
 
 go-check: go-test go-parity go-linux
