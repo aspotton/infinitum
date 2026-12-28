@@ -12,7 +12,10 @@ eligibility, fault, cache and control matrices plus the PR #69 repair
 matrices: a true-overlap twin with both jobs in flight together, crafted
 payload rejection shapes, committed-count truth through a forced rollback,
 provider-marker privacy in the process log, and SIGTERM over a held
-embedding at both interrupt points.
+embedding at both interrupt points; the second-review matrices add malformed
+embedding responses (float32 overflow, trailing garbage, read-only snapshot),
+one answer naming the same episode twice, and an authentic durable job
+replayed after restart with exactly one payload field drifted offline.
 
 Everything is scripted loopback: no real model endpoint, no live database and
 no credentials are contacted. Machinery reused from the existing lanes:
@@ -375,13 +378,16 @@ def scripted(control: Control):
 
 @contextlib.contextmanager
 def recorder(binary: Path, tmp: Path, database: Path, control: Control, *, learn=True,
-             learning=None, shortlist=False, workers=2, extra=(), logs=None, embed_seconds=None):
+             learning=None, shortlist=False, workers=2, extra=(), logs=None, embed_seconds=None,
+             handler=None):
     """Serve the Go recorder on ``database`` against the scripted endpoint pair.
 
     ``logs`` captures the process log for the marker-privacy matrix, and
     ``embed_seconds`` raises the embedding client timeout above the shutdown
     grace so the embedding-interrupt matrix is ended by cancellation rather
-    than by the client's own deadline.
+    than by the client's own deadline. ``handler`` may replace the scripted
+    pair (the second-review embedding matrices answer a fixed body), and
+    defaults to exactly the previous behavior.
     """
     flags = [*FLAGS, "--job-workers", str(workers), *extra]
     if learn:
@@ -390,7 +396,8 @@ def recorder(binary: Path, tmp: Path, database: Path, control: Control, *, learn
     settings.update(learning or {})
     with service(
         [binary], tmp, record_db=database, serve_args=flags, learning=settings, embeddings=MODEL,
-        handler=scripted_handler(control), extra_config={"memory": {"full_scan_threshold": 1}} if shortlist else None,
+        handler=handler or scripted_handler(control),
+        extra_config={"memory": {"full_scan_threshold": 1}} if shortlist else None,
         logs=logs, embed_settings={"timeout_seconds": embed_seconds} if embed_seconds else None,
     ) as (port, seen):
         yield port, seen
@@ -1651,11 +1658,12 @@ def _overlap(binary: Path, tmp: Path) -> None:
 
 
 def repairs(binary: Path, tmp: Path) -> None:
-    """Process-level regressions for the PR #69 repair set."""
+    """Process-level regressions for the PR #69 repair set and its second review."""
     _provenance_matrix(binary, tmp)
     _counts(binary, tmp)
     _privacy(binary, tmp)
     _shutdown_interrupts(binary, tmp)
+    _second_review(binary, tmp)
 
 
 PROV = "prov"  # crafted-row id prefix; legacy-prefix rows stay foreign
@@ -1983,6 +1991,530 @@ def _shutdown_interrupts(binary: Path, tmp: Path) -> None:
         return False
 
     _interrupt_one(binary, tmp, "final-embed", turn, held_final, 1)
+
+
+# --- second-review matrices -------------------------------------------------
+# The five second-review findings get their process-level twins here, at the
+# layer the operator reproduced them (companion-script equivalent, per the
+# locked decision that the file itself stays outside the checkout): scripted
+# embedding responses carrying a float32-overflowing component or trailing
+# garbage, one extraction answer naming the same episode twice under two
+# topics, and an authentic durable learn job replayed after restart with
+# exactly one payload field drifted offline. Every phase pins its exact
+# counter tuple, so a mechanism that never ran fails loudly instead of
+# skipping, and every phase ends with a seeded row or link that must break
+# its own final store check before the revert makes it clean again (the
+# _teeth shape, run-once / revert / rerun-clean inside the lane).
+
+
+def _embed_response(vector: list, suffix: bytes = b"") -> bytes:
+    """One scripted embedding body: the vector plus a privacy-marker field.
+
+    The extra ``note`` member is legal for the decoder's shape scan (only
+    data[0].embedding is read), so a rejection can never be a parse accident,
+    and the same marker can be grepped out of logs, /status and stored rows.
+    """
+    raw = json.dumps({"data": [{"index": 0, "object": "embedding", "embedding": list(vector)}],
+                      "note": MARKER})
+    return raw.encode() + suffix
+
+
+def _embed_reply(control: Control, raw: bytes):
+    """A scripted pair whose embedding arm always answers one fixed body."""
+    base = scripted_handler(control)
+
+    class Reply(base):
+        def _answer(self, kind: str, body: dict):
+            if kind == "embed":
+                control.embed_seen.append(str(body.get("input", "")))
+                return self._send(200, "application/json", raw)
+            return super()._answer(kind, body)
+
+    return Reply
+
+
+def _probe_search(port: int, query: str):
+    """One direct search that reports its HTTP shape instead of throwing on it.
+
+    An empty 200 is exactly what the overflow defect used to produce, so the
+    probe must observe status, bytes and headers, not require parsable JSON.
+    """
+    reply = httpx.post(f"http://{HOST}:{port}/memory/search", json={"query": query},
+                       headers={"X-Infinitum-Debug": "true"}, timeout=25)
+    try:
+        hits = reply.json()
+    except ValueError:
+        hits = []
+    return reply, hits
+
+
+def _embed_shape(binary: Path, tmp: Path, name: str, raw: bytes, *, state: str,
+                 failures: int, degraded: int, vectors: int) -> None:
+    """One malformed-embedding shape through search, recording and the write set.
+
+    The tuple mirrors the companion's embedding() check: the foreground
+    search must stay a usable lexical answer with a failure signal, the
+    later write path must file exactly one lexical memory with no vector and
+    one degradation, and the marker planted in the response body must stay
+    out of the process log, /status and persisted reasons.
+    """
+    database = fresh(tmp, f"embed-{name}")
+    control = Control()
+    log = tmp / f"embed-{name}.log"
+    fact = "The Osprey test service files its incident notes in Cerulean."
+    with recorder(binary, tmp, database, control, handler=_embed_reply(control, raw),
+                  logs=log) as (port, _seen):
+        probe, hits = _probe_search(port, SEEDS[0][3])
+        head = (probe.status_code, bool(hits), probe.headers.get("x-infinitum-embedding"),
+                status(port)["embedding_failures"])
+        want = {"enqueued": 1, "published": 1, "done": 1, "created": 1, "learn_calls": 1}
+        if degraded:
+            want["embedding_degraded"] = 1
+        control.fault(payload=answer(candidate(fact, "osprey-shards")))
+        before = view(port, control)
+        reply = chat(port, "Please note the Osprey incident filing rule.", session=f"embed-{name}")
+        require(reply.status_code == 200, f"{name} embed chat: HTTP {reply.status_code}")
+        _settled(port, control, before, want, f"{name} embed create")
+        require(control.embed_seen, f"{name}: the embedding endpoint was never called")
+        got = head + (_created_live(port), status(port)["jobs"]["learning"]["embedding_degraded"])
+        require(MARKER not in json.dumps(status(port)), f"{name}: the marker reached /status")
+    text = log.read_text(errors="replace") if log.exists() else ""
+    require(MARKER not in text, f"{name}: the marker reached the process log")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        stored = db.execute("SELECT count(*) FROM memory_embeddings e JOIN memories m"
+                            " ON m.id=e.memory_id WHERE m.content=?", (fact,)).fetchone()[0]
+        rows = db.execute("SELECT count(*), sum(observation_count) FROM memories"
+                          " WHERE content=?", (fact,)).fetchone()
+        errors = {(row[0] or "") for row in db.execute("SELECT DISTINCT last_error FROM jobs")}
+    require(got == (200, True, state, failures, 1, degraded), f"{name} embedding tuple: {got}")
+    require(stored == vectors and rows == (1, 1),
+            f"{name}: malformed vector residue {stored} of {vectors}, rows {rows}")
+    require(errors <= REASONS, f"{name}: persisted reasons left the fixed set: {errors}")
+
+    def counted() -> None:
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            stored_now = db.execute("SELECT count(*) FROM memory_embeddings e JOIN memories m"
+                                    " ON m.id=e.memory_id WHERE m.content=?", (fact,)).fetchone()[0]
+            require(stored_now == 0, f"{name}: a vector appeared for the rejected shape")
+
+    if not vectors:
+        # Negative control (Q7): this shape must leave zero vectors, so a
+        # planted vector row for the fact has to break the phase's own store
+        # check, and only its removal may make the check clean again.
+        def plant() -> None:
+            with contextlib.closing(sqlite3.connect(database)) as db, db:
+                db.execute("INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at)"
+                           " SELECT id,?,?,?,? FROM memories WHERE content=?",
+                           (MODEL, DIM, b"\x00" * (4 * DIM), str(CLOCK), fact))
+
+        def pull() -> None:
+            with contextlib.closing(sqlite3.connect(database)) as db, db:
+                db.execute("DELETE FROM memory_embeddings WHERE memory_id IN"
+                           " (SELECT id FROM memories WHERE content=?)", (fact,))
+
+        _seeded_teeth(f"{name} vector check", counted, plant, pull)
+    print(f"PASS embedding {name}: HTTP 200 with lexical hits, header {state},"
+          f" {failures} embedding failure(s), one created memory, {degraded} degradation(s),"
+          f" {vectors} vector row(s)")
+
+
+def _seeded_teeth(label: str, check, seed, revert) -> None:
+    """Run-once / seed-fails / revert-clean for one phase's final store check."""
+    check()
+    seed()
+    try:
+        check()
+        broke = False
+    except AssertionError:
+        broke = True
+    require(broke, f"{label}: the seeded mismatch did not break the check")
+    revert()
+    check()
+    print(f"PASS negative control {label}: seeded state broke it, revert made it clean")
+
+
+def _embed_readonly(binary: Path, tmp: Path) -> None:
+    """The overflow shape on a read-only snapshot: non-empty lexical 200."""
+    database = tmp / "embed-readonly.db"
+    seed(database)
+    control = Control()
+    raw = _embed_response([1e100] + [1.0] * (DIM - 1))
+    with service([binary], tmp, snapshot=database, serve_args=list(FLAGS), embeddings=MODEL,
+                 handler=_embed_reply(control, raw)) as (port, _seen):
+        state = status(port)
+        require(state["read_only"] and not state["learning_enabled"],
+                f"read-only overflow state changed: {state}")
+        probe, hits = _probe_search(port, SEEDS[0][3])
+        got = (probe.status_code, bool(probe.content), probe.headers.get("x-infinitum-embedding"),
+               status(port)["embedding_failures"])
+        require(got == (200, True, "unavailable", 1),
+                f"read-only overflow tuple: {got} (bytes {len(probe.content)})")
+        require(SEEDS[0][0] in [hit["memory"]["id"] for hit in hits],
+                "the read-only overflow answer lost its seeded lexical hit")
+        require(MARKER not in json.dumps(status(port)), "the marker reached read-only /status")
+    print("PASS read-only snapshot overflow: 200 with the seeded hit in hand, header"
+          " unavailable, one embedding failure, learning_enabled false")
+
+
+OSPREY = "The Osprey test service moved its quartz samples to Cerulean on Tuesday."
+OSPREY_ALT = "The Osprey test service rotates its incident commander weekly."
+
+
+def _episode(topic: str, content: str = OSPREY) -> dict:
+    return candidate(content, topic, memory_type="episodic")
+
+
+def _sibling_store(database: Path, label: str) -> None:
+    """Exactly one active Osprey episode, observed once, no twin residue."""
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        rows = db.execute("SELECT topic, observation_count FROM memories WHERE content=?"
+                          " AND status='active'", (OSPREY,)).fetchall()
+        obs = db.execute("SELECT count(*) FROM memory_observations o JOIN memories m"
+                         " ON m.id=o.memory_id WHERE m.content=?", (OSPREY,)).fetchone()[0]
+    require(len(rows) == 1 and obs == 1 and rows[0][1] == 1,
+            f"{label}: {len(rows)} active rows for one episode (observations {obs})")
+
+
+def _sibling_episodes(binary: Path, tmp: Path) -> None:
+    """One answer naming the same episode twice may create it once, either order.
+
+    The counter movement is pinned to equal the split-across-two-turns
+    control exactly (created 1, duplicate 1, episodic_skips 1): the sibling
+    arm is the same rule applied in memory, not a new outcome class. The
+    duplicate must contribute zero dependent rows anywhere.
+    """
+    a, b = _episode("osprey-quartz"), _episode("tuesday-relocation")
+    twin = {"enqueued": 1, "published": 1, "done": 1, "created": 1, "duplicate": 1,
+            "episodic_skips": 1, "learn_calls": 1}
+    outcomes = []
+    for name, first, second in (("osprey-first", a, b), ("relocation-first", b, a)):
+        database = fresh(tmp, f"sibling-{name}")
+        control = Control()
+        with recorder(binary, tmp, database, control) as (port, _seen):
+            control.fault(payload=answer(first, second))
+            before = view(port, control)
+            reply = chat(port, "Please note the Osprey test service quartz move.",
+                         session=f"sib-{name}")
+            require(reply.status_code == 200, f"{name}: HTTP {reply.status_code}")
+            _settled(port, control, before, twin, f"sibling {name}")
+            require(not control.faults, f"{name}: the sibling answer was never served")
+            outcomes.append(tuple(status(port)["jobs"]["learning"][key]
+                                  for key in ("created", "duplicate", "episodic_skips")))
+            created = _created_live(port)
+        _counts_match(created, database, f"sibling {name}")
+        _sibling_store(database, f"sibling {name}")
+        _write_set(database, f"sibling {name}", memories=1, observations=1, sources=2,
+                   links=2, fts=1, vectors=1)
+        if name == "osprey-first":
+
+            def planted() -> None:
+                with contextlib.closing(sqlite3.connect(database)) as db, db:
+                    db.execute("INSERT INTO memories(id,memory_type,topic,content,status,"
+                               "importance,confidence,observation_count,created_at,updated_at,"
+                               "metadata_json) VALUES('sibling-decoy','episodic','osprey-twin',?,"
+                               "'active',0.8,0.9,1,?,?,'{}')", (OSPREY, str(CLOCK), str(CLOCK)))
+
+            def pulled() -> None:
+                with contextlib.closing(sqlite3.connect(database)) as db, db:
+                    db.execute("DELETE FROM memories WHERE id='sibling-decoy'")
+                    db.execute("DELETE FROM memories_fts WHERE memory_id='sibling-decoy'")
+
+            _seeded_teeth(f"sibling {name} row check", lambda: _sibling_store(database, name),
+                          planted, pulled)
+    database = fresh(tmp, "sibling-split")
+    control = Control()
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        for index, cand in enumerate((a, b), 1):
+            control.fault(payload=answer(cand))
+            before = view(port, control)
+            want = {"enqueued": 1, "published": 1, "done": 1, "learn_calls": 1}
+            want.update({"created": 1} if index == 1 else {"duplicate": 1, "episodic_skips": 1})
+            reply = chat(port, f"Please note the Osprey episode across turns {index}.",
+                         session="sib-split")
+            require(reply.status_code == 200, f"sibling split turn {index}: HTTP {reply.status_code}")
+            _settled(port, control, before, want, f"sibling split turn {index}")
+        outcomes.append(tuple(status(port)["jobs"]["learning"][key]
+                              for key in ("created", "duplicate", "episodic_skips")))
+        created = _created_live(port)
+    _counts_match(created, database, "sibling split")
+    _sibling_store(database, "sibling split")
+    _write_set(database, "sibling split", memories=1, observations=1, sources=2, links=2,
+               fts=1, vectors=1)
+    require(len(set(outcomes)) == 1 and outcomes[0] == (1, 1, 1),
+            f"the single-answer sibling is not counter-identical to the split control: {outcomes}")
+    # Positive controls: one episode each under two topics, and two distinct
+    # facts under one topic, must both create two rows (suppression is for
+    # duplicates, not for neighbours).
+    for name, pair in (
+        ("two-episodes", (a, _episode("tuesday-relocation", OSPREY_ALT))),
+        ("facts-same-topic", (candidate("The Osprey test service ships releases from the old box.",
+                                         "osprey-quartz"),
+                              candidate("The Osprey test service audits its quartz vendor annually.",
+                                        "osprey-quartz"))),
+    ):
+        database = fresh(tmp, f"sibling-{name}")
+        control = Control()
+        with recorder(binary, tmp, database, control) as (port, _seen):
+            control.fault(payload=answer(*pair))
+            before = view(port, control)
+            reply = chat(port, f"Please note the Osprey control {name.replace('-', ' ')}.",
+                         session=f"sib-{name}")
+            require(reply.status_code == 200, f"{name}: HTTP {reply.status_code}")
+            _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                             "created": 2, "learn_calls": 1}, f"sibling {name}")
+            created = _created_live(port)
+        _counts_match(created, database, f"sibling {name}")
+    print(f"PASS sibling matrix: one answer naming the episode twice created one row in"
+          f" both orders with the split-control counters {outcomes[0]} (created, duplicate,"
+          f" episodic skips), the duplicate wrote zero dependent rows, and both positive"
+          f" controls created two")
+
+
+RECOVERY = {
+    "clean": "Please note the Osprey recovery baseline for the lane.",
+    "project": "Please note the Osprey project marker must stay unrecorded.",
+    "tools": "Please note the Osprey turn that used no tools at all.",
+    "model": "Please note the Osprey model swap must be caught before any call.",
+    "extra": "Please note the Osprey archive row is not citable evidence.",
+    "text": "Please note the Osprey user text stays the recorded one.",
+}
+RECOVERY_TOOL = "Please note the Osprey deploy log arrived through the tool evidence."
+RECOVERY_TOOL_SAYS = "Osprey deploy log: releases ship as tarballs from the old box."
+CLEAN_FACT = "The Osprey test service files recovered episodes under two sources."
+TOOL_FACT = "The Osprey test service ships its releases as tarballs."
+
+
+def _recovery_replay(binary: Path, tmp: Path) -> None:
+    """An authentic durable job replayed after restart with one drifted field.
+
+    The companion's recovery() shape, in-repo: record real turns until each
+    named mutation has its own done job, stop the process, drift exactly one
+    payload field offline, restart, and every drifted row must end terminal
+    failed with the fixed reason before any outbound call while the clean
+    and tool-evidence rows learn normally. The clone of the clean payload as
+    a second pending job is the "later valid work still flows" arm: two
+    authentic replays of one turn create one row and count one duplicate,
+    whichever order the claims settle in.
+    """
+    database = fresh(tmp, "recovery")
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO jobs VALUES('legacy-pending','learn_interaction','pending','{}',"
+                   "'','',0,NULL,NULL)")
+        db.execute("INSERT INTO jobs VALUES('legacy-running','learn_interaction','running','{}',"
+                   "'','',2,'old-lock','old-error')")
+    foreign = _foreign(database)
+    control = Control()
+    with recorder(binary, tmp, database, control) as (port, _seen):
+        for name, prompt in RECOVERY.items():
+            control.fault(payload=answer())
+            before = view(port, control)
+            reply = chat(port, prompt, session=f"recover-{name}")
+            require(reply.status_code == 200, f"recovery seed {name}: HTTP {reply.status_code}")
+            _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                             "learn_calls": 1}, f"recovery seed {name}")
+        # The lane-local tool turn: a real client tool round whose current-turn
+        # tool result is recorded evidence the projection may cite.
+        control.fault(payload=answer())
+        before = view(port, control)
+        reply = post(port, RECOVERY_TOOL, headers={**CONTEXT, "X-Infinitum-Session-ID":
+                                                   "recover-toolevidence"},
+                     body={"model": LEARN_CHAT, "stream": False, "messages": [
+                         {"role": "user", "content": RECOVERY_TOOL},
+                         {"role": "assistant", "content": None, "tool_calls": [
+                             {"id": "call_osprey_1", "type": "function", "function":
+                              {"name": "client_status", "arguments": "{}"}}]},
+                         {"role": "tool", "tool_call_id": "call_osprey_1",
+                          "content": RECOVERY_TOOL_SAYS},
+                     ]})
+        require(reply.status_code == 200, f"recovery tool turn: HTTP {reply.status_code}")
+        _settled(port, control, before, {"enqueued": 1, "published": 1, "done": 1,
+                                         "learn_calls": 1}, "recovery seed toolevidence")
+    # Drift exactly one field of each named job offline, between processes:
+    # the row that violates one rule must be rejected for that rule, not for
+    # the gate's completeness requirements (the payload is otherwise authentic).
+    drifted = {}
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        owned = {json.loads(raw)["session_id"]: (job, raw) for job, raw in db.execute(
+            "SELECT id, payload_json FROM jobs WHERE job_type='learn_interaction'"
+            " AND status='done'")}
+        for session in owned:
+            require(session.startswith("recover-"), f"unexpected owned job session {session}")
+
+        def drift(name: str, change) -> None:
+            job, raw = owned[f"recover-{name}"]
+            payload = json.loads(raw)
+            require(MARKER not in raw, f"recovery {name}: the clean row already carries the marker")
+            change(payload, db)
+            drifted[name] = job
+            db.execute("UPDATE jobs SET payload_json=?, status='pending', attempts=0,"
+                       " run_after='', locked_at=NULL, last_error=NULL WHERE id=?",
+                       (json.dumps(payload), job))
+
+        def swap(name: str, path: tuple, recorded=None):
+            def change(payload, db):
+                parent, key = payload, path[-1]
+                for part in path[:-1]:
+                    parent = parent[part]
+                if recorded is not None:
+                    require(parent.get(key) == recorded,
+                            f"recovery {name}: recorded value drifted before mutation:"
+                            f" {parent.get(key)!r}")
+                parent[key] = MARKER
+
+            return change
+
+        drift("project", swap("project", ("request_context", "project_id"),
+                              recorded=CONTEXT["X-Infinitum-Project-ID"]))
+        drift("model", swap("model", ("model",), recorded=LEARN_CHAT))
+        drift("text", swap("text", ("user_text",), recorded=RECOVERY["text"]))
+
+        def injected(p, db):
+            require(not p.get("tool_results"), "recovery tools: the no-tools row already"
+                                               " carries tool results")
+            p["tool_results"] = MARKER
+
+        drift("tools", injected)
+
+        def extra(p, db):
+            rid = db.execute("SELECT id FROM events WHERE request_id=? AND"
+                             " event_type='request.received'", (p["request_id"],)).fetchone()[0]
+            require(len(p["source_event_ids"]) == 2, "recovery extra: not the authentic pair")
+            p["source_event_ids"].append(rid)
+
+        drift("extra", extra)
+        # The tool-evidence row replays clean: its tool_results came from the
+        # recorded archive, so the projection must accept it verbatim.
+        job, raw = owned["recover-toolevidence"]
+        require(RECOVERY_TOOL_SAYS in json.loads(raw).get("tool_results", ""),
+                "the tool turn never recorded its tool evidence in the payload")
+        db.execute("UPDATE jobs SET status='pending', attempts=0, run_after='', locked_at=NULL,"
+                   " last_error=NULL WHERE id=?", (job,))
+        drifted["clean"] = owned["recover-clean"][0]
+        db.execute("UPDATE jobs SET status='pending', attempts=0, run_after='', locked_at=NULL,"
+                   " last_error=NULL WHERE id=?", (drifted["clean"],))
+        # A byte-clone of the clean payload as fresh pending work: it must
+        # flow after every rejection and settle as the duplicate it is.
+        db.execute("INSERT INTO jobs(id,job_type,status,payload_json,created_at,run_after,"
+                   "attempts) VALUES('recovery-flow','learn_interaction','pending',?,?,?,0)",
+                   (raw, CLOCK.isoformat(), ""))
+        db.execute("INSERT INTO meta(key,value) VALUES('go_learn_eligible|recovery-flow','1')")
+    control = Control()
+    for payload in (answer(candidate(CLEAN_FACT, "osprey-recovery")),
+                    answer(candidate(TOOL_FACT, "osprey-tarballs")),
+                    answer(candidate(CLEAN_FACT, "osprey-recovery"))):
+        control.fault(payload=payload)
+    log = tmp / "recovery.log"
+    with recorder(binary, tmp, database, control, learning={"max_attempts": 2},
+                  logs=log) as (port, seen):
+        wait_status(port, "recovery replay",
+                    lambda state: state["jobs"]["learning"]["done"] == 3
+                    and state["jobs"]["learning"]["failures"] == 5)
+        learning = status(port)["jobs"]["learning"]
+        require((learning["created"], learning["duplicate"]) == (2, 1),
+                f"recovery replay outcomes: {learning}")
+        require(not status(port)["jobs"]["store_errors"]
+                and not status(port)["jobs"]["queue"]["pending_eligible_learn_interaction"],
+                f"recovery replay terminal shape: {status(port)['jobs']}")
+        require(control.calls["learn"] == 3,
+                f"the five drifted rows reached the model: {control.calls}")
+        # Every embedding input must be recorded text: the two turns' combined
+        # query texts ("Noted." is the scripted fallback answer) and the two
+        # created contents. The count stays bounded by the three accepted
+        # jobs (one query embed each, one candidate-comparison embed once a
+        # conflicting row exists, one final embed per committed row), so a
+        # rejected row reaching retrieval would show up here.
+        embedded = set(control.embed_seen)
+        require(embedded == {RECOVERY["clean"] + "\nNoted.", RECOVERY_TOOL + "\nNoted.",
+                             CLEAN_FACT, TOOL_FACT},
+                f"replayed jobs embedded unrecorded inputs: {sorted(embedded)}")
+        require(6 <= control.calls["embed"] <= 8,
+                f"embedding work drifted from the three accepted jobs: {control.calls}"
+                f" {control.embed_seen}")
+        require(not control.faults, "a replayed job never reached the endpoint")
+        bodies = []
+        while not seen.empty():
+            bodies.append(seen.get_nowait())
+        require(not any(MARKER in json.dumps(body) for _kind, body, _headers in bodies),
+                "a drifted payload field reached an outbound request body")
+        require(not any(body.get("model") == MARKER for kind, body, _h in bodies
+                        if kind == "learn"),
+                "a drifted model reached the extraction call")
+        require(MARKER not in json.dumps(status(port)), "the marker reached /status after replay")
+    text = log.read_text(errors="replace") if log.exists() else ""
+    require(MARKER not in text, "the marker reached the process log during replay")
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        terminals = {row[0]: row[1:] for row in db.execute(
+            "SELECT id, status, attempts, last_error FROM jobs WHERE id IN (?,?,?,?,?)",
+            tuple(drifted[name] for name in ("project", "tools", "model", "text", "extra")))}
+        flows = {row[0]: row[1] for row in db.execute(
+            "SELECT id, status FROM jobs WHERE id IN (?,?)",
+            (drifted["clean"], "recovery-flow"))}
+        contents = [row[0] for row in db.execute(
+            "SELECT content FROM memories WHERE id NOT LIKE 'seed-%'")]
+        links = {row[0]: sorted(r[0] for r in db.execute(
+            "SELECT e.event_type FROM memory_sources s JOIN events e ON e.id=s.event_id"
+            " WHERE s.memory_id=?", (row[0],))) for row in db.execute(
+            "SELECT id FROM memories WHERE id NOT LIKE 'seed-%'")}
+        marked = db.execute("SELECT count(*) FROM memories WHERE metadata_json LIKE ?",
+                            (f"%{MARKER}%",)).fetchone()[0]
+    require(all(state == ("failed", 1, "learn payload provenance failed")
+                for state in terminals.values()), f"drifted terminals: {terminals}")
+    require(flows == {drifted["clean"]: "done", "recovery-flow": "done"},
+            f"clean replays did not flow: {flows}")
+    require(sorted(contents) == sorted([CLEAN_FACT, TOOL_FACT]),
+            f"replay created the wrong rows: {contents}")
+    require(len(links) == 2 and all(kinds == ["message.assistant", "message.user"]
+                                     for kinds in links.values()),
+            f"a replayed memory lost its exact source pair: {links}")
+    require(not marked, "a drifted marker persisted in memory metadata")
+    require(_foreign(database) == foreign, "go consumed a foreign learning row")
+    _write_set(database, "recovery replay", memories=2, observations=2, sources=4, links=4,
+               fts=2, vectors=2)
+
+    def linked() -> None:
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            counts = [r[0] for r in db.execute(
+                "SELECT count(*) FROM memory_sources s JOIN memories m ON m.id=s.memory_id"
+                " WHERE m.id NOT LIKE 'seed-%' GROUP BY m.id")]
+            kinds = [e for e, in db.execute(
+                "SELECT e.event_type FROM memory_sources s JOIN events e ON e.id=s.event_id"
+                " JOIN memories m ON m.id=s.memory_id WHERE m.id NOT LIKE 'seed-%'")]
+            require(sorted(counts) == [2, 2] and set(kinds) == {"message.user", "message.assistant"},
+                    f"source links moved: {counts} {kinds}")
+
+    def plant() -> None:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("INSERT INTO memory_sources(memory_id,event_id) SELECT m.id,"
+                       " (SELECT r.id FROM events r WHERE r.event_type='request.received'"
+                       "  AND r.request_id=(SELECT e.request_id FROM memory_sources s"
+                       "   JOIN events e ON e.id=s.event_id WHERE s.memory_id=m.id"
+                       "   AND e.event_type='message.user' LIMIT 1) LIMIT 1)"
+                       " FROM memories m WHERE m.id NOT LIKE 'seed-%' LIMIT 1")
+
+    def pull() -> None:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM memory_sources WHERE event_id IN (SELECT id FROM events"
+                       " WHERE event_type='request.received') AND memory_id NOT LIKE 'seed-%'")
+
+    _seeded_teeth("recovery source-link check", linked, plant, pull)
+    print("PASS recovery replay: five offline-drifted authentic jobs each ended failed with"
+          " the fixed reason and zero outbound calls, the clean and tool-evidence rows learned"
+          " normally with exactly the two message.* sources, the byte-cloned flow job settled"
+          " as one duplicate, and foreign rows stayed byte-identical")
+
+
+def _second_review(binary: Path, tmp: Path) -> None:
+    """Process-level regressions for the five second-review findings."""
+    _embed_shape(binary, tmp, "valid", _embed_response([1.0] * DIM),
+                 state="ok", failures=0, degraded=0, vectors=1)
+    _embed_shape(binary, tmp, "overflow", _embed_response([1e100] + [1.0] * (DIM - 1)),
+                 state="unavailable", failures=1, degraded=1, vectors=0)
+    _embed_shape(binary, tmp, "trailing", _embed_response([1.0] * DIM,
+                                                          b" " + MARKER.encode() + b" trailing"),
+                 state="unavailable", failures=1, degraded=1, vectors=0)
+    _embed_readonly(binary, tmp)
+    _sibling_episodes(binary, tmp)
+    _recovery_replay(binary, tmp)
 
 
 def caches(binary: Path, tmp: Path) -> None:
