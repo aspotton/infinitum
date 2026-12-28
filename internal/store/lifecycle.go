@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,7 +47,7 @@ func (s *Snapshot) OpenQueueMaintenance(ctx context.Context, cfg config.Summarie
 	return
 }
 
-func (q *Queue) Accesses() uint64 { return q.store.accesses.Load() }
+func (q *Queue) Accesses() uint64 { return q.store.AccessVersion() }
 
 // The SQL prefilter uses UTC instants. SQLite rounds Julian days to the
 // millisecond, so check the exact cutoff in Go before retiring any row.
@@ -122,4 +123,37 @@ func (q *Queue) RetireEpisodes(ctx context.Context, cutoff, stamp, now time.Time
 		return 0, err
 	}
 	return n, nil
+}
+
+// AccessVersion changes only on committed touches. Access time affects the
+// episodic duplicate check and returned memory detail, but not ranking.
+func (s *Snapshot) AccessVersion() uint64 { return s.accesses.Load() }
+
+// RefreshAccess updates the small result set after scoring cached candidates.
+// Never mutate the shared scan index or rebuild it for a foreground touch.
+func (s *Snapshot) RefreshAccess(ctx context.Context, memories []*Memory) error {
+	for batch := range slices.Chunk(memories, 500) {
+		args := make([]any, len(batch))
+		byID := make(map[string]*Memory, len(batch))
+		for i, m := range batch {
+			args[i], byID[m.ID] = m.ID, m
+		}
+		rows, err := s.db.QueryContext(ctx, "SELECT id,last_accessed_at FROM memories WHERE id IN ("+placeholders(len(batch))+")", args...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			var stamp *string
+			if err := rows.Scan(&id, &stamp); err != nil {
+				rows.Close()
+				return err
+			}
+			byID[id].Accessed = stamp
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

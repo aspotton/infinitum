@@ -156,6 +156,7 @@ func (q *Queue) BeginBackfill(ctx context.Context, model string) (*BackfillPass,
 	p.after = p.start
 	return p, nil
 }
+
 func (p *BackfillPass) probe(ctx context.Context, db *sql.DB) error {
 	rows, err := db.QueryContext(ctx, "SELECT m.id"+missingVectors+` AND m.id>? AND (?='' OR m.id<=?) ORDER BY m.id LIMIT 16`, p.model, p.after, p.upper, p.upper)
 	if err != nil {

@@ -36,7 +36,7 @@ type EvolutionPlan struct {
 	ScheduleTime              time.Time
 	Duplicates, EpisodicSkips int
 	Request                   string
-	Generation                uint64
+	Generation, AccessVersion uint64
 	Changes                   []Change
 }
 
@@ -111,11 +111,10 @@ func (q *Queue) CommitEvolution(ctx context.Context, c *Claim, plan EvolutionPla
 			stats.Duplicate = len(plan.Changes)
 			return nil
 		}
-		if q.store.Generation() != plan.Generation {
-			for _, change := range plan.Changes {
-				if change.Kind == Create {
-					return ErrCorpusChanged
-				}
+		for _, change := range plan.Changes {
+			if change.Kind == Create && (q.store.Generation() != plan.Generation ||
+				(change.Row.Type == "episodic" && q.store.AccessVersion() != plan.AccessVersion)) {
+				return ErrCorpusChanged
 			}
 		}
 		stats.Duplicate, stats.EpisodicSkips = plan.Duplicates, plan.EpisodicSkips

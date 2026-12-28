@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -128,4 +129,26 @@ func TestLifecycleRetirementLimit(t *testing.T) {
 	}
 	lifecycleCount(t, q, "jobs", 0)
 	lifecycleCount(t, q, "topic_updates", 201)
+}
+
+func TestLifecycleAccessFencesEpisodeCreation(t *testing.T) {
+	q := lifecycleQueue(t, false)
+	ctx := t.Context()
+	seedEpisode(t, q, "old", evoClock)
+	claim, row := evoClaim(t, q, "create")
+	row.Type = "episodic"
+	plan := EvolutionPlan{Request: "create", Changes: []Change{{Row: row}}}
+	req := Request{ID: "foreground", Session: "chat", CreatedAt: ISOTime(evoClock), Touch: true}
+	if err := q.store.RecordRequest(ctx, req, testEvent("start"), testEvent("user"), []Injection{{ID: "old"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.CommitEvolution(ctx, claim, plan, evoClock); !errors.Is(err, ErrCorpusChanged) {
+		t.Fatal(err)
+	}
+	lifecycleCount(t, q, "jobs WHERE status='running'", 1)
+	lifecycleCount(t, q, "meta WHERE key='go_evolved_request|create'", 0)
+	plan.AccessVersion = q.store.AccessVersion()
+	if stats, err := q.CommitEvolution(ctx, claim, plan, evoClock); err != nil || stats.Created != 1 {
+		t.Fatal(stats, err)
+	}
 }
