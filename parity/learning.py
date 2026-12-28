@@ -1374,7 +1374,10 @@ def _embedding_outage(binary: Path, tmp: Path) -> None:
 # join and then reject it fail-closed with zero outbound calls, because a
 # durable payload from a copied store is untrusted data and its evidence
 # must hold up against the recorded events before anything is asked or written.
-GHOST = ("ghost-job", "ghost-session", "The Juniper staging evidence for this job is gone.",
+# The request row and its request.received archive exist so the missing source
+# pair is the single violated rule of the second-review recovery gate.
+GHOST = ("ghost-job", "req-ghost", "ghost-session",
+         "The Juniper staging evidence for this job is gone.",
          "Noted anyway.", ["evt-missing0000000000000000000000a",
                            "evt-missing0000000000000000000000b"])
 
@@ -1382,11 +1385,18 @@ GHOST = ("ghost-job", "ghost-session", "The Juniper staging evidence for this jo
 def _ghost_provenance(binary: Path, tmp: Path) -> None:
     """A crafted malformed payload is rejected before any call and writes nothing."""
     database = fresh(tmp, "ghost-evidence")
-    job, session, user_text, assistant_text, sources = GHOST
-    payload = {"model": LEARN_CHAT, "session_id": session, "user_text": user_text,
-               "assistant_text": assistant_text, "tool_results": "",
+    job, request, session, user_text, assistant_text, sources = GHOST
+    payload = {"model": LEARN_CHAT, "request_id": request, "session_id": session,
+               "user_text": user_text, "assistant_text": assistant_text, "tool_results": "",
                "source_event_ids": sources, "request_context": {}}
     with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO requests(id,session_id,query,model,created_at)"
+                   " VALUES(?,?,'crafted',?,?)", (request, session, LEARN_CHAT,
+                                                  CLOCK.isoformat()))
+        db.execute("INSERT INTO events(id,session_id,request_id,event_type,role,content,"
+                   "metadata_json,created_at) VALUES(?,?,?,'request.received',NULL,'[]',?,?)",
+                   (request + "-received", session, request, json.dumps({"model": LEARN_CHAT}),
+                    CLOCK.isoformat()))
         db.execute("INSERT INTO jobs VALUES(?,'learn_interaction','pending',?,?,'',0,NULL,NULL)",
                    (job, json.dumps(payload), CLOCK.isoformat()))
         db.execute("INSERT INTO meta(key,value) VALUES('go_learn_eligible|' || ?, '1')", (job,))
@@ -1653,10 +1663,19 @@ PROV = "prov"  # crafted-row id prefix; legacy-prefix rows stay foreign
 
 def _provenance_row(db, job: str, session: str, request_id: str, user_text: str,
                     assistant_text: str, sources: list[str]) -> None:
-    """One owned, pending learn row crafted to violate exactly one rule."""
+    """One owned, pending learn row crafted to violate exactly one rule.
+
+    The row carries the authentic Go-owned shape around that violation: a
+    request.received archive with the payload's model, so rejection comes
+    from the named defect and not from the recovery gate's completeness
+    requirements (second review finding 3 rework)."""
     payload = {"model": LEARN_CHAT, "request_id": request_id, "session_id": session,
                "user_text": user_text, "assistant_text": assistant_text,
                "tool_results": "", "source_event_ids": sources, "request_context": {}}
+    db.execute("INSERT INTO events(id,session_id,request_id,event_type,role,content,"
+               "metadata_json,created_at) VALUES(?,?,?,'request.received',NULL,'[]',?,?)",
+               (job + "-received", session, request_id, json.dumps({"model": LEARN_CHAT}),
+                CLOCK.isoformat()))
     db.execute("INSERT INTO jobs(id,job_type,status,payload_json,created_at,run_after,attempts)"
                " VALUES(?,'learn_interaction','pending',?,?,?,0)",
                (job, json.dumps(payload), CLOCK.isoformat(), ""))

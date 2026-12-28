@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -536,5 +537,54 @@ func TestLearningSkipCounters(t *testing.T) {
 	}
 	if !reflect.DeepEqual(status.LearningSkips, want) {
 		t.Fatalf("skips %v want %v", status.LearningSkips, want)
+	}
+}
+
+// TestWriteJSONEncodingFallback is the response choke-point regression for
+// the second review finding 1: JSON bodies are marshaled before status and
+// headers are committed, so an unencodable value produces a content-free
+// 500 problem body instead of an empty 200 hidden behind a discarded Encode
+// error, and normal successes stay byte-identical.
+func TestWriteJSONEncodingFallback(t *testing.T) {
+	good := httptest.NewRecorder()
+	writeJSON(good, 200, fields{"ok": true})
+	if good.Code != 200 || good.Body.String() != `{"ok":true}` || good.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("normal encode: %d %s", good.Code, good.Body)
+	}
+	bad := httptest.NewRecorder()
+	writeJSON(bad, 200, fields{"score": math.Inf(1)})
+	if bad.Code != 500 || bad.Body.Len() == 0 || !strings.Contains(bad.Body.String(), `"infinitum_error"`) {
+		t.Fatalf("encode failure must yield a content-free error body, not an empty %d: %q", bad.Code, bad.Body.String())
+	}
+	if strings.Contains(bad.Body.String(), "+Inf") || strings.Contains(bad.Body.String(), "score") {
+		t.Fatalf("failed value leaked: %s", bad.Body)
+	}
+	// Error-path statuses stay reachable and unchanged: TestReadOnlySurface
+	// pins the 400/404/405/413 bodies byte-for-byte against these helpers.
+}
+
+// TestForegroundOverflowEmbedStaysUsable is the second review finding 1
+// foreground proof: an embeddings response whose first component overflows
+// float32 degrades exactly like every other malformed vector - usable
+// lexical hits, X-Infinitum-Embedding unavailable and one counted failure -
+// never a poisoned scorer or an empty 200. The background path counts the
+// same reject through TestOverflowEmbeddingStaysLexical in internal/learn.
+func TestForegroundOverflowEmbedStaysUsable(t *testing.T) {
+	s := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/embeddings" {
+			io.WriteString(w, `{"data":[{"embedding":[1e100,1]}]}`)
+			return
+		}
+		t.Error("unexpected upstream call", r.URL.Path)
+	}, func(c *config.Config) { c.Embeddings.Enabled = true })
+	got := send(s, "/memory/search", `{"query":"database for reports"}`, map[string]string{"X-Infinitum-Debug": "true"})
+	if got.Code != 200 || got.Body.Len() == 0 {
+		t.Fatalf("overflow embed broke search: %d %q", got.Code, got.Body.String())
+	}
+	if !strings.Contains(got.Body.String(), "m1") {
+		t.Fatalf("lexical hits lost: %s", got.Body)
+	}
+	if got.Header().Get("X-Infinitum-Embedding") != "unavailable" || s.embedFailures.Load() != 1 {
+		t.Fatalf("foreground degrade not counted: %s %d", got.Header().Get("X-Infinitum-Embedding"), s.embedFailures.Load())
 	}
 }
