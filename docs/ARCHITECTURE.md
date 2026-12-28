@@ -29,7 +29,7 @@ The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schem
 3. Persist private `memory.tool_call` events between rounds. Keep mixed-call evidence before filtering the client response. Strip memory echoes from derived text and preserve the original input array. Event content longer than 2,048 characters uses the same XZ format as Python.
 4. Commit `message.assistant` before sending the final JSON or stream terminator. Partial streams are marked incomplete. A failed upstream HTTP request can leave the initial transaction without an assistant reply. Each received chat has its own ID, including client retries.
 
-With no workers this completes recording. With `--job-workers`, the terminal transaction also stages references for eligible turns. [Create-only learning](GO_HTTP.md#learn-new-memories) adds new memories and evidence. [Evolution](GO_HTTP.md#evolve-existing-memories) can update or replace existing memories, including the associated indexes and topic invalidation. Evolution has two independent options for [summary refresh](GO_HTTP.md#refresh-topic-summaries) and [maintenance](GO_HTTP.md#run-maintenance). Python still initializes the schema and owns the live store.
+With no workers this completes recording. With `--job-workers`, the terminal transaction also stages references for eligible turns. [Create-only learning](GO_HTTP.md#learn-new-memories) adds new memories and evidence. [Evolution](GO_HTTP.md#evolve-existing-memories) can update or replace existing memories, including the associated indexes and topic invalidation. Evolution supports independent options for [summary refresh](GO_HTTP.md#refresh-topic-summaries), [maintenance](GO_HTTP.md#run-maintenance) and [consolidation](GO_HTTP.md#consolidate-topics). Python still initializes the schema and owns the live store.
 
 ### Context compilation
 
@@ -280,6 +280,26 @@ Episodic memory (session-continuity records) is the one type with a bounded life
 The [Go trial](GO_PORT.md#memory-lifecycle-and-maintenance) records fresh access times with injection links. Session reuse preserves the original timestamps. The first evolution worker performs bounded retirement and rotates between startup cleanup, event compression and vector backfill. It checks foreground activity between steps. The other workers continue to handle enrolled jobs. Network requests and compression run outside SQLite write transactions.
 
 Archival and vector changes advance the corpus version, invalidating cached sessions, scans and vector coverage. Access updates preserve ranking caches. Final search hits refresh access timestamps before they reach the client or the learner. Archival preserves source events and observations, clears obsolete summary text and records each changed topic. The summary flag controls enrollment for refresh. See [maintenance diagnostics](API.md#go-maintenance-diagnostics).
+
+#### Go consolidation worker
+
+The [first evolution worker](GO_PORT.md#topic-consolidation) selects one eligible topic at a time. Each proposal covers a bounded page. The worker releases SQLite before clustering and calling the model. The commit rechecks the page and ownership. Continuations use a new claim and share the worker with ordinary learning and summary tasks.
+
+```mermaid
+flowchart TD
+    A[Idle sweep] --> B[Claim enrolled topic and read oldest active rows]
+    B --> C{Still eligible?}
+    C -->|No| D[Audit without advancing checkpoint]
+    C -->|Yes| E[Cluster by type and similarity]
+    E -->|No clusters| H
+    E -->|Clusters| F[Request one proposal outside SQLite]
+    F --> G{Claim and page still current?}
+    G -->|No| I[Discard result and recheck on retry]
+    G -->|Yes| H[Commit decisions, audit, checkpoint and job together]
+    H -->|Full page with a merge| J[Queue continuation in that commit]
+```
+
+Conflicts keep both memories active. A merge keeps the survivor ID and all predecessor evidence. A change to canonical wording drops the old vector. When enabled, maintenance rechecks missing vectors after the commit. Summary invalidation prevents stale text from entering future chat context.
 
 ### Three processing timescales
 
