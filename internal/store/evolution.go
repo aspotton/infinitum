@@ -282,18 +282,34 @@ func (q *Queue) updateTarget(ctx context.Context, tx *sql.Tx, plan EvolutionPlan
 // Suppress obsolete wording immediately. The optional summary job is part
 // of this same commit, so a crash cannot separate a change from its refresh.
 func (q *Queue) markTopic(ctx context.Context, tx *sql.Tx, plan EvolutionPlan, topic, id, stamp string, invalidate bool) error {
+	if err := q.dirtyMemory(ctx, tx, topic, id, stamp); err != nil {
+		return err
+	}
+	return q.refreshTopic(ctx, tx, topic, stamp, plan.SummaryModel, plan.ScheduleTime, invalidate)
+}
+
+func (q *Queue) dirtyMemory(ctx context.Context, tx *sql.Tx, topic, id, stamp string) error {
 	if _, err := tx.ExecContext(ctx, dirtyTopic, topic, id, stamp); err != nil {
 		return err
 	}
+	if q.summaries == nil {
+		// Paused changes are ineligible even under an identical pinned clock.
+		_, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE key=?", summaryDirty+id)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, putMeta, summaryDirty+id, stamp)
+	return err
+}
+
+// Several retirements in the same topic require just one recount and revision.
+func (q *Queue) refreshTopic(ctx context.Context, tx *sql.Tx, topic, stamp, model string, now time.Time, invalidate bool) error {
 	if invalidate {
 		if _, err := tx.ExecContext(ctx, clearSummary, stamp, topic, topic); err != nil {
 			return err
 		}
 	}
 	if q.summaries == nil {
-		// Paused changes are not eligible, even under an identical pinned clock.
-		_, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE key=?", summaryDirty+id)
-		return err
+		return nil
 	}
-	return q.summaries.schedule(ctx, tx, topic, id, stamp, plan.SummaryModel, plan.ScheduleTime)
+	return q.summaries.schedule(ctx, tx, topic, model, now)
 }

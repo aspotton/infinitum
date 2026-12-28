@@ -39,6 +39,7 @@ type summaryQueue struct {
 }
 
 type summaryPayload struct {
+	Local    bool   `json:"go_local,omitempty"`
 	Topic    string `json:"topic"`
 	Model    string `json:"model"`
 	Revision string `json:"go_revision"`
@@ -89,12 +90,9 @@ func (s *summaryQueue) due(ctx context.Context, tx *sql.Tx, topic string, now ti
 // A new random revision protects against repeated edits to the same row
 // under an identical timestamp. Never start a second request for a topic
 // while the current owner still holds its lease.
-func (s *summaryQueue) schedule(ctx context.Context, tx *sql.Tx, topic, id, stamp, model string, now time.Time) error {
-	if topic == "" || model == "" || now.IsZero() {
+func (s *summaryQueue) schedule(ctx context.Context, tx *sql.Tx, topic, model string, now time.Time) error {
+	if topic == "" || now.IsZero() {
 		return errors.New("missing summary scheduling context")
-	}
-	if _, err := tx.ExecContext(ctx, putMeta, summaryDirty+id, stamp); err != nil {
-		return err
 	}
 	due, err := s.due(ctx, tx, topic, now)
 	if err != nil {
@@ -104,7 +102,7 @@ func (s *summaryQueue) schedule(ctx context.Context, tx *sql.Tx, topic, id, stam
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(summaryPayload{topic, model, revision})
+	raw, err := json.Marshal(summaryPayload{Topic: topic, Model: model, Revision: revision, Local: model == ""})
 	if err != nil {
 		return err
 	}
@@ -140,6 +138,7 @@ type SummaryMemory struct {
 // SummaryBatch holds a bounded snapshot. All reads finish and release SQLite
 // before the worker issues the model request.
 type SummaryBatch struct {
+	local                 bool
 	Topic, Model, Current string
 	Count                 int
 	Changed, Active       []SummaryMemory
@@ -148,7 +147,7 @@ type SummaryBatch struct {
 }
 
 func (b *SummaryBatch) Attempts() int { return b.claim.Attempts }
-func (b *SummaryBatch) Valid() bool   { return b.Topic != "" && b.Model != "" }
+func (b *SummaryBatch) Valid() bool   { return b.Topic != "" && (b.Model != "" || b.local) }
 
 func (q *Queue) ClaimSummary(ctx context.Context, now time.Time, lease time.Duration, ready func() bool) (*SummaryBatch, error) {
 	if q.summaries == nil {
@@ -174,7 +173,7 @@ func (q *Queue) ClaimSummary(ctx context.Context, now time.Time, lease time.Dura
 	}
 	var payload summaryPayload
 	if c.Payload == b.bound && json.Unmarshal([]byte(c.Payload), &payload) == nil && payload.Revision != "" {
-		b.Topic, b.Model = payload.Topic, payload.Model
+		b.Topic, b.Model, b.local = payload.Topic, payload.Model, payload.Local
 		if b.Valid() {
 			if err := b.read(ctx, tx, q.summaries.cfg); err != nil {
 				return nil, err
@@ -296,8 +295,15 @@ func (q *Queue) FinishSummary(ctx context.Context, b *SummaryBatch, result Summa
 			if err = fenceRows(ctx, tx, "UPDATE jobs SET status='pending',attempts=0,run_after=? WHERE id=?", due, c.ID); err != nil {
 				return err
 			}
-		} else if _, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE key=?", summaryJob+c.ID); err != nil {
-			return err
+		} else {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE key=?", summaryJob+c.ID); err != nil {
+				return err
+			}
+			if q.maintenance {
+				if _, err := tx.ExecContext(ctx, putMeta, summaryDone+c.ID, "1"); err != nil {
+					return err
+				}
+			}
 		}
 		if result.Write {
 			q.store.summaryGeneration.Add(1)

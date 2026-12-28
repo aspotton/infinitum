@@ -50,6 +50,7 @@ func checkWriter(db *sql.DB) error {
 func (s *Snapshot) Recording() bool { return s.recording }
 
 type Request struct {
+	Touch                                bool // Fresh foreground selection in maintenance mode only.
 	ID, Session, Query, Model, CreatedAt string
 	Context                              Context
 }
@@ -117,9 +118,21 @@ func (s *Snapshot) record(ctx context.Context, id string, req *Request, events [
 			return errors.New("missing or ambiguous event request")
 		}
 	}
+	var touched int64
 	for i, link := range links {
 		if _, err = tx.ExecContext(ctx, insertInjection, id, link.ID, i+1, link.Score, link.Tokens); err != nil {
 			return err
+		}
+		if req != nil && req.Touch {
+			result, err := tx.ExecContext(ctx, touchMemory, req.CreatedAt, link.ID, req.CreatedAt)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			touched += n
 		}
 	}
 	if job != nil {
@@ -127,5 +140,11 @@ func (s *Snapshot) record(ctx context.Context, id string, req *Request, events [
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if touched > 0 {
+		s.accesses.Add(uint64(touched))
+	}
+	return nil
 }

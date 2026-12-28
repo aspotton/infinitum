@@ -113,11 +113,15 @@ func (l *Learner) Summarize(ctx context.Context, b *store.SummaryBatch) (store.S
 		result.Write = b.Count == 0 && b.Current != ""
 		return result, nil
 	}
-	resp, err := l.completion(ctx, firstNonEmpty(l.cfg.Learning.Model, b.Model), summarySystem, summaryPrompt(b, cfg), cfg.Tokens)
-	if err != nil {
-		return result, err
+	// Scheduled retirement has no initiating chat. If no model was
+	// configured, use the active-only fallback without an HTTP request.
+	if model := firstNonEmpty(l.cfg.Learning.Model, b.Model); model != "" {
+		resp, err := l.completion(ctx, model, summarySystem, summaryPrompt(b, cfg), cfg.Tokens)
+		if err != nil {
+			return result, err
+		}
+		result.Text = summaryText(resp)
 	}
-	result.Text = summaryText(resp)
 	if result.Text == "" {
 		result.Text = fallbackSummary(b, cfg.Fallback)
 		result.Fallback = true

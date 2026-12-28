@@ -58,7 +58,8 @@ func (t *turn) recordStart(body object, messages []recall.Message, session *stri
 		sessionID = t.recordID("ses", &t.sessionSequence)
 	}
 	req := store.Request{
-		ID: t.id, Session: sessionID, Context: t.identity, Query: recall.LatestUser(messages),
+		Touch: t.cfg.Learning.Maintenance && t.trace.Mode != "session",
+		ID:    t.id, Session: sessionID, Context: t.identity, Query: recall.LatestUser(messages),
 		Model: read[string](body["model"]), CreatedAt: t.timestamp(),
 	}
 	parent := first(t.r.Header, []string{"X-Infinitum-Parent-Session-Id", "X-Parent-Session-Id"}, 2048)

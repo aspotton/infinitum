@@ -32,6 +32,7 @@ type Snapshot struct {
 	// guards); only the learning write path advances it.
 	generation        atomic.Uint64
 	summaryGeneration atomic.Uint64
+	accesses          atomic.Uint64
 }
 
 func (s *Snapshot) Close() error { return s.db.Close() }

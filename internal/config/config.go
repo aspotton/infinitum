@@ -21,6 +21,7 @@ type Upstream struct {
 // keys matter only while extraction is enabled. ExtraBody stays
 // nil until YAML names it, so the reference's tool_choice default survives.
 type Learning struct {
+	Maintenance     bool           `yaml:"-"` // Explicit trial flag, never enabled by a Python config.
 	Summary         Summaries      `yaml:",inline"`
 	Evolve          bool           `yaml:"-"` // Only an explicit serve flag permits updates.
 	Enabled         bool           `yaml:"enabled"`

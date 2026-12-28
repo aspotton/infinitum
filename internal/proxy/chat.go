@@ -134,11 +134,11 @@ func (s *Server) completion(w http.ResponseWriter, r *http.Request) {
 		problem(w, 500, "context compilation failed")
 		return
 	}
+	t.trace = block.Trace
 	if err := t.recordStart(body, messages, clientSession, stream, block.Injections); err != nil {
 		problem(w, 500, errRecord.Error())
 		return
 	}
-	t.trace = block.Trace
 	if off {
 		t.trace.Mode = "off"
 	}
