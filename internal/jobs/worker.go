@@ -300,7 +300,7 @@ func (p *Pool) process(work context.Context, c *store.Claim) {
 
 // processLearn consumes one eligible published job. The learner has already
 // done every model and embedding call outside SQLite; the terminal
-// transition commits atomically with the creation write-set, fenced on this
+// transition commits atomically with the memory changes, fenced on this
 // exact claim so a taken-over worker can never double-apply.
 func (p *Pool) processLearn(work context.Context, c *store.Claim) {
 	reason := "max attempts exceeded"

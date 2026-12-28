@@ -190,3 +190,31 @@ func TestEvolutionNamespaceAndValidation(t *testing.T) {
 		t.Fatal(status, err)
 	}
 }
+
+func TestEvolutionDelayedConfirmationCannotResurrectPredecessor(t *testing.T) {
+	q, old := evoFixture(t, true)
+	ctx := t.Context()
+	slow, confirmation := evoClaim(t, q, "confirm")
+	fast, correction := evoClaim(t, q, "correct")
+	correction.Content = "Staging now uses Nomad."
+	stats, err := q.CommitEvolution(ctx, fast, EvolutionPlan{
+		Request: "correct", Generation: q.store.Generation(),
+		Changes: []Change{{Kind: Replace, Row: correction, Targets: []Memory{old}}},
+	}, evoClock)
+	if err != nil || stats.Superseded != 1 {
+		t.Fatal(stats, err)
+	}
+	// Simulate the post-extraction search running after the correction.
+	// Even an up-to-date generation cannot make the old prompt current.
+	stats, err = q.CommitEvolution(ctx, slow, EvolutionPlan{
+		Request: "confirm", Generation: q.store.Generation(),
+		Changes: []Change{{Kind: Create, Row: confirmation, Confirmation: &old}},
+	}, evoClock)
+	if err != nil || stats.Stale != 1 || stats.Created != 0 || q.store.Generation() != 2 {
+		t.Fatal(stats, err)
+	}
+	var n int
+	if err := q.store.db.QueryRow("SELECT count(*) FROM memories WHERE status='active'").Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}

@@ -132,7 +132,7 @@ func decodeArguments(raw json.RawMessage) any {
 	return anyValue
 }
 
-// candidate is a validated MemoryCandidate restricted to the create path.
+// candidate is a validated proposal. The selected mode determines which operations are allowed.
 // Invalid items are skipped individually so valid siblings are preserved.
 type candidate struct {
 	Type, Topic, Content   string

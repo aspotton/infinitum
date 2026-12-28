@@ -110,13 +110,17 @@ func (l *Learner) pendingDuplicate(c candidate, pending []store.Change) (bool, b
 func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.Memory, rc requestContext, sources []string, session *string) (store.Change, bool) {
 	cfg := l.cfg.Memory
 	var named string
+	var confirmation *store.Memory
 	if c.Reinforces != nil && c.Hint != "supersede" && !c.Explicit {
 		if m, ok := shown[*c.Reinforces]; ok && m.Status == "active" {
 			named = m.ID
 			c.Topic = m.Topic
+			confirmation = &m
+		} else {
+			c.Reinforces = nil // A guessed ID cannot be credited as a targeted match.
 		}
 	}
-	change := store.Change{Kind: store.Create, Row: baseRow(c, sources, session, rc)}
+	change := store.Change{Kind: store.Create, Row: baseRow(c, sources, session, rc), Confirmation: confirmation}
 	if c.Hint == "supersede" {
 		used := make(map[string]bool)
 		for _, id := range c.Supersedes {
@@ -130,16 +134,15 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 				if old.Type != c.Type || lexical < cfg.SupersedeFloor || (old.Topic != c.Topic && recall.TopicSlugSimilarity(old.Topic, c.Topic) < cfg.CanonicalFloor) {
 					continue
 				}
-				if len(c.Supersedes) == 1 {
-					change.Kind = store.Refine
-					change.Targets = []store.Memory{old}
-					change.Evidence = evidence("refine", c.Hint, rc, lexical)
-					return change, false
-				}
 			}
 			change.Targets = append(change.Targets, old)
 		}
-		if len(change.Targets) > 0 {
+		// Duplicated or invented IDs cannot turn an in-place refinement
+		// into a replacement. Count only distinct, eligible predecessors.
+		if !c.Explicit && len(change.Targets) == 1 {
+			change.Kind = store.Refine
+			change.Evidence = evidence("refine", c.Hint, rc, recall.LexicalSimilarity(change.Targets[0].Content, c.Content))
+		} else if len(change.Targets) > 0 {
 			change.Kind = store.Replace
 		}
 		return change, false
@@ -166,6 +169,10 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 		if method := reinforcementReason(cfg, c, *best, lex); method != "" {
 			change.Kind = store.Reinforce
 			change.Targets = []store.Memory{best.Memory}
+			if best.Memory.ID == named && confirmation != nil {
+				change.Targets[0] = *confirmation // Also checks for edits since the prompt.
+				change.Confirmation = nil
+			}
 			change.Evidence = evidence(method, c.Hint, rc, lex)
 			change.Evidence["semantic_similarity"] = fourPlaces(best.Semantic)
 			change.Evidence["retrieval_score"] = fourPlaces(best.Score)

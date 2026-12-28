@@ -41,6 +41,17 @@ func TestEvolutionDecisionGuards(t *testing.T) {
 	named := append(hits, recall.Hit{Memory: other, Score: .6, Semantic: .75})
 	c.Content = "Preview hosts run the app in containers."
 	check(c, named, store.Reinforce, "model_targeted_reinforce", 1)
+	// The named memory disappeared between extraction and re-matching.
+	noMatch, _ := l.decide(c, nil, shown, requestContext{}, nil, nil)
+	if noMatch.Kind != store.Create || noMatch.Confirmation == nil || noMatch.Confirmation.ID != other.ID {
+		t.Fatal("lost the prompt version when a named fact disappeared")
+	}
+	changed := other
+	changed.Content = "Staging moved."
+	updated, _ := l.decide(c, []recall.Hit{{Memory: changed, Semantic: .99}}, shown, requestContext{}, nil, nil)
+	if updated.Kind != store.Reinforce || updated.Targets[0].Content != other.Content {
+		t.Fatal("checked against the new wording instead of the prompt")
+	}
 	named[1].Score = .52
 	check(c, named, store.Create, "", 0)
 	named[1].Score = .95
@@ -51,6 +62,9 @@ func TestEvolutionDecisionGuards(t *testing.T) {
 	c.Supersedes = []string{old.ID}
 	c.Content += " Deployed by CI."
 	check(c, hits, store.Refine, "refine", 1)
+	c.Supersedes = []string{"a", "a", "never-shown"}
+	check(c, hits, store.Refine, "refine", 1)
+	c.Supersedes = []string{old.ID}
 	c.Topic = "unrelated"
 	check(c, hits, store.Create, "", 0)
 	c.Explicit = true

@@ -13,10 +13,13 @@ import (
 // Change is a decision made against a bounded set of active memories. Targets
 // are the versions the learner evaluated, never IDs supplied directly by a model.
 type Change struct {
-	Kind     ChangeKind
-	Row      MemoryRow
-	Targets  []Memory
-	Evidence map[string]any
+	Kind    ChangeKind
+	Row     MemoryRow
+	Targets []Memory
+	// A named confirmation is conditional on the version shown during
+	// extraction, even when the new search found no compatible target.
+	Confirmation *Memory
+	Evidence     map[string]any
 }
 
 type ChangeKind uint8
@@ -137,6 +140,15 @@ func (q *Queue) CommitEvolution(ctx context.Context, c *Claim, plan EvolutionPla
 	return stats, nil
 }
 
+func currentTarget(ctx context.Context, tx *sql.Tx, expected Memory) (Memory, bool, error) {
+	current, err := scanMemory(tx.QueryRowContext(ctx, memorySelect+"WHERE id=?", expected.ID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Memory{}, false, nil
+	}
+	ok := current.Status == "active" && current.Content == expected.Content && current.Type == expected.Type && current.Topic == expected.Topic
+	return current, ok, err
+}
+
 func (q *Queue) applyChange(ctx context.Context, tx *sql.Tx, request string, change Change, stamp string, stats *EvolutionStats) error {
 	row := change.Row
 	if (change.Kind == Create && len(change.Targets) != 0) ||
@@ -146,13 +158,26 @@ func (q *Queue) applyChange(ctx context.Context, tx *sql.Tx, request string, cha
 	}
 	// Validate the whole target set before creating a successor. Re-read
 	// scores and metadata so two confirmations never lose an observation.
-	var target Memory
-	for _, expected := range change.Targets {
-		current, err := scanMemory(tx.QueryRowContext(ctx, memorySelect+"WHERE id=?", expected.ID))
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	// A correction can commit while the extractor is answering. Its
+	// predecessor must not reappear as a fresh create or provide evidence
+	// for a different assertion just because it vanished from search.
+	if change.Confirmation != nil {
+		_, ok, err := currentTarget(ctx, tx, *change.Confirmation)
+		if err != nil {
 			return err
 		}
-		if current.Status != "active" || current.Content != expected.Content || current.Type != expected.Type || current.Topic != expected.Topic {
+		if !ok {
+			stats.Stale++
+			return nil
+		}
+	}
+	var target Memory
+	for _, expected := range change.Targets {
+		current, ok, err := currentTarget(ctx, tx, expected)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			stats.Stale++
 			return nil
 		}
