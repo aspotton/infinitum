@@ -22,7 +22,7 @@ import (
 )
 
 const usage = `Infinitum • Go snapshot tools and chat proxy
-  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
+  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
@@ -33,7 +33,9 @@ Optional workers prepare pending jobs. Use --learn-new for creation only or
 Each mode learns only from its own enrolled chats and requires --record-db,
 positive --job-workers and YAML learning.enabled. Add --topic-summaries to
 --learn-evolve for incremental topic refresh. Add --maintenance to track
-access, archive episodes and maintain the trial copy. See docs/GO_HTTP.md.`
+access, archive episodes and maintain the trial copy. Add --consolidate
+to process changed topics with learning.consolidation and an explicit
+learning.model. See docs/GO_HTTP.md.`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

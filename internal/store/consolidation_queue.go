@@ -271,3 +271,13 @@ func (q *Queue) ConsolidationCounts(ctx context.Context) (ConsolidationCounts, e
         count(*) FILTER(WHERE j.status='running'),count(*) FILTER(WHERE j.status='failed')`+ownedConsolidations).Scan(&out.Pending, &out.Running, &out.Failed)
 	return out, err
 }
+
+// ConsolidationWeek includes the original Python history on a trial copy.
+func (s *Snapshot) ConsolidationWeek(ctx context.Context, now time.Time) (map[string]int, error) {
+	var passes, noOps, merged int
+	err := s.db.QueryRowContext(ctx, `SELECT count(*),
+        coalesce(sum(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.no_op') END),0),
+        coalesce(sum(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.merged') END),0)
+        FROM events WHERE event_type='consolidation.pass' AND created_at>=?`, ISOTime(now.Add(-7*24*time.Hour))).Scan(&passes, &noOps, &merged)
+	return map[string]int{"passes": passes, "no_ops": noOps, "merges": merged}, err
+}
