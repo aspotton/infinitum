@@ -78,6 +78,17 @@ func (c *sessionCache) take(gen uint64, k key, budget int) (Block, bool) {
 func (c *sessionCache) put(gen uint64, k key, b Block) {
 	c.Lock()
 	defer c.Unlock()
+	// A strictly older in-flight computation must never evict a newer pin
+	// for the same key (PR #69 second review finding 5): its block was
+	// computed against a superseded corpus, and deleting-then-inserting it
+	// would leave the next request full-scanning instead of hitting the
+	// valid pin. Same-generation puts stay a normal refresh/LRU touch and
+	// take() semantics are unchanged, so warm hits keep working.
+	for _, v := range c.entries {
+		if v.key == k && v.gen > gen {
+			return
+		}
+	}
 	c.entries = slices.DeleteFunc(c.entries, func(v entry) bool { return v.key == k })
 	if len(c.entries) >= 64 {
 		c.entries = slices.Delete(c.entries, 0, 1)

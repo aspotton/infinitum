@@ -181,10 +181,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// writeJSON marshals to a buffer before committing status and headers, so
+// an unencodable value can never surface as an empty 200 with a discarded
+// Encode error after WriteHeader (PR #69 second review finding 1, research
+// claim r4; defense in depth behind the score-assembly finiteness gate). The
+// fallback body is content-free: nothing about the failed value leaks.
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		data = []byte(`{"error":{"message":"response encoding failed","type":"infinitum_error"}}`)
+		status = http.StatusInternalServerError
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(data)
 }
 
 func problem(w http.ResponseWriter, code int, msg string) {
