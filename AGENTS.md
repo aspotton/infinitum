@@ -201,6 +201,8 @@ See [Go runtime milestones](docs/ROADMAP.md#go-runtime-milestones), the [impleme
 
 Learning and summary jobs must retain enrollment and claim checks. Keep model calls outside database transactions. Preserve dirty revisions on errors and invalidate session context when a summary changes. The [summary comparison](parity/summaries.py) includes a correction that commits during generation.
 
+[Go maintenance](docs/GO_PORT.md#memory-lifecycle-and-maintenance) requires explicit opt-in on a dedicated copy. Preserve source events and observations during archival, revalidate backfill inputs after network calls and keep checkpoints atomic with their writes. Run [the lifecycle comparison](parity/lifecycle.py) when changing these paths.
+
 ## Roadmap direction
 
 Read `docs/ROADMAP.md` before implementing larger features. The recommended next-release order is the evidence-ranked **Immediate next work (N1–N7)** section in `docs/ROADMAP.md` (topic canonicalization and FTS-first retrieval candidates are implemented; live embeddings/tools decision, evidence features in ranking, outcome signals v0, history/event drill-down tools, PROJECT-vs-GLOBAL hard eligibility remain); N2's `extra_predicate_sql` candidate seam is where N7's eligibility predicate drops in. Key future work includes:

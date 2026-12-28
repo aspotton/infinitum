@@ -1,6 +1,6 @@
 # Try the Go proxy alongside Python
 
-Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Only the two explicit learning flags write to the memory corpus. Evolution also supports [opt-in summary refresh](#refresh-topic-summaries). Consolidation and administrative memory writes remain disabled. Choose exactly one database input.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Only the two explicit learning flags write to the memory corpus. Evolution supports independent flags for [summary refresh](#refresh-topic-summaries) and [maintenance](#run-maintenance). Consolidation and administrative memory writes remain disabled. Choose exactly one database input.
 
 | Serve option | Database | Chat history |
 | --- | --- | --- |
@@ -212,6 +212,38 @@ Restart without `--topic-summaries` to pause refreshes. Evolution can still clea
 A model transport failure follows the learning retry budget. An empty answer uses a bounded fallback from active facts. A terminal failure leaves the changes pending for a future edit to the topic. Inspect `queue.failed` and `queue.dirty` together. A subsequent successful job can drain the dirty rows while the historical failed row remains.
 
 For rollback, stop Go and return the client to Python on the original database. The trial never synchronizes changes back. A Python worker opened on a trial file can consume its pending jobs. Keep any reopening test on a further disposable copy.
+
+## Run maintenance
+
+Use a **dedicated trial copy**. This flag can change memories, vectors and the storage format of earlier events as soon as the first worker becomes idle. Confirm that `embeddings.model` matches the model you want. When embeddings are enabled, active memories missing that model go to the configured embedding endpoint. A successful response replaces a different model's vector on the copy. The original Python database stays separate.
+
+Run the [offline checks](GO_PORT.md#memory-lifecycle-and-maintenance) first. Stop any Go trial on port 8789, then create a new copy once.
+
+```sh
+make go-build
+.venv/bin/python3 -m parity.lifecycle --binary build/infinitum
+install -d -m 700 "$HOME/infinitum-go-trial"
+./build/infinitum snapshot --source "$HOME/infinitum.db" \
+  --out "$HOME/infinitum-go-trial/lifecycle.db"
+```
+
+Start Go with the following command. Use this same command on restart to keep the copy and its checkpoints.
+
+```sh
+./build/infinitum serve \
+  --record-db "$HOME/infinitum-go-trial/lifecycle.db" \
+  --config "$HOME/infinitum.yaml" \
+  --job-workers 1 --learn-evolve --topic-summaries --maintenance --timings
+```
+
+`--maintenance` requires `--learn-evolve`, an existing writable copy, positive worker count and `learning.enabled`. Omit `--topic-summaries` to leave changed topics dirty without scheduling refreshes. The [configuration guide](CONFIGURATION.md#go-maintenance-settings) lists the independent controls.
+
+### Check maintenance
+
+1. In another terminal, run `curl -fsS http://127.0.0.1:8789/status | python3 -m json.tool`. Expect `maintenance_enabled` to be true. Allow the configured idle grace. Check [jobs.maintenance](API.md#go-maintenance-diagnostics) for completed startup passes and any failures. Empty passes are normal on a current Python store.
+2. Send a chat that retrieves memories in a new session. Check that `accesses` increases. Repeating the chat in the same session with `X-Infinitum-Retrieval: session` reuses the block without touching those rows again. A direct search also leaves access times alone.
+3. Stop Go with Ctrl-C. Run `./build/infinitum inspect --snapshot "$HOME/infinitum-go-trial/lifecycle.db"` while the file is closed. Restart Go on that file and check that completed work stays complete. If backfill failed, check the embedding endpoint, model and dimensions before restart.
+4. To pause maintenance, restart without `--maintenance`. Committed changes remain on the copy and already scheduled summaries follow their own flag. For a clean reset, create a new snapshot under a different name. Keep Python on its original database.
 
 ## Check the connection
 

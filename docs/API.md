@@ -64,6 +64,22 @@ In [evolution mode](GO_HTTP.md#evolve-existing-memories), `GET /status` reports 
 
 Counters outside `queue` restart at zero. A completed batch may have more work queued. For a quiet test, check that pending, running and dirty counts all reach zero and inspect failures separately. See [the local exercise](GO_HTTP.md#check-a-refresh).
 
+#### Go maintenance diagnostics
+
+In evolution mode `GET /status` reports `maintenance_enabled`. The [maintenance trial](GO_HTTP.md#run-maintenance) adds `jobs.maintenance`. Counts restart at zero. Persistent checkpoints and changes remain in SQLite. These fields contain no prompts, memory IDs or provider response bodies.
+
+| Field under `jobs.maintenance` | Meaning |
+| --- | --- |
+| `accesses` | Active memory timestamps advanced by committed fresh injections |
+| `retirement` | `disabled`, `pending`, `idle` after a completed check, or `failed` until the next periodic attempt |
+| `retirement_runs`, `archived` | Successful checks and episodes archived |
+| `cleanup`, `compression`, `backfill` | Independent startup states of `pending`, `running`, `done` or `failed`. Backfill can also be `disabled`. |
+| `purged_jobs`, `compressed_events` | Completed Go jobs removed and legacy events converted |
+| `embeddings_backfilled`, `backfill_stale` | Vectors committed and candidates skipped after a concurrent change |
+| `failures` | Failed maintenance steps, including provider errors. Check the phase states and `jobs.store_errors` for store failures. |
+
+A running server can report `status: ok` during a failed sweep. Restart the same copy after fixing a failed startup pass. A completed backfill describes a single pass. Later edits can create new gaps.
+
 ### `GET /memory`
 
 Lists memories. Optional `status` query parameter.

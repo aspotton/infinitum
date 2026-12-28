@@ -64,6 +64,19 @@ Go checks the refresh settings before opening a writable copy. Minimum active me
 
 `learning.model` overrides the model recorded for the latest eligible edit. Without an override, the worker uses the recorded model. The learning endpoint, key, extra body, timeout, idle grace and retry settings apply to both extraction and summaries. The summary token cap is independent of extraction's `learning.max_tokens`. See [diagnostics](API.md#go-summary-diagnostics).
 
+## Go maintenance settings
+
+Enable [maintenance](GO_HTTP.md#run-maintenance) with `--maintenance` on an evolution trial. Only the CLI enables this mode. The following settings apply inside it.
+
+| Setting | Behavior |
+| --- | --- |
+| `memory.enabled` and `memory.episodic_retention_days` | Retirement requires memory enabled and a positive window. The default is 30 days. Zero pauses archival. Go accepts finite windows up to 106751 days. |
+| `learning.skip_when_upstream_busy`, `learning.upstream_idle_grace_seconds`, `learning.poll_interval_seconds` | The first worker shares the existing gate and checks for retirement at most once per minute. |
+| `embeddings.enabled` and `embeddings.model` | Enabled backfill requires a nonempty model. A model change can send every active memory to the configured embedding endpoint and replace older vectors on the copy. Input and timeout limits match learning. |
+| `learning.model` | Retirement has no initiating chat. With `--topic-summaries` and no configured model, the worker uses active facts locally. |
+
+Compression and completed-job cleanup use fixed bounds. See the [lifecycle rules](GO_PORT.md#memory-lifecycle-and-maintenance) and [diagnostics](API.md#go-maintenance-diagnostics).
+
 ## Minimal config
 
 ```yaml
@@ -76,7 +89,7 @@ These two keys are the whole minimal setup; everything else takes the tuned defa
 
 The annotated example in [`../config.example.yaml`](../config.example.yaml) writes `database_path` as `${INFINITUM_DATABASE_PATH:-./infinitum.db}`, so container users can pin the database location via environment variable without editing the file (see [DOCKER.md](DOCKER.md)).
 
-Storage maintenance (transparent lzma compression of event content over 2048 characters into `events.content_blob`, plus the 7-day sweep of finished background jobs) is unconditional startup behavior with no configuration keys. There is nothing to enable or tune here; see [ARCHITECTURE.md](ARCHITECTURE.md#event-content-compression) for the semantics.
+Python storage maintenance (transparent lzma compression of event content over 2048 characters into `events.content_blob`, plus the 7-day sweep of finished background jobs) is unconditional startup behavior with no configuration keys. There is nothing to enable or tune here; see [ARCHITECTURE.md](ARCHITECTURE.md#event-content-compression) for the semantics.
 
 ## Request-context and OpenCode headers
 

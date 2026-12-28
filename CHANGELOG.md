@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added [opt-in maintenance](docs/GO_HTTP.md#run-maintenance) for dedicated Go evolution copies. The trial tracks fresh injections, archives stale episodes, fills missing embeddings, compresses legacy events and removes aged, completed Go jobs. [Status counters](docs/API.md#go-maintenance-diagnostics) expose progress and failures.
+- Added [lifecycle comparisons](parity/lifecycle.py) to `make go-check`. They reopen a Go-written copy in Python, compare decoded events and vectors, and check recovery after a failed or interrupted provider call.
+
 - Added [incremental topic summaries](docs/GO_HTTP.md#refresh-topic-summaries) to the Go evolution trial behind `--topic-summaries`. Workers combine changes by topic, update summaries from bounded samples and fall back to active facts when a model returns no final text. A later correction invalidates an in-flight result. New diagnostics report pending, recovered, failed and stale work.
 - Added [Python and Go summary comparisons](parity/summaries.py) to `make go-check`, including interrupted jobs, a delayed response during correction and cache visibility. Updated the [Go migration roadmap](docs/ROADMAP.md#go-runtime-milestones).
 
