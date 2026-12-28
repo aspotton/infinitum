@@ -22,8 +22,8 @@ var version = "dev"
 func serve(ctx context.Context, args []string, log io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	path := fs.String("snapshot", "", "existing standalone backup from infinitum snapshot")
-	record := fs.String("record-db", "", "append chat history to a dedicated writable database copy (learning disabled)")
-	workers := fs.Int("job-workers", 0, "prepare learning jobs on --record-db (1-16 workers, default off, no extraction)")
+	record := fs.String("record-db", "", "append chat history to a dedicated writable database copy (learning off by default)")
+	workers := fs.Int("job-workers", 0, "prepare learning jobs on --record-db (1-16 workers, default off, extraction requires a learning flag)")
 	source := fs.String("source", "", "take a temporary online backup from this live SQLite file")
 	settings := fs.String("config", os.Getenv("INFINITUM_CONFIG"), "Infinitum YAML settings")
 	addr := fs.String("listen", "127.0.0.1:8789", "HTTP listen address (independent of Python server settings)")
