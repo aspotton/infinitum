@@ -278,7 +278,8 @@ func (p *Pool) loop(polls, work context.Context, primary bool) {
 					continue
 				}
 				summarized := p.pollSummary(polls, work, lease)
-				if primary && p.pollConsolidation(polls, work, lease) || summarized {
+				consolidated := primary && p.pollConsolidation(polls, work, lease)
+				if summarized || consolidated {
 					continue
 				}
 			}

@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import json
 import sqlite3
+import struct
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -99,10 +100,10 @@ class Script(L.Control):
         return L.text_answer(CANON)
 
 
-def serve(binary, tmp, db, script, *, enabled=True, full=False, **overrides):
+def serve(binary, tmp, db, script, *, enabled=True, full=False, vectors=False, **overrides):
     class Handler(L.scripted_handler(script)):
         def _answer(self, kind, body):
-            if "conservative memory consolidator" in body["messages"][0]["content"]:
+            if kind == "chat" and "conservative memory consolidator" in body["messages"][0]["content"]:
                 return self._json(script.consolidate(body))
             return super()._answer(kind, body)
 
@@ -111,7 +112,8 @@ def serve(binary, tmp, db, script, *, enabled=True, full=False, **overrides):
         flags.append("--consolidate")
     if full:
         flags.extend(["--topic-summaries", "--maintenance"])
-    return L.service([binary], tmp, handler=Handler, serve_args=flags, record_db=db, learning={
+    return L.service([binary], tmp, handler=Handler, serve_args=flags, record_db=db,
+                     embeddings=L.MODEL if vectors else None, learning={
         "model": MODEL, "consolidation": True, "consolidation_min_changed_memories": 2,
         "upstream_idle_grace_seconds": 0, "poll_interval_seconds": .02, "timeout_seconds": 15,
         "topic_summary_debounce_seconds": 0, "topic_summary_min_memories": 1, **overrides})
@@ -230,13 +232,34 @@ def overlap(binary, tmp):
     print("PASS overlapping reinforcement rejected stale proposal and retried with updated evidence")
 
 
+def semantic(binary, tmp):
+    db = asyncio.run(seed(tmp / "semantic.db", ["Juniper uses SQLite.", "Local data is in a file."]))
+    vector = struct.pack("<8f", 1, 0, 0, 0, 0, 0, 0, 0)
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        for key in ("mem-a", "mem-b"):
+            conn.execute("INSERT INTO memory_embeddings VALUES(?,?,8,?,?)",
+                         (key, L.MODEL, vector, L.CLOCK.isoformat()))
+    script = Script(response(CHOICES[:1]))
+    with serve(binary, tmp, db, script, full=True, vectors=True) as (port, _):
+        stats = passed(port)
+        require(stats["merged"] == 1 and len(script.prompts) == 1, str(stats))
+        L.wait_for("rewritten survivor backfill", lambda: L.status(port)["jobs"]["maintenance"],
+                   lambda m: m["backfill"] == "done" and m["embeddings_backfilled"] == 1)
+        require(script.embed_seen == [CANON], str(script.embed_seen))
+        require(L.status(port)["active_vectors_by_dimension"] == {"8": 1}, "stale vector coverage")
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        stored = dict(conn.execute("SELECT memory_id,vector FROM memory_embeddings"))
+        require(stored["mem-a"] != vector and stored["mem-b"] == vector, "wrong vector replaced")
+    print("PASS semantic-only cluster used stored vectors and maintenance embedded the rewritten survivor")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/infinitum"))
     args = parser.parse_args()
     verify()
     with TemporaryDirectory(prefix="infinitum-consolidation-") as directory:
-        for check in (compare, rotate, recover, overlap):
+        for check in (compare, rotate, semantic, recover, overlap):
             check(args.binary.resolve(), Path(directory))
 
 

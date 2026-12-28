@@ -105,6 +105,14 @@ func (p *Pool) processConsolidation(work context.Context, b *store.Consolidation
 		timedOut := ctx.Err() != nil
 		cancel()
 		if err == nil {
+			// Maintenance and consolidation share this single worker. A
+			// completed sweep may have passed the survivor's random ID.
+			// Re-probe after a merge, preserving a failed provider's pause.
+			if m := p.maintenance; stats.Merged > 0 && m != nil && (m.stats.Backfill == "done" || m.stats.Backfill == "running") {
+				m.pass = nil
+				m.stats.Backfill = "pending"
+				m.view.Store(m.stats)
+			}
 			c.record(stats)
 			return
 		}

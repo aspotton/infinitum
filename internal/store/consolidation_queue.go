@@ -32,9 +32,9 @@ const (
         FROM memories m LEFT JOIN meta t ON t.key=?||m.topic
         WHERE m.status='active' AND m.topic<>'' AND (t.key IS NULL OR t.value<=?)
         GROUP BY m.topic HAVING changed>=? AND count(*)>=2)
-        SELECT topic FROM due WHERE NOT EXISTS(
-            SELECT 1 FROM jobs j WHERE j.job_type='consolidate_topic' AND j.status IN ('pending','running')
-            AND CASE WHEN json_valid(j.payload_json) THEN json_extract(j.payload_json,'$.topic') END=due.topic)
+        SELECT topic FROM due WHERE topic NOT IN (
+            SELECT coalesce(CASE WHEN json_valid(j.payload_json) THEN json_extract(j.payload_json,'$.topic') END,'')
+            FROM jobs j WHERE j.job_type='consolidate_topic' AND j.status IN ('pending','running'))
         ORDER BY changed DESC,topic LIMIT 1`
 	selectPage = memorySelect + `WHERE status='active' AND topic=? ORDER BY updated_at,id LIMIT ?`
 	churnCount = `SELECT count(*) FILTER(WHERE created_at>? OR updated_at>?), coalesce(max(updated_at),''),count(*) FROM memories WHERE status='active' AND topic=?`
@@ -272,12 +272,13 @@ func (q *Queue) ConsolidationCounts(ctx context.Context) (ConsolidationCounts, e
 	return out, err
 }
 
-// ConsolidationWeek includes the original Python history on a trial copy.
+// ConsolidationWeek includes Python history. Both runtimes use the same
+// session ID, so the existing (session_id,created_at) index bounds status I/O.
 func (s *Snapshot) ConsolidationWeek(ctx context.Context, now time.Time) (map[string]int, error) {
 	var passes, noOps, merged int
 	err := s.db.QueryRowContext(ctx, `SELECT count(*),
         coalesce(sum(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.no_op') END),0),
         coalesce(sum(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.merged') END),0)
-        FROM events WHERE event_type='consolidation.pass' AND created_at>=?`, ISOTime(now.Add(-7*24*time.Hour))).Scan(&passes, &noOps, &merged)
+        FROM events WHERE session_id='consolidation' AND event_type='consolidation.pass' AND created_at>=?`, ISOTime(now.Add(-7*24*time.Hour))).Scan(&passes, &noOps, &merged)
 	return map[string]int{"passes": passes, "no_ops": noOps, "merges": merged}, err
 }
