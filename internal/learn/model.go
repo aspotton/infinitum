@@ -124,7 +124,8 @@ const MaxEmbeddingResponse = maxEmbeddingResponse
 // call. The deadline is a child of the caller's context, so worker shutdown
 // or cancellation interrupts a held embeddings response instead of waiting
 // out the configured timeout (PR #69 defect 5).
-func (l *Learner) embed(ctx context.Context, text string) []float32 {
+// Embed uses the same input limits and transport for learning and startup backfill.
+func (l *Learner) Embed(ctx context.Context, text string) []float32 {
 	if !l.cfg.Embeddings.Enabled || strings.TrimSpace(text) == "" || ctx.Err() != nil {
 		return []float32{}
 	}

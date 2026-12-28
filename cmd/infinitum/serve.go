@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/aspotton/infinitum/internal/config"
@@ -31,6 +32,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	timings := fs.Bool("timings", false, "log per-request timing and retrieval diagnostics without payloads")
 	clock := fs.String("now", "", "freeze retrieval and response timestamps at an RFC3339 instant")
 	testIDs := fs.Bool("test-ids", false, "deterministic minted request ids; requires --now")
+	maintenance := fs.Bool("maintenance", false, "track access, archive weak stale episodes and run startup maintenance (requires --learn-evolve on a dedicated copy)")
 	summaries := fs.Bool("topic-summaries", false, "refresh summaries for newly changed topics (requires --learn-evolve and learning.topic_summaries)")
 	evolve := fs.Bool("learn-evolve", false, "create, reinforce, refine and supersede memories from newly enrolled chats on a dedicated --record-db")
 	learnNew := fs.Bool("learn-new", false, "extract and create new memories from chats enrolled while enabled (requires --record-db, positive --job-workers and YAML learning.enabled)")
@@ -71,6 +73,18 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		return errors.New("select either --learn-new or --learn-evolve")
 	}
 	cfg.Learning.Evolve = *evolve
+	cfg.Learning.Maintenance = *maintenance
+	if *maintenance {
+		if !*evolve {
+			return errors.New("--maintenance requires --learn-evolve")
+		}
+		if days := cfg.Memory.EpisodicDays; !(days >= 0 && days <= 106751) {
+			return errors.New("invalid memory.episodic_retention_days for maintenance")
+		}
+		if cfg.Embeddings.Enabled && strings.TrimSpace(cfg.Embeddings.Model) == "" {
+			return errors.New("maintenance requires embeddings.model when embeddings are enabled")
+		}
+	}
 	cfg.Learning.Summary.Run = *summaries
 	if *summaries {
 		if !*evolve {
@@ -179,6 +193,9 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		state = "memory evolution enabled"
 		if *summaries {
 			state += " with topic summaries"
+		}
+		if *maintenance {
+			state += ", maintenance enabled"
 		}
 	} else if *learnNew {
 		state = "learning new memories"
