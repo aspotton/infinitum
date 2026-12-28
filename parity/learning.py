@@ -60,11 +60,13 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from infinitum.app import create_app
+from infinitum.compiler import ContextCompiler
 from infinitum.config import AppConfig
 from infinitum.database import Database
 from infinitum.embeddings import EmbeddingClient
-from infinitum.models import Memory, new_id as mint
+from infinitum.models import Memory, ScoredMemory, new_id as mint
 from infinitum.retrieval import MemoryRetriever
+from infinitum.tokenizer import TokenCounter
 
 from . import db_diff
 from .compare import require
@@ -174,10 +176,9 @@ SCOPE = {
 # not cover them, and the rendered injection line quotes the id text, so a
 # created entry's token count depends on which random hex digits that process
 # drew. Seeded rows (same id in both lanes) still compare exactly, which is what
-# proves the renderer and budget agree; created rows are checked in a band.
+# proves the renderer and budget agree. Recount each entry with its real id.
 ID_TEXT_DEPENDENT = ("request_memories", "tokens")
 ALIGNED = ("mem@", "obs@")
-BAND = 8
 # Computed scores carry the same absolute tolerance the corpus and compare gates
 # use (parity.compare.SCORE_TOLERANCE): 1e-6. Stored values stay exact, and a
 # rank reversal still fails because rank is never rounded.
@@ -651,9 +652,8 @@ def lanes(binary: Path, tmp: Path) -> tuple[Path, Path]:
     for (_table, column), reason in SCOPE.items():
         print(f"NOTE scope difference reported, not tolerated: {column} - {reason}")
     print("NOTE computed scores compare with the established 1e-6 tolerance; ranks stay exact")
-    print(f"NOTE {ID_TEXT_DEPENDENT[0]}.{ID_TEXT_DEPENDENT[1]} compares exactly for seeded rows and "
-          f"in a {BAND}-token band for created rows, whose id text each process draws at random")
-    _assert_token_band(raw_dump(source, reference), raw_dump(source, recorded))
+    _assert_entry_tokens(reference, "Python")
+    _assert_entry_tokens(recorded, "Go", check_mutation=True)
 
     _mutation_selftest(source, reference, recorded, go_final)
     _python_reopens(recorded, tmp)
@@ -661,18 +661,49 @@ def lanes(binary: Path, tmp: Path) -> tuple[Path, Path]:
     return reference, recorded
 
 
-def _assert_token_band(reference: Checkpoint, go: Checkpoint) -> None:
-    """Created-entry token counts may differ only by how their ids tokenize."""
-    left, right = reference.rows(ID_TEXT_DEPENDENT[0]), go.rows(ID_TEXT_DEPENDENT[0])
-    require(set(left) == set(right), "the two lanes linked different memories to the same requests")
-    worst = 0
-    for key in sorted(left, key=repr):
-        if not any(isinstance(part, str) and part.startswith(ALIGNED) for part in key):
-            continue
-        delta = abs(left[key][ID_TEXT_DEPENDENT[1]] - right[key][ID_TEXT_DEPENDENT[1]])
-        worst = max(worst, delta)
-        require(delta <= BAND, f"entry token count drifted by {delta} tokens: {key}")
-    print(f"PASS created-entry token counts agree within the {BAND}-token id band (worst {worst})")
+def _assert_entry_tokens(database: Path, label: str, *, check_mutation=False) -> None:
+    """In this create-only lane the final wording and scores match the injection.
+
+    Re-render the full entry with its actual random id before tokenizing. A
+    difference between independently minted ids is unbounded by any small
+    fixed tolerance, and even one incorrectly recorded token should fail.
+    """
+    counter = TokenCounter()
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        db.row_factory = sqlite3.Row
+
+        def check():
+            created = 0
+            for row in db.execute(
+                "SELECT r.request_id,r.tokens,m.id,m.memory_type,m.topic,m.content,"
+                "m.confidence,m.importance FROM request_memories r JOIN memories m ON m.id=r.memory_id"
+            ):
+                values = dict(row)
+                request, actual = values.pop("request_id"), values.pop("tokens")
+                item = ScoredMemory(memory=Memory(**values), score=0)
+                expected = counter.count_text(ContextCompiler._render_memory(item))
+                require(actual == expected,
+                        f"{label} entry token mismatch for {request}/{item.memory.id}: {actual} != {expected}")
+                if not item.memory.id.startswith("seed-"):
+                    created += 1
+            require(created > 0, f"{label} never injected a created memory")
+            return created
+
+        count = check()
+        if check_mutation:
+            try:
+                db.execute("UPDATE request_memories SET tokens=tokens+1 WHERE rowid=("
+                           "SELECT rowid FROM request_memories WHERE memory_id NOT LIKE 'seed-%' LIMIT 1)")
+                check()
+            except AssertionError as exc:
+                require("entry token mismatch" in str(exc), f"unexpected token failure: {exc}")
+            else:
+                raise AssertionError("a one-token injection error went undetected")
+            finally:
+                db.rollback()
+            check()
+            print("PASS one-token error detected and rolled back")
+    print(f"PASS {label} exact entry token counts, including {count} learned injections")
 
 
 def _created(database: Path) -> list[tuple[str, str]]:
@@ -2389,14 +2420,14 @@ def _recovery_replay(binary: Path, tmp: Path) -> None:
                 "the tool turn never recorded its tool evidence in the payload")
         db.execute("UPDATE jobs SET status='pending', attempts=0, run_after='', locked_at=NULL,"
                    " last_error=NULL WHERE id=?", (job,))
-        drifted["clean"] = owned["recover-clean"][0]
+        drifted["clean"], clean_payload = owned["recover-clean"]
         db.execute("UPDATE jobs SET status='pending', attempts=0, run_after='', locked_at=NULL,"
                    " last_error=NULL WHERE id=?", (drifted["clean"],))
         # A byte-clone of the clean payload as fresh pending work: it must
         # flow after every rejection and settle as the duplicate it is.
         db.execute("INSERT INTO jobs(id,job_type,status,payload_json,created_at,run_after,"
                    "attempts) VALUES('recovery-flow','learn_interaction','pending',?,?,?,0)",
-                   (raw, CLOCK.isoformat(), ""))
+                   (clean_payload, CLOCK.isoformat(), ""))
         db.execute("INSERT INTO meta(key,value) VALUES('go_learn_eligible|recovery-flow','1')")
     control = Control()
     for payload in (answer(candidate(CLEAN_FACT, "osprey-recovery")),

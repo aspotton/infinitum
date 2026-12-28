@@ -9,8 +9,10 @@ import (
 // metadata.origin_context: only non-empty identity fields, and the derived
 // marker only when set, in RequestContext.compact key order.
 type originContext struct {
-	User, Project, CWD string
-	Derived            bool
+	User    string `json:"user_id,omitempty"`
+	Project string `json:"project_id,omitempty"`
+	CWD     string `json:"cwd,omitempty"`
+	Derived bool   `json:"project_derived_from_cwd,omitempty"`
 }
 
 // memoryMeta renders metadata_json exactly as create_memory does with

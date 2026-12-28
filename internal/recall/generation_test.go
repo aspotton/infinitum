@@ -345,3 +345,15 @@ func TestNonFiniteVectorComponentServesLexicalHits(t *testing.T) {
 		t.Fatalf("hits not JSON-encodable: %v", err)
 	}
 }
+
+func TestDelayedReaderPreservesNewerPin(t *testing.T) {
+	var cache sessionCache
+	k := key{session: "delayed"}
+	cache.put(3, k, Block{IDs: []string{"new"}})
+	if _, ok := cache.take(2, k, 20); ok {
+		t.Fatal("older reader used a newer pin")
+	}
+	if got, ok := cache.take(3, k, 20); !ok || len(got.IDs) != 1 || got.IDs[0] != "new" {
+		t.Fatal("older reader evicted the current pin")
+	}
+}

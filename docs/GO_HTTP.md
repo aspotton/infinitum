@@ -1,6 +1,6 @@
 # Try the Go proxy alongside Python
 
-Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go reads a memory corpus in all modes and writes to it only in the [learn-new trial](#learn-new-memories), where it creates genuinely new memories and nothing else. Only the recorder can [prepare learning jobs](#prepare-learning-jobs). Reinforcement, refinement, supersession, topic summaries, consolidation and memory management stay disabled. Choose exactly one input.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Only the two explicit learning flags write to the memory corpus. Topic summary generation, consolidation and administrative memory writes remain disabled. Choose exactly one database input.
 
 | Serve option | Database | Chat history |
 | --- | --- | --- |
@@ -114,7 +114,7 @@ This milestone extends the trial past pending. Stop the recorder and restart it 
 
 **Enrolment.** Only chats completed while the flag was on can ever be learned. Each one records its ownership, under a `go_learn_eligible|`-prefixed key, in the same transaction that stages its prepared reference, so eligibility survives a crash before or after publication. Claims consult only those rows, never a timestamp, ID prefix, status or payload shape. Pending, running, failed and completed `learn_interaction` jobs copied from a backup stay byte-identical and the copied backlog is never drained. A store restored from a pre-learning backup therefore under-learns rather than double-learns. Every consumed job ends `done` or `failed` with a fixed content-free reason, and an interrupted claim is requeued at startup with its eligibility intact. Restarts and retries cannot duplicate a fact: the accepted write set commits atomically with the job's terminal transition, fenced on the claim, so a taken-over worker's writes roll back entirely. If the corpus changed while a job was extracting, the commit re-runs the content duplicate checks against fresh state before inserting, so two competing jobs proposing the same fact also create exactly one row.
 
-**Learning.** The worker extracts from the sanitized user and assistant text, request context and capped current-turn tool results that preparation already stored, queries nearby memories through the same retrieval engine, and calls the configured `learning.*` model (falling back to the chat's model, and to `upstream` for URL and key). It never reads injected memory blocks, hidden reasoning or the unfiltered request archive, and never executes a returned tool call. Only genuinely new memories are created, with their evidence links, one session-attributed observation and a vector when embeddings are enabled. Correction, update, reinforcement and supersession proposals create no rows. A disabled or unavailable embedding service leaves a usable lexical memory instead of a failure, and a memory is never recreated to retry an embedding. A malformed embedding response — one that is not a single complete JSON document of finite, float32-representable numbers — is rejected before anything is stored: the create still lands as a usable lexical memory counted as degraded, and a foreground search that met the same bad response still answers with lexical hits and reports the embedding as unavailable rather than serving an empty or half-scored success. The foreground response never waits for this work.
+**Learning.** The worker extracts from the sanitized user and assistant text, request context and capped current-turn tool results that preparation already stored, queries nearby memories through the same retrieval engine, and calls the configured `learning.*` model (falling back to the chat's model, and to `upstream` for URL and key). It checks the request archive for provenance and capped tool results. It excludes injected memory blocks and hidden reasoning from extraction and never executes a returned tool call. Only genuinely new memories are created, with their evidence links, one session-attributed observation and a vector when embeddings are enabled. Correction, update, reinforcement and supersession proposals create no rows. A disabled or unavailable embedding service leaves a usable lexical memory instead of a failure, and a memory is never recreated to retry an embedding. A malformed embedding response — one that is not a single complete JSON document of finite, float32-representable numbers — is rejected before anything is stored: the create still lands as a usable lexical memory counted as degraded, and a foreground search that met the same bad response still answers with lexical hits and reports the embedding as unavailable rather than serving an empty or half-scored success. The foreground response never waits for this work.
 
 **Controls.** The header contract from preparation is unchanged: explicit `X-Infinitum-Learning: off` wins over everything, then explicit `on`, then the parent-session sub-session skip under both header aliases. An incomplete or failed stream, or a chat without a usable final message, enqueues nothing, and private tool rounds never add jobs. `X-Infinitum-Memory: off` controls retrieval independently. On the same running process, a brand-new session immediately sees a committed memory in search, in `GET /memory/{id}` and in chat injection.
 
@@ -133,6 +133,45 @@ Queue counts persist in the store. The outcome, skip and recovery counters are p
 
 **Pause, resume and rollback.** Restart without the flag for preparation-only behavior: eligible jobs stay pending for this runtime or a later Python learner, and the same chats keep recording history. Restart with it to resume. Dropping the flag, or reverting the binary, is a complete rollback: memory rows are ordinary reference-schema rows that Python reads and retrieves normally, and the eligibility keys are inert to Python. The [parity lane](GO_PORT.md#reference-material-and-tests) rehearses that reopening, and `inspect` verifies Go-learned stores pass integrity and foreign-key checks.
 
+## Evolve existing memories
+
+Use `--learn-evolve` to create memories and update existing ones on a **dedicated copy**. This mode can change facts already present in the backup. Leave the live database with Python. Both learning modes require YAML `learning.enabled: true`, a positive worker count and a writable recording copy. Choose one learning flag. YAML and request headers alone cannot enable either mode.
+
+From the checkout, build and take a fresh snapshot once. The snapshot command refuses to overwrite an existing file.
+
+```sh
+make go-build
+install -d -m 700 "$HOME/infinitum-go-trial"
+./build/infinitum snapshot --source "$HOME/infinitum.db" \
+  --out "$HOME/infinitum-go-trial/evolution.db"
+```
+
+Stop any earlier trial on the same port. To start or resume the evolution trial, run the following command.
+
+```sh
+./build/infinitum serve --record-db "$HOME/infinitum-go-trial/evolution.db" \
+  --config "$HOME/infinitum.yaml" --job-workers 1 --learn-evolve --timings
+```
+
+Point one client at `http://127.0.0.1:8789/v1`. Check `curl -fsS http://127.0.0.1:8789/status` for `learning_enabled` and `evolution_enabled` both true. Allow the configured idle grace and wait for the job to finish after each turn. Try a new test project, confirm its deployment method, add an operational detail and then state a correction. Ask a fresh session which method is current. A real model may choose different proposals. The [offline evolution check](GO_PORT.md#memory-evolution) exercises these transitions deterministically.
+
+| Counter in `jobs.learning` | Meaning since process start |
+| --- | --- |
+| `created` | New active rows, including replacement rows |
+| `reinforced` | Existing memories with additional evidence |
+| `refined` | In-place refinements retaining the same memory ID |
+| `superseded` | Prior rows linked to replacements. One successor can replace multiple rows. |
+| `duplicate` | Skipped repeated evidence, redundant siblings or replayed changes |
+| `episodic_skips` | Recent repeated episodes, also included in `duplicate` |
+| `stale` | Changes skipped because the proposed target changed or a later turn supplied evidence before the rewrite |
+| `embedding_degraded` | Embedding attempts that could not supply a usable vector |
+
+A refinement keeps the original validity window. A correction preserves the predecessor and its sources. Inspect `GET /memory/{id}` for observations, validity and the `superseded_by` link. Active search and chat injection use current rows. Looking up a predecessor requires its ID.
+
+Only jobs enrolled in this mode can evolve memories. Create-only jobs, preparation-only jobs and copied Python work retain their original permissions. The total pending count includes jobs from other modes. Check `jobs.queue.pending_eligible_learn_interaction` for pending work in this mode. Restart with the same flag to resume an interrupted evolution job.
+
+To leave the trial, point the client back at Python and stop Go. Switching flags pauses pending jobs in the other mode. It does not undo committed changes. Keep the trial file separate. Nothing is synchronized back to Python. Recreate the trial from a fresh snapshot under a new filename if you need a clean baseline.
+
 ## Check the connection
 
 In a second terminal, check the snapshot first and then the model gateway.
@@ -143,7 +182,7 @@ curl -fsS "$base/status"
 curl -fsS "$base/v1/models"
 ```
 
-Expect `runtime` to be `go` and `learning_enabled` to be false, which stays true only under [the learn-new flag](#learn-new-memories). Only `--record-db` reports `read_only=false` and `recording_enabled=true`. The status check is local. A successful model listing tests the upstream connection. If your gateway requires client credentials, include your usual authorization header on model and chat requests. With `upstream.passthrough_authorization` enabled, a client bearer token takes precedence over `upstream.api_key`. Embedding calls use only `embeddings.api_key`.
+Expect `runtime` to be `go`. Only `--learn-new` or `--learn-evolve` sets `learning_enabled` to true. Only `--record-db` reports `read_only=false` and `recording_enabled=true`. The status check is local. A successful model listing tests the upstream connection. If your gateway requires client credentials, include your usual authorization header on model and chat requests. With `upstream.passthrough_authorization` enabled, a client bearer token takes precedence over `upstream.api_key`. Embedding calls use only `embeddings.api_key`.
 
 For semantic retrieval, check `embeddings.enabled`, `embeddings.base_url` and the exact stored `embeddings.model` identifier. When enabled, `active_vectors_by_dimension` counts vectors for that model among active memories. For example, `{"1024":1939}` means 1,939 active memories have matching 1,024-dimensional vectors. An empty map means no stored model match.
 

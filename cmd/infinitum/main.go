@@ -22,15 +22,16 @@ import (
 )
 
 const usage = `Infinitum • Go snapshot tools and chat proxy
-  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
+  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new | --learn-evolve]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
 Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event).
 Only --record-db writes chat history. Use a dedicated copy created by snapshot.
-Optional workers prepare pending jobs; --learn-new additionally extracts and
-creates genuinely new memories, only for chats enrolled while it was enabled
-(requires --record-db, --job-workers and YAML learning.enabled). See docs/GO_HTTP.md.`
+Optional workers prepare pending jobs. Use --learn-new for creation only or
+--learn-evolve to also reinforce, refine and supersede existing memories.
+Each mode learns only from its own enrolled chats and requires --record-db,
+positive --job-workers and YAML learning.enabled. See docs/GO_HTTP.md.`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

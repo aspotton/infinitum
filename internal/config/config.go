@@ -18,9 +18,10 @@ type Upstream struct {
 }
 
 // Learning holds the queue settings used by the opt-in Go workers. The model
-// keys matter only while --learn-new extraction is enabled. ExtraBody stays
+// keys matter only while extraction is enabled. ExtraBody stays
 // nil until YAML names it, so the reference's tool_choice default survives.
 type Learning struct {
+	Evolve          bool           `yaml:"-"` // Only an explicit serve flag permits updates.
 	Enabled         bool           `yaml:"enabled"`
 	SkipSubsessions bool           `yaml:"skip_subsessions"`
 	SkipBusy        bool           `yaml:"skip_when_upstream_busy"`
@@ -49,6 +50,10 @@ type Memory struct {
 	HalfLife          float64  `yaml:"freshness_half_life_days"`
 	Reinforce         float64  `yaml:"reinforce_similarity"`
 	ReinforceSemantic float64  `yaml:"reinforce_semantic_similarity"`
+	HintMinScore      float64  `yaml:"reinforce_hint_min_score"`
+	HintMinLexical    float64  `yaml:"reinforce_hint_min_lexical"`
+	HintMinSemantic   float64  `yaml:"reinforce_hint_min_semantic"`
+	SupersedeFloor    float64  `yaml:"supersede_similarity_floor"`
 	EpisodicDays      float64  `yaml:"episodic_retention_days"`
 	CanonicalFloor    float64  `yaml:"topic_canonical_floor"`
 	PromptTopics      int      `yaml:"topic_canonicalization_prompt_topics"`
@@ -108,7 +113,7 @@ func Defaults() Config {
 	return Config{
 		Learning:   Learning{Enabled: true, SkipSubsessions: true, SkipBusy: true, Grace: 5, Poll: 1, Timeout: 600, Attempts: 5, MaxTokens: 1024},
 		Upstream:   Upstream{BaseURL: "http://localhost:4000/v1", Timeout: 300, Passthrough: true},
-		Memory:     Memory{StreamReasoning: "live", ReasoningFields: []string{"reasoning_content", "reasoning"}, Enabled: true, Tools: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120, Reinforce: .86, ReinforceSemantic: .90, EpisodicDays: 30, CanonicalFloor: .85, PromptTopics: 40},
+		Memory:     Memory{StreamReasoning: "live", ReasoningFields: []string{"reasoning_content", "reasoning"}, Enabled: true, Tools: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120, Reinforce: .86, ReinforceSemantic: .90, HintMinScore: .55, HintMinLexical: .40, HintMinSemantic: .72, SupersedeFloor: .30, EpisodicDays: 30, CanonicalFloor: .85, PromptTopics: 40},
 		Context:    Context{Window: 262144, Output: 32768, Free: 16384, MaxMemory: 100000, Role: "system", Position: "suffix"},
 		Embeddings: Embeddings{BaseURL: "http://localhost:8000/v1", Timeout: 60, MaxInput: 4096, Model: "text-embedding-3-small"},
 		Affinity: Affinity{Enabled: true, DeriveProject: true,
