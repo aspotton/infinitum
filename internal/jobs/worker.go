@@ -30,6 +30,7 @@ type backend interface {
 }
 
 type Pool struct {
+	maintenance                                       *maintenanceWorker
 	summary                                           *summaryWorker
 	queue                                             backend
 	cfg                                               config.Learning
@@ -69,14 +70,20 @@ func validate(cfg config.Learning, workers int) error {
 	return nil
 }
 
-func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers int, fixed *time.Time, busy func() bool, learner *learn.Learner) (*Pool, error) {
+func Start(ctx context.Context, db *store.Snapshot, settings config.Config, workers int, fixed *time.Time, busy func() bool, learner *learn.Learner) (*Pool, error) {
+	cfg := settings.Learning
 	if err := validate(cfg, workers); err != nil {
 		return nil, err
 	}
 	var q *store.Queue
 	var recovered, learnRecovered int64
 	var err error
-	if cfg.Summary.Run {
+	if cfg.Maintenance {
+		if !cfg.Evolve || learner == nil {
+			return nil, errors.New("maintenance requires memory evolution")
+		}
+		q, recovered, learnRecovered, err = db.OpenQueueMaintenance(ctx, cfg.Summary)
+	} else if cfg.Summary.Run {
 		if !cfg.Evolve || learner == nil {
 			return nil, errors.New("topic summaries require memory evolution")
 		}
@@ -107,6 +114,9 @@ func Start(ctx context.Context, db *store.Snapshot, cfg config.Learning, workers
 	if cfg.Summary.Run {
 		p.summary = &summaryWorker{q: q}
 	}
+	if cfg.Maintenance {
+		p.maintenance = newMaintenance(q, settings)
+	}
 	p.run(shutdownGrace)
 	return p, nil
 }
@@ -132,8 +142,8 @@ func (p *Pool) run(grace time.Duration) {
 	p.stop = stop
 	p.done = make(chan struct{})
 	var workers sync.WaitGroup
-	for range p.workers {
-		workers.Go(func() { p.loop(polls, work) })
+	for i := range p.workers {
+		workers.Go(func() { p.loop(polls, work, i == 0) })
 	}
 	go func() {
 		defer close(p.done)
@@ -213,6 +223,9 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 			learning["episodic_skips"] = p.episodic.Load()
 		}
 		out["learning"] = learning
+		if p.maintenance != nil {
+			out["maintenance"] = p.maintenance.status()
+		}
 		if p.summary != nil {
 			view, err := p.summary.status(ctx)
 			if err != nil {
@@ -224,13 +237,16 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 	return out, nil
 }
 
-func (p *Pool) loop(polls, work context.Context) {
+func (p *Pool) loop(polls, work context.Context, primary bool) {
 	// U4: the claim lease stays learning.timeout_seconds + 60s, matching the
 	// Python worker's derived lease. Takeover safety comes from the fenced
 	// commit transaction, so the lease only bounds takeover latency.
 	lease := seconds(p.cfg.Timeout) + time.Minute
 	for polls.Err() == nil {
-		if p.ready() {
+		// One bounded step on the first worker, then offer every normal queue
+		// its usual turn. Recheck foreground activity after any network I/O.
+		worked := primary && p.maintenance != nil && p.ready() && p.maintenance.step(polls, p)
+		if polls.Err() == nil && p.ready() {
 			c, err := p.queue.Claim(polls, p.now(), lease, p.ready)
 			if err != nil {
 				if polls.Err() != nil {
@@ -258,6 +274,9 @@ func (p *Pool) loop(polls, work context.Context) {
 					continue
 				}
 			}
+		}
+		if worked {
+			continue
 		}
 		select {
 		case <-polls.Done():

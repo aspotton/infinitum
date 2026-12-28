@@ -37,7 +37,7 @@ Full release history lives in [CHANGELOG.md](CHANGELOG.md).
 
 ### Go development build
 
-See the [Go trial guide](docs/GO_HTTP.md) for building the binary, running against a private copy and [testing topic summaries](docs/GO_HTTP.md#refresh-topic-summaries). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
+See the [Go trial guide](docs/GO_HTTP.md) for building the binary, running against a private copy and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries) or [memory maintenance](docs/GO_HTTP.md#run-maintenance). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
 
 ## What it does
 

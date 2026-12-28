@@ -17,8 +17,8 @@ The Go migration has a separate sequence from the product phases below. The [Pyt
 | 5 | Implemented | [Background jobs](GO_HTTP.md#prepare-learning-jobs) and [create-only learning](GO_HTTP.md#learn-new-memories). Recover interrupted Go work and verify evidence. |
 | 6 | Implemented | [Memory evolution](GO_PORT.md#memory-evolution). Reinforce, refine and supersede with evidence, history and immediate invalidation. |
 | 7 | Implemented, opt-in | [Incremental summaries](GO_PORT.md#incremental-topic-summaries). Compare bounded prompts, fallback, recovery and concurrent corrections. Confirm refresh behavior with a local model on a private copy before cutover. |
-| 8 | Next | **Memory lifecycle and maintenance.** Record access timestamps before enabling episodic retirement. Test retention boundaries, embedding backfill, event compression and completed-job cleanup. Keep raw evidence and dirty topics recoverable. |
-| 9 | Planned | **Topic consolidation.** Port bounded clustering, conflict reporting, guarded merges and resumable checkpoints. Compare decisions and evidence against Python. |
+| 8 | Implemented, opt-in | [Memory lifecycle and maintenance](GO_PORT.md#memory-lifecycle-and-maintenance). Track access, retire weak episodes, backfill vectors, compress legacy events and purge aged Go jobs. Check [trial counters and restart behavior](GO_HTTP.md#run-maintenance) on a private copy before cutover. |
+| 9 | Next | **Topic consolidation.** Port bounded clustering, conflict reporting, guarded merges and resumable checkpoints. Compare decisions and evidence against Python. |
 | 10 | Planned | **Production transition.** Finish schema initialization and migration, API and administrative coverage, backlog handoff, real-client validation, backup and rollback drills, binary releases and Docker packaging. Retain Python through the rollback window. |
 
 Use [the trial guide](GO_HTTP.md) for local validation and [the cutover checklist](GO_PORT.md#before-switching-the-live-writer) before changing the live writer.

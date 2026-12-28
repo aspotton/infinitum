@@ -184,3 +184,27 @@ func TestServeSummaryGate(t *testing.T) {
 		}
 	}
 }
+
+func TestServeMaintenanceGate(t *testing.T) {
+	for _, tc := range []struct{ settings, flag, want string }{
+		{"", "--learn-new", "requires --learn-evolve"},
+		{"memory:\n  episodic_retention_days: .nan", "--learn-evolve", "episodic_retention_days"},
+		{"memory:\n  episodic_retention_days: 106752", "--learn-evolve", "episodic_retention_days"},
+		{"embeddings:\n  enabled: true\n  model: ' '", "--learn-evolve", "embeddings.model"},
+		{"learning:\n  enabled: false", "--learn-evolve", "learning.enabled"},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "cfg.yaml")
+		db := filepath.Join(dir, "absent.db")
+		if err := os.WriteFile(path, []byte(tc.settings), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--config", path, "--record-db", db, "--job-workers", "1", tc.flag, "--maintenance"}
+		if err := serve(t.Context(), args, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatal(tc, err)
+		}
+		if _, err := os.Stat(db); !os.IsNotExist(err) {
+			t.Fatal("database opened", err)
+		}
+	}
+}

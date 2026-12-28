@@ -56,6 +56,7 @@ func (j InteractionJob) stage(ctx context.Context, tx *sql.Tx, request string, e
 }
 
 type Queue struct {
+	maintenance bool
 	store       *Snapshot
 	eligibility string
 	summaries   *summaryQueue

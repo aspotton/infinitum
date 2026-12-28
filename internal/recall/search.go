@@ -288,6 +288,15 @@ func (e *Engine) Search(q Query) (Result, error) {
 		for i := range out.Hits {
 			out.Hits[i].Memory = out.Hits[i].Memory.Clone()
 		}
+		if e.db.AccessVersion() > 0 && len(out.Hits) > 0 {
+			rows := make([]*store.Memory, len(out.Hits))
+			for i := range out.Hits {
+				rows[i] = &out.Hits[i].Memory
+			}
+			if err := e.db.RefreshAccess(e.ctx, rows); err != nil {
+				return Result{}, err
+			}
+		}
 	}
 	return out, nil
 }

@@ -144,7 +144,7 @@ func (s *Server) StartJobs(ctx context.Context, n int, learning bool) error {
 			return err
 		}
 	}
-	pool, err := jobs.Start(ctx, s.db, s.cfg.Learning, n, s.fixed, func() bool { return s.active.Load() > 0 }, learner)
+	pool, err := jobs.Start(ctx, s.db, s.cfg, n, s.fixed, func() bool { return s.active.Load() > 0 }, learner)
 	if err != nil {
 		return err
 	}
@@ -254,6 +254,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 				if s.cfg.Learning.Evolve {
 					h["evolution_enabled"] = true
 					h["topic_summaries_enabled"] = s.cfg.Learning.Summary.Run
+					h["maintenance_enabled"] = s.cfg.Learning.Maintenance
 				}
 				h["learning_skips"] = map[string]uint64{
 					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),

@@ -29,9 +29,10 @@ type Snapshot struct {
 	recording bool
 	// generation counts successful memory-corpus commits. Corpus caches stamp
 	// it at build time and revalidate lazily (see internal/recall generation
-	// guards); only the learning write path advances it.
+	// guards); learning, archival and vector writes advance it.
 	generation        atomic.Uint64
 	summaryGeneration atomic.Uint64
+	accesses          atomic.Uint64
 }
 
 func (s *Snapshot) Close() error { return s.db.Close() }

@@ -450,7 +450,7 @@ func (l *Learner) search(ctx context.Context, rc requestContext, text string) ([
 	// shutdown reach the search embeds without widening the engine surface
 	// (PR #69 defect 5).
 	result, err := l.engine.ForRequest(ctx, func(text string) []float32 {
-		return l.embed(ctx, text)
+		return l.Embed(ctx, text)
 	}, nil).Search(recall.Query{
 		Input: recall.Input{Context: rc.store()}, Query: text, Limit: 12, View: "all",
 	})
@@ -564,7 +564,7 @@ func baseRow(c candidate, sources []string, session *string, rc requestContext) 
 
 func (l *Learner) embedRow(ctx context.Context, row store.MemoryRow) store.MemoryRow {
 	if l.cfg.Embeddings.Enabled {
-		vector := l.embed(ctx, row.Content)
+		vector := l.Embed(ctx, row.Content)
 		switch {
 		case ctx.Err() != nil:
 			// A cancellation is not an embedding outage: it never counts as

@@ -41,7 +41,7 @@ func (l *Learner) evolutionResult(request, model string, items []any, topics []s
 	}
 	slices.SortStableFunc(candidates, func(a, b candidate) int { return priority(a) - priority(b) })
 	return Result{Evolution: func(ctx context.Context) (store.EvolutionPlan, error) {
-		plan := store.EvolutionPlan{Request: request, SummaryModel: model, Generation: l.db.Generation()}
+		plan := store.EvolutionPlan{Request: request, SummaryModel: model, Generation: l.db.Generation(), AccessVersion: l.db.AccessVersion()}
 		reserved := make(map[string]bool)
 		for _, c := range candidates {
 			if err := ctx.Err(); err != nil {
