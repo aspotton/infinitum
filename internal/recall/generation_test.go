@@ -319,9 +319,12 @@ func TestNonFiniteVectorComponentServesLexicalHits(t *testing.T) {
 		t.Fatal(err)
 	}
 	one := bytes.Repeat([]byte{0x00, 0x00, 0x80, 0x3f}, 8) // eight little-endian float32 ones
+	// The model name must be the one the engine's vector-cache closure saw
+	// at construction, not a re-mutation of eng.cfg, which the closure
+	// captured by value.
 	if _, err := c.db.ExecForTest(t.Context(),
-		"INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at) VALUES(?,'emb',8,?,'2026-12-01T12:00:00+00:00')",
-		id, one); err != nil {
+		"INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at) VALUES(?,?,8,?,'2026-12-01T12:00:00+00:00')",
+		id, config.Defaults().Embeddings.Model, one); err != nil {
 		t.Fatal(err)
 	}
 	inf := float32(math.Inf(1))
