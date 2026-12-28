@@ -20,31 +20,27 @@ const (
 	archiveMemory = `UPDATE memories SET status='archived',updated_at=? WHERE id=? AND status='active'`
 )
 
-// OpenQueueMaintenance runs every additional schema check before any queue
-// recovery writes. Existing jobs, evolution, trigger and exclusive writer
-// checks remain the responsibility of the selected queue constructor.
-func (s *Snapshot) OpenQueueMaintenance(ctx context.Context, cfg config.Summaries) (q *Queue, prepared, learned int64, err error) {
+func (s *Snapshot) checkMaintenance(ctx context.Context) error {
 	if !s.recording {
-		return nil, 0, 0, errors.New("maintenance requires a writable copy")
+		return errors.New("maintenance requires a writable copy")
 	}
 	for _, stmt := range []string{touchMemory, archiveMemory, putMeta, legacyEvents, compressEvent, purgeSelection, "SELECT m.content" + missingVectors, `DELETE FROM jobs WHERE id=?`} {
 		rows, e := s.db.QueryContext(ctx, "EXPLAIN "+stmt, make([]any, strings.Count(stmt, "?"))...)
 		if e != nil {
-			return nil, 0, 0, fmt.Errorf("incompatible maintenance schema: %w", e)
+			return fmt.Errorf("incompatible maintenance schema: %w", e)
 		}
 		if e = rows.Close(); e != nil {
-			return nil, 0, 0, e
+			return e
 		}
 	}
-	if cfg.Run {
-		q, prepared, learned, err = s.OpenQueueSummaries(ctx, cfg)
-	} else {
-		q, prepared, learned, err = s.OpenQueueEvolution(ctx)
-	}
-	if err == nil {
-		q.maintenance = true
-	}
-	return
+	return nil
+}
+
+func (s *Snapshot) OpenQueueMaintenance(ctx context.Context, cfg config.Summaries) (*Queue, int64, int64, error) {
+	c := config.Defaults()
+	c.Learning.Summary = cfg
+	c.Learning.Maintenance = true
+	return s.OpenEvolution(ctx, c)
 }
 
 func (q *Queue) Accesses() uint64 { return q.store.AccessVersion() }

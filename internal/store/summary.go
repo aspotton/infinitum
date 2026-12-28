@@ -52,7 +52,7 @@ func (s *Snapshot) OpenQueueSummaries(ctx context.Context, cfg config.Summaries)
 	if err := cfg.Validate(); err != nil {
 		return nil, 0, 0, err
 	}
-	return s.openLearning(ctx, evolveEligiblePrefix, &summaryQueue{cfg: cfg})
+	return s.openLearning(ctx, evolveEligiblePrefix, &summaryQueue{cfg: cfg}, nil)
 }
 
 // Validate before committing any startup recovery, in the same transaction

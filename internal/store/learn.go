@@ -128,14 +128,14 @@ func checkLearner(db *sql.DB, fts bool) error {
 // mutation, and both requeues commit as one transaction: a store that this
 // mode must refuse is left exactly as found (PR #69 defect 7).
 func (s *Snapshot) OpenQueueLearn(ctx context.Context) (q *Queue, recovered, learnRecovered int64, err error) {
-	return s.openLearning(ctx, learnEligiblePrefix, nil)
+	return s.openLearning(ctx, learnEligiblePrefix, nil, nil)
 }
 
 func (s *Snapshot) OpenQueueEvolution(ctx context.Context) (*Queue, int64, int64, error) {
-	return s.openLearning(ctx, evolveEligiblePrefix, nil)
+	return s.openLearning(ctx, evolveEligiblePrefix, nil, nil)
 }
 
-func (s *Snapshot) openLearning(ctx context.Context, prefix string, summaries *summaryQueue) (q *Queue, recovered, learnRecovered int64, err error) {
+func (s *Snapshot) openLearning(ctx context.Context, prefix string, summaries *summaryQueue, consolidation *consolidationQueue) (q *Queue, recovered, learnRecovered int64, err error) {
 	if err = s.checkJobs(ctx); err != nil {
 		return nil, 0, 0, err
 	}
@@ -147,7 +147,7 @@ func (s *Snapshot) openLearning(ctx context.Context, prefix string, summaries *s
 			return nil, 0, 0, err
 		}
 	}
-	q = &Queue{store: s, eligibility: prefix, summaries: summaries}
+	q = &Queue{store: s, eligibility: prefix, summaries: summaries, consolidation: consolidation}
 	if recovered, learnRecovered, err = q.recoverQueued(ctx, true); err != nil {
 		return nil, 0, 0, err
 	}
