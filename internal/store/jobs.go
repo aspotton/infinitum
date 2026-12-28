@@ -58,6 +58,7 @@ func (j InteractionJob) stage(ctx context.Context, tx *sql.Tx, request string, e
 type Queue struct {
 	store       *Snapshot
 	eligibility string
+	summaries   *summaryQueue
 }
 
 // OpenQueue requires exclusive recorder ownership and an existing Python
@@ -121,6 +122,11 @@ func (q *Queue) recoverQueued(ctx context.Context, learn bool) (int64, int64, er
 			return 0, 0, err
 		}
 		if m, err = result.RowsAffected(); err != nil {
+			return 0, 0, err
+		}
+	}
+	if q.summaries != nil {
+		if err := q.summaries.recover(ctx, tx); err != nil {
 			return 0, 0, err
 		}
 	}
