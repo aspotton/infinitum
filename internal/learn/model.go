@@ -160,30 +160,47 @@ func (l *Learner) embed(ctx context.Context, text string) []float32 {
 }
 
 // DecodeEmbedding reads data[0].embedding from raw JSON before any float
-// conversion (PR #69 defect 6): every component must be a strictly finite
-// JSON number. Decoding straight into []float32 would silently turn a null
-// element into 0.0, and the response is untrusted data. Shared by the
-// learning and foreground embedding paths so neither can accept a malformed
-// vector.
+// conversion (PR #69 defect 6, extended by the second review's finding 1):
+// every component must be a strictly finite, float32-representable JSON
+// number, and the body must be exactly one complete JSON document.
+// Decoding straight into []float32 would silently turn a null element into
+// 0.0, a single Decoder.Decode accepted vectors followed by trailing garbage,
+// and a naked float32() of an out-of-range finite float64 stores a vector
+// component the response encoder and the scorer can never represent. The
+// response is untrusted data. Shared by the learning and foreground
+// embedding paths so neither can accept a malformed vector.
 func DecodeEmbedding(raw []byte) ([]float32, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
+	// json.Unmarshal requires exactly one complete JSON value with at most
+	// whitespace on either side (RFC 8259 whole-text rule; research claims
+	// r1/r5): a trailing non-whitespace byte means the document is one
+	// malformed document, never a vector plus something ignored.
 	var out struct {
 		Data []struct {
-			Embedding []any `json:"embedding"`
+			Embedding []json.RawMessage `json:"embedding"`
 		} `json:"data"`
 	}
-	if decoder.Decode(&out) != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+	if json.Unmarshal(raw, &out) != nil || len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
 		return nil, errors.New("embedding response has no vector")
 	}
 	vector := make([]float32, 0, len(out.Data[0].Embedding))
 	for _, item := range out.Data[0].Embedding {
-		number, ok := item.(json.Number)
-		if !ok {
+		number := bytes.TrimSpace(item)
+		// Every element of a just-parsed document is a valid JSON value, so
+		// a leading '-' or digit means it is a number token: null, a string
+		// like "0.5" (which would decode straight into a json.Number, being
+		// a string type), a bool, an object or an array is not (r8).
+		if len(number) == 0 || (number[0] != '-' && (number[0] < '0' || number[0] > '9')) {
 			return nil, errors.New("embedding component is not a number")
 		}
-		value, err := number.Float64()
-		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		value, err := strconv.ParseFloat(string(number), 64)
+		// Magnitude, not conversion behavior: float64→float32 overflow is
+		// implementation-defined (r2), so a component outside the float32
+		// representable range is rejected by comparison, never by inspecting
+		// what the conversion happened to produce. ParseFloat already fails
+		// range on literals beyond float64 (err) and never yields NaN for a
+		// JSON token; the finite check keeps the comparison itself total.
+		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) ||
+			value < -math.MaxFloat32 || value > math.MaxFloat32 {
 			return nil, errors.New("embedding component is not finite")
 		}
 		vector = append(vector, float32(value))

@@ -1,8 +1,10 @@
 package recall
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
@@ -259,5 +261,87 @@ func TestStaleIndexNeverServesOrPublishes(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("active count cache never revalidated against the generation")
+	}
+}
+
+// TestOlderCompletionCannotEvictNewerPin is the second review finding 5
+// unit regression: a compile computed under an older corpus generation must
+// not evict the valid newer session pin when it finally publishes. After the
+// stale compile returns, the next same-session request must hit session
+// mode on the new generation, not full-scan around a deleted pin.
+func TestOlderCompletionCannotEvictNewerPin(t *testing.T) {
+	c := newCoherence(t)
+	session := "nested"
+	req := CompileRequest{Session: &session, Messages: []Message{{
+		"role": json.RawMessage(`"user"`), "content": json.RawMessage(`"what about zebra migrations"`),
+	}}}
+	fired := false
+	engine := c.eng.ForRequest(t.Context(), nil, func(Trace, time.Duration) {
+		if fired {
+			return
+		}
+		fired = true
+		c.commit(t, zebraRow())
+		// Warm the new generation twice: the second request proves the pin
+		// is live before the stale outer compile gets a chance to publish.
+		for i := range 2 {
+			fresh, err := c.eng.Compile(req)
+			if err != nil || len(fresh.IDs) != 1 || (i == 1 && fresh.Trace.Mode != "session") {
+				t.Fatal("failed to warm new generation", err, fresh.Trace.Mode, fresh.IDs)
+			}
+		}
+	})
+	if _, err := engine.Compile(req); err != nil || !fired {
+		t.Fatal("setup", err, fired)
+	}
+	next, err := c.eng.Compile(req)
+	if err != nil || len(next.IDs) != 1 {
+		t.Fatal("fresh result missing", err, next.IDs)
+	}
+	if next.Trace.Mode != "session" {
+		t.Fatalf("older result evicted the valid new pin: got mode %s, want session", next.Trace.Mode)
+	}
+}
+
+// TestNonFiniteVectorComponentServesLexicalHits is the second review
+// finding 1 scoring defense: a non-finite query-vector component yields no
+// NaN — cosine's clamp propagates NaN through Go's min/max — and the hit
+// still carries its lexical scores, so the assembled response stays
+// JSON-encodable. If either finiteness gate regresses, the marshal or the
+// hit assertion fails.
+func TestNonFiniteVectorComponentServesLexicalHits(t *testing.T) {
+	c := newCoherence(t)
+	c.eng.cfg.Embeddings.Enabled = true
+	c.eng.cfg.Embeddings.Model = "emb"
+	c.commit(t, zebraRow())
+	var id string
+	if err := c.db.QueryRowForTest(t.Context(), "SELECT id FROM memories WHERE topic='zebra'").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	one := bytes.Repeat([]byte{0x00, 0x00, 0x80, 0x3f}, 8) // eight little-endian float32 ones
+	// The model name must be the one the engine's vector-cache closure saw
+	// at construction, not a re-mutation of eng.cfg, which the closure
+	// captured by value.
+	if _, err := c.db.ExecForTest(t.Context(),
+		"INSERT INTO memory_embeddings(memory_id,model,dim,vector,updated_at) VALUES(?,?,8,?,'2026-12-01T12:00:00+00:00')",
+		id, config.Defaults().Embeddings.Model, one); err != nil {
+		t.Fatal(err)
+	}
+	inf := float32(math.Inf(1))
+	res, err := c.eng.Search(Query{Query: "zebra migrations", Limit: 5, View: "current",
+		Input: Input{Vector: []float32{inf, 1, 1, 1, 1, 1, 1, 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Hits) == 0 {
+		t.Fatal("non-finite query component lost the lexical hits")
+	}
+	for _, hit := range res.Hits {
+		if math.IsNaN(hit.Score) || math.IsInf(hit.Score, 0) || hit.Semantic != 0 {
+			t.Fatalf("non-finite score reached a response: %+v", hit)
+		}
+	}
+	if _, err := json.Marshal(res.Hits); err != nil {
+		t.Fatalf("hits not JSON-encodable: %v", err)
 	}
 }

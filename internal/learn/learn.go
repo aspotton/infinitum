@@ -68,14 +68,22 @@ func (l *Learner) Created(n int) { l.created.Add(uint64(n)) }
 
 // New builds a learner with a dedicated retrieval engine. A frozen clock
 // pins the per-request engines like the foreground proxy; otherwise search
-// freshness tracks the wall clock, as the Python learner does.
+// freshness tracks the wall clock, as the Python learner does. The supplied
+// instant must reach recall.New itself: initializing the engine from wall
+// time and only freezing it afterwards let a pinned learner's recency and
+// freshness scoring drift from its own l.now (PR #69 second review finding
+// 4). Worker lease/stamp clocks are deliberately unaffected.
 func New(db *store.Snapshot, cfg config.Config, now time.Time, client *http.Client) (*Learner, error) {
 	if cfg.Learning.BaseURL != "" {
 		if err := ValidateBaseURL(cfg.Learning.BaseURL); err != nil {
 			return nil, err
 		}
 	}
-	engine, err := recall.New(db, cfg, time.Now().UTC(), "fallback")
+	instant := now
+	if instant.IsZero() {
+		instant = time.Now().UTC()
+	}
+	engine, err := recall.New(db, cfg, instant.UTC(), "fallback")
 	if err != nil {
 		return nil, err
 	}
@@ -128,31 +136,65 @@ func (r requestContext) compact() originContext {
 	return originContext{User: r.User, Project: r.Project, CWD: r.CWD, Derived: r.Derived}
 }
 
-// Learn follows MemoryLearner.learn. Payload provenance was validated when
-// the job published, so the sanitized recorded texts, session, compact
-// request context and capped tool results are the only inputs. Injected
-// memory blocks never reach here: they are stripped at record time, and the
-// unfiltered request.received archive is never consulted.
+// learnPayload is one durable learn_interaction payload as prepare wrote
+// it. On a restored store the payload is untrusted data: every field is
+// checked against the recorded events before anything is asked or written.
+type learnPayload struct {
+	Model          string   `json:"model"`
+	RequestID      string   `json:"request_id"`
+	SessionID      string   `json:"session_id"`
+	UserText       string   `json:"user_text"`
+	AssistantText  string   `json:"assistant_text"`
+	ToolResults    string   `json:"tool_results"`
+	SourceEventIDs []string `json:"source_event_ids"`
+	RequestContext struct {
+		UserID    *string `json:"user_id"`
+		ProjectID *string `json:"project_id"`
+		CWD       *string `json:"cwd"`
+		Derived   bool    `json:"project_derived_from_cwd"`
+	} `json:"request_context"`
+}
+
+func (p learnPayload) context() requestContext {
+	return requestContext{User: deref(p.RequestContext.UserID), Project: deref(p.RequestContext.ProjectID),
+		CWD: deref(p.RequestContext.CWD), Derived: p.RequestContext.Derived}
+}
+
+// Learn follows MemoryLearner.learn. Every payload field — texts, session,
+// model, compact request context and tool results — is validated against
+// the authoritative events/requests rows through the shared evidence
+// projection before the first outbound call, so injected memory blocks
+// never reach here: they are stripped at record time, and the unfiltered
+// request.received archive is read only for this check, never prompted.
 func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
-	var p struct {
-		Model          string   `json:"model"`
-		RequestID      string   `json:"request_id"`
-		SessionID      string   `json:"session_id"`
-		UserText       string   `json:"user_text"`
-		AssistantText  string   `json:"assistant_text"`
-		ToolResults    string   `json:"tool_results"`
-		SourceEventIDs []string `json:"source_event_ids"`
-		RequestContext struct {
-			UserID    *string `json:"user_id"`
-			ProjectID *string `json:"project_id"`
-			CWD       *string `json:"cwd"`
-			Derived   bool    `json:"project_derived_from_cwd"`
-		} `json:"request_context"`
-	}
+	var p learnPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return Result{}, errors.New("invalid learn payload")
 	}
-	model := p.Model
+	sources := []string{}
+	for _, id := range p.SourceEventIDs {
+		if id != "" {
+			sources = append(sources, id)
+		}
+	}
+	// The corpus version is captured before the first corpus read, so a
+	// commit that lands during this decision (search, model HTTP, embedding)
+	// is what the commit-time guard will notice and re-evaluate (defect 2).
+	decided := l.db.Generation()
+	// Fail closed on any evidence that does not hold up against the
+	// authoritative events/requests rows, on every path including after a
+	// restart-requeue, and before any outbound model or embedding call so a
+	// static malformed row never self-heals via retry (PR #69 defect 3).
+	// Model fallback selection deliberately runs only after this gate: a
+	// payload-supplied model is validated against the recorded request
+	// archive first, and the configured learning.model override is applied
+	// separately on top of an already-authentic projection (second review
+	// finding 3).
+	proj, err := l.validateProvenance(ctx, p, sources)
+	if err != nil {
+		return Result{}, err
+	}
+	model := proj.Model
 	if l.cfg.Learning.Model != "" {
 		model = l.cfg.Learning.Model
 	}
@@ -169,33 +211,7 @@ func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
 	if p.SessionID != "" {
 		session = &p.SessionID
 	}
-	rc := requestContext{Derived: p.RequestContext.Derived}
-	if p.RequestContext.UserID != nil {
-		rc.User = *p.RequestContext.UserID
-	}
-	if p.RequestContext.ProjectID != nil {
-		rc.Project = *p.RequestContext.ProjectID
-	}
-	if p.RequestContext.CWD != nil {
-		rc.CWD = *p.RequestContext.CWD
-	}
-	sources := []string{}
-	for _, id := range p.SourceEventIDs {
-		if id != "" {
-			sources = append(sources, id)
-		}
-	}
-	// The corpus version is captured before the first corpus read, so a
-	// commit that lands during this decision (search, model HTTP, embedding)
-	// is what the commit-time guard will notice and re-evaluate (defect 2).
-	decided := l.db.Generation()
-	// Fail closed on any evidence that does not hold up against the
-	// authoritative events/requests rows, on every path including after a
-	// restart-requeue, and before any outbound model or embedding call so a
-	// static malformed row never self-heals via retry (PR #69 defect 3).
-	if err := l.validateProvenance(ctx, p.RequestID, p.SessionID, p.UserText, p.AssistantText, sources); err != nil {
-		return Result{}, err
-	}
+	rc := proj.Context
 
 	nearby, err := l.search(ctx, rc, p.UserText+"\n"+p.AssistantText)
 	if err != nil {
@@ -300,61 +316,89 @@ func (l *Learner) Learn(ctx context.Context, payload []byte) (Result, error) {
 }
 
 // validateProvenance checks a durable payload against the recorded events
-// and requests rows (PR #69 defect 3). The published payload is written by
-// prepare, which verifies the same references, so this is the recovery and
-// integrity gate for a store whose rows were copied, restored or crafted -
-// not a reconstruction step: mismatches are rejected, never repaired.
-// Every rule fails closed with ErrProvenance before any HTTP leaves the
-// process, and ownership itself continues to come only from the namespaced
-// meta join at claim time, never from timestamps, IDs, status or shape.
-func (l *Learner) validateProvenance(ctx context.Context, requestID, sessionID, userText, assistantText string, sources []string) error {
-	if requestID == "" || len(sources) == 0 {
-		return ErrProvenance
+// and requests rows (PR #69 defect 3, hardened by the second review's
+// finding 3). The published payload is written by prepare through the same
+// shared projection, so this is the recovery and integrity gate for a store
+// whose rows were copied, restored or crafted — not a reconstruction step:
+// mismatches are rejected, never repaired, with zero outbound calls and
+// zero derived rows. The source set must resolve to exactly one
+// message.user plus one message.assistant of the cited request: a
+// request.received archive or any other event type appended to the list
+// fails closed, and the payload's model, request-context triple, derived
+// flag and tool results must equal what the projection derives from the
+// recorded turn. Every rule fails closed with ErrProvenance before any HTTP
+// leaves the process, and ownership itself continues to come only from the
+// namespaced meta join at claim time, never from timestamps, IDs, status or
+// shape.
+func (l *Learner) validateProvenance(ctx context.Context, p learnPayload, sources []string) (Projection, error) {
+	if p.RequestID == "" || len(sources) != 2 {
+		return Projection{}, ErrProvenance // the terminal pair is the whole evidence set
 	}
 	seen := make(map[string]bool, len(sources))
 	for _, id := range sources {
 		if seen[id] {
-			return ErrProvenance // a source id listed twice is not a distinct evidence set
+			return Projection{}, ErrProvenance // a source id listed twice is not a distinct evidence set
 		}
 		seen[id] = true
 	}
-	events, err := l.db.EvidenceEvents(ctx, sources)
+	events, err := l.db.EventsByIDs(ctx, sources)
 	if err != nil {
-		return err
+		return Projection{}, err
 	}
 	if len(events) != len(sources) {
-		return ErrProvenance // a referenced event does not exist
+		return Projection{}, ErrProvenance // a referenced event does not exist
 	}
-	users, assistants, answer := 0, 0, ""
+	users, assistants, user, answer := 0, 0, store.Event{}, store.Event{}
 	for _, e := range events {
-		if e.RequestID == nil || *e.RequestID != requestID || e.SessionID != sessionID {
-			return ErrProvenance // evidence spans requests or sessions
+		if e.RequestID == nil || *e.RequestID != p.RequestID || e.SessionID != p.SessionID {
+			return Projection{}, ErrProvenance // evidence spans requests or sessions
 		}
 		switch e.Type {
 		case "message.user":
 			users++
-			if e.Content != userText {
-				return ErrProvenance // payload text differs from the sanitized record
+			user = e
+			if e.Content != p.UserText {
+				return Projection{}, ErrProvenance // payload text differs from the sanitized record
 			}
 		case "message.assistant":
 			assistants++
-			answer = e.ID
-			if e.Content != assistantText {
-				return ErrProvenance
+			answer = e
+			if e.Content != p.AssistantText {
+				return Projection{}, ErrProvenance
 			}
+		default:
+			// request.received or anything else is not citable evidence
+			// (second review finding 3): the unfiltered archive stays out
+			// of every source-linked memory.
+			return Projection{}, ErrProvenance
 		}
 	}
 	if users != 1 || assistants != 1 {
-		return ErrProvenance // the user and terminal assistant events must be present exactly once
+		return Projection{}, ErrProvenance // the user and terminal assistant events must be present exactly once
 	}
-	recorded, terminal, exists, err := l.db.RequestEvidence(ctx, requestID)
+	recorded, terminal, exists, err := l.db.RequestEvidence(ctx, p.RequestID)
 	if err != nil {
-		return err
+		return Projection{}, err
 	}
-	if !exists || recorded != sessionID || terminal != answer {
-		return ErrProvenance // the shared request is missing or its terminal answer was not cited
+	if !exists || recorded != p.SessionID || terminal != answer.ID {
+		return Projection{}, ErrProvenance // the shared request is missing or its terminal answer was not cited
 	}
-	return nil
+	received, err := l.db.RequestReceived(ctx, p.RequestID)
+	if err != nil {
+		return Projection{}, err
+	}
+	if len(received) != 1 {
+		return Projection{}, ErrProvenance // one recorded turn has exactly one request archive
+	}
+	proj, err := ProjectEvidence(p.RequestID, TurnEvidence{Received: received[0], User: user, Answer: answer})
+	if err != nil {
+		return Projection{}, ErrProvenance
+	}
+	if p.SessionID != proj.SessionID || p.Model != proj.Model ||
+		p.ToolResults != proj.ToolResults || p.context() != proj.Context {
+		return Projection{}, ErrProvenance // a payload field drifted from the authoritative turn
+	}
+	return proj, nil
 }
 
 // CommitGuard is the commit-boundary arm of the duplicate guards: it re-runs
@@ -416,6 +460,23 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 		if prior.Topic == c.Topic && prior.Type == c.Type &&
 			recall.LexicalSimilarity(c.Content, prior.Content) >= l.cfg.Memory.Reinforce {
 			return true, nil
+		}
+	}
+	// The episodic retention rule applies to pending siblings exactly as it
+	// does to persisted rows, across topics (PR #69 second review finding
+	// 2): one extraction returning the same near-verbatim episode under two
+	// slugs must create one row, not two. A pending sibling is trivially
+	// recent — its updated_at is this same write-set's commit stamp — so
+	// recency needs no timestamp parse, and the skip counts exactly what
+	// the database arm would have counted on a split-across-turns twin.
+	if c.Type == "episodic" {
+		for _, prior := range pending {
+			if prior.Type == "episodic" &&
+				recall.LexicalSimilarity(c.Content, prior.Content) >= l.cfg.Memory.Dedup {
+				l.episodicSkips.Add(1)
+				l.incrementMeta("episodic_skips_total")
+				return true, nil
+			}
 		}
 	}
 	matches, err := l.search(ctx, rc, c.Content)

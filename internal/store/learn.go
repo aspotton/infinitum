@@ -331,37 +331,47 @@ func (q *Queue) IncrementMeta(ctx context.Context, key string) error {
 	return err
 }
 
-// EvidenceEvent is one recorded source event as the events table holds it,
-// already decoded through the event-content codec, i.e. sanitized.
-type EvidenceEvent struct {
-	ID, SessionID, Type, Content string
-	RequestID                    *string
-}
-
-// EvidenceEvents reads the rows a learn payload's source_event_ids point at.
-// Missing ids simply do not appear; the caller owns the comparison. The
-// durable payload of a possibly restored store is untrusted input, and this
-// is the authoritative side of that check (PR #69 defect 3).
-func (s *Snapshot) EvidenceEvents(ctx context.Context, ids []string) ([]EvidenceEvent, error) {
+// EventsByIDs loads recorded event rows in full, codec-transparent form by
+// id. The durable payload of a possibly restored store is untrusted input,
+// and these are the authoritative rows the shared evidence projection reads
+// for its comparison (PR #69 defect 3, second review finding 3). Missing
+// ids simply do not appear; the caller owns the comparison.
+func (s *Snapshot) EventsByIDs(ctx context.Context, ids []string) ([]Event, error) {
 	args := make([]any, len(ids))
 	for i, id := range ids {
 		args[i] = id
 	}
-	query := fmt.Sprintf(`SELECT id, session_id, request_id, event_type, content,
-		content_blob, content_blob IS NOT NULL FROM events WHERE id IN (%s)`, placeholders(len(args)))
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return s.eventsBy(ctx, fmt.Sprintf(`WHERE id IN (%s)`, placeholders(len(args))), args...)
+}
+
+// RequestReceived loads the request.received events recorded for one
+// request. A well-formed turn has exactly one; the caller owns the
+// fail-closed rule on zero or many. It is the same authoritative row
+// prepare reads the payload model and origin context from, found by
+// request id because the learn payload deliberately never cites it.
+func (s *Snapshot) RequestReceived(ctx context.Context, request string) ([]Event, error) {
+	return s.eventsBy(ctx, `WHERE request_id=? AND event_type='request.received'`, request)
+}
+
+func (s *Snapshot) eventsBy(ctx context.Context, where string, args ...any) ([]Event, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, session_id, user_id, project_id, cwd, request_id,
+		event_type, role, content, metadata_json, created_at, content_blob, content_blob IS NOT NULL
+		FROM events `+where, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []EvidenceEvent
+	var out []Event
 	for rows.Next() {
-		var e EvidenceEvent
+		var e Event
 		var blob []byte
+		var meta string
 		var compressed bool
-		if err := rows.Scan(&e.ID, &e.SessionID, &e.RequestID, &e.Type, &e.Content, &blob, &compressed); err != nil {
+		if err := rows.Scan(&e.ID, &e.SessionID, &e.UserID, &e.ProjectID, &e.CWD, &e.RequestID,
+			&e.Type, &e.Role, &e.Content, &meta, &e.CreatedAt, &blob, &compressed); err != nil {
 			return nil, err
 		}
+		e.Metadata = json.RawMessage(meta)
 		if compressed {
 			if len(blob) == 0 {
 				return nil, fmt.Errorf("empty event blob for %s", e.ID)

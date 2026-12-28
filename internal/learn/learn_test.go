@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/recall"
 	"github.com/aspotton/infinitum/internal/store"
 )
 
@@ -225,10 +226,18 @@ func (f *fixture) payloadModel(t *testing.T, model, user, assistant string, extr
 	n := fmt.Sprintf("p%d", evidenceCount)
 	request, received, userEvent, answer := "req-"+n, "r-"+n, "u-"+n, "a-"+n
 	stamp := "2026-12-01T11:00:00+00:00"
+	// The recorded archive and request row name the same model the payload
+	// carries: the recovery gate compares payload.model against the
+	// request.received metadata, so a test wanting an empty recorded model
+	// records one rather than crafting a mismatch (second review finding 3).
+	meta, err := json.Marshal(map[string]any{"model": model})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := f.db.RecordRequest(t.Context(), store.Request{ID: request, Session: "ses-1",
-		Context: store.Context{Project: "proj"}, Query: user, Model: "chat-model", CreatedAt: stamp},
+		Context: store.Context{Project: "proj"}, Query: user, Model: model, CreatedAt: stamp},
 		store.NewEvent{ID: received, Type: "request.received", Content: "[]",
-			Metadata: []byte(`{"model":"chat-model"}`), CreatedAt: stamp},
+			Metadata: meta, CreatedAt: stamp},
 		store.NewEvent{ID: userEvent, Type: "message.user", Role: "user", Content: user,
 			Metadata: []byte("{}"), CreatedAt: stamp}, nil); err != nil {
 		t.Fatal(err)
@@ -249,15 +258,36 @@ func (f *fixture) payloadModel(t *testing.T, model, user, assistant string, extr
 	return data
 }
 
-// payloadWithTools records the evidence via payload and re-renders the
-// payload with this turn's capped tool results attached.
+// payloadWithTools records the evidence via payload and rewrites the request
+// archive to hold a real current-turn tool round, re-rendering the payload's
+// tool_results from that archive exactly as the shared projection (and
+// prepare) would (second review finding 3: tool output on a turn that never
+// had tools is a payload-supplied fabrication and must fail closed).
 func (f *fixture) payloadWithTools(t *testing.T, user, assistant, tools string) []byte {
 	t.Helper()
 	f.payload(t, user, assistant)
 	n := fmt.Sprintf("p%d", evidenceCount)
+	archive := []map[string]any{
+		{"role": "user", "content": user},
+		{"role": "assistant", "tool_calls": []map[string]any{{"id": "call-1", "type": "function",
+			"function": map[string]any{"name": "look", "arguments": "{}"}}}},
+		{"role": "tool", "tool_call_id": "call-1", "content": tools},
+	}
+	raw, err := json.Marshal(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecForTest(t.Context(), "UPDATE events SET content=? WHERE id=?", string(raw), "r-"+n); err != nil {
+		t.Fatal(err)
+	}
+	var messages []recall.Message
+	if json.Unmarshal(raw, &messages) != nil {
+		t.Fatal("archive must round-trip")
+	}
 	data, err := json.Marshal(map[string]any{
 		"request_id": "req-" + n, "session_id": "ses-1", "model": "chat-model",
-		"user_text": user, "assistant_text": assistant, "tool_results": tools,
+		"user_text": user, "assistant_text": assistant,
+		"tool_results":     recall.ToolResults(messages),
 		"source_event_ids": []string{"u-" + n, "a-" + n},
 		"request_context":  map[string]any{"user_id": nil, "project_id": "proj", "cwd": nil},
 	})
@@ -389,7 +419,7 @@ func TestPromptSections(t *testing.T) {
 		seedMemory(t, fx.db, "mem-topic", "fact", "deploy-notes", "Unrelated older note.")
 		s.chats = []reply{{200, extractionResponse()}}
 	})
-	if _, err := f.learner.Learn(t.Context(), f.payloadWithTools(t, "q about coffee", "coffee is brewed", "[look] brewed at 93C")); err != nil {
+	if _, err := f.learner.Learn(t.Context(), f.payloadWithTools(t, "q about coffee", "coffee is brewed", "brewed at 93C")); err != nil {
 		t.Fatal(err)
 	}
 	body := f.srv.modelBody(t, 0)
