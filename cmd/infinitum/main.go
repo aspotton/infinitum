@@ -22,7 +22,7 @@ import (
 )
 
 const usage = `Infinitum • Go snapshot tools and chat proxy
-  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
+  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--admin-writes] [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
   infinitum init     --out NEW_FILE
   infinitum migrate  --source FILE (--check | --out NEW_FILE)
   infinitum handoff  --source FILE (--check | --out NEW_FILE --confirm PLAN_ID)

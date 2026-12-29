@@ -37,3 +37,13 @@ func TestTiedPagesAndCursorValidation(t *testing.T) {
 		t.Fatal(w.Body)
 	}
 }
+
+func TestRejectAdminOnSnapshot(t *testing.T) {
+	s := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream") }, nil)
+	if err := s.EnableAdminWrites(); err == nil {
+		t.Fatal("enabled on snapshot")
+	}
+	if w := send(s, "/memory", `{"content":"blocked"}`, nil); w.Code != 405 {
+		t.Fatal(w.Code)
+	}
+}

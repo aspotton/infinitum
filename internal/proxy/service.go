@@ -33,6 +33,7 @@ type object = map[string]json.RawMessage
 type fields = map[string]any
 
 type Server struct {
+	admin                                      *store.Admin
 	jobs                                       *jobs.Pool
 	jobSequence                                atomic.Uint64
 	skipOff, skipSubsession                    atomic.Uint64
@@ -176,7 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mode = "record"
 	}
 	w.Header().Set("X-Infinitum-Mode", mode)
-	if r.Method == "POST" || r.Method == "DELETE" || r.Method == "PATCH" || r.Method == "PUT" {
+	if s.admin == nil && (r.Method == "POST" || r.Method == "DELETE" || r.Method == "PATCH" || r.Method == "PUT") {
 		if r.URL.Path == "/memory" || strings.HasPrefix(r.URL.Path, "/memory/") && r.URL.Path != "/memory/search" {
 			problem(w, 405, "memory management is read-only")
 			return
@@ -224,6 +225,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		"embeddings_enabled": s.cfg.Embeddings.Enabled, "tokenizer": s.tokenizer}
 	h["active_requests"] = s.active.Load()
 	h["memory_enabled"] = s.cfg.Memory.Enabled
+	h["admin_writes_enabled"] = s.admin != nil
 	if r.URL.Path == "/status" {
 		now := s.stamp()
 		stats, counts, skips, err := s.db.Statistics(r.Context(), now)
