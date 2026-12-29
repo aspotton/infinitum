@@ -75,7 +75,7 @@ build/infinitum replay --snapshot "$work/check.db" --config config.go.example.ya
   --input "$work/input.jsonl" --config config.go.example.yaml --now 2026-12-24T18:00:00Z
 ```
 
-Only use `inspect` and `replay` on a stationary, complete backup. They explicitly reject WAL, SHM and rollback-journal sidecars. A bare copy of a live main file can already be missing data, which sidecar checks cannot detect. Never replace a live database with a comparison copy. Store snapshots, inputs and replay output privately. They may contain the full interaction history, source IDs, embeddings and provider fields.
+Only use `inspect`, [topic-audit](GO_STARTUP.md#audit-topic-reuse-offline) and `replay` on a stationary, complete backup. They explicitly reject WAL, SHM and rollback-journal sidecars. A bare copy of a live main file can already be missing data, which sidecar checks cannot detect. Never replace a live database with a comparison copy. Store snapshots, inputs and replay output privately. They may contain the full interaction history, source IDs, embeddings and provider fields.
 
 `inspect` streams each event through the decoder, validates vector lengths and finite float32 values, checks foreign keys, probes the FTS index when present and reports counts, job states and aggregate content hashes. It leaves job locks, last-access times, topics and schema alone. The presence of a running job demonstrates read preservation only. Recovery of interrupted jobs stays each runtime's own: a `serve --learn-new` process requeues only its own enrolled learn claims, and Python-owned jobs remain Python's to recover.
 
@@ -170,6 +170,10 @@ The [write transaction](../internal/store/evolution.go) fences the current job c
 Each changed row leaves a durable `topic_updates` entry. Rewording or replacement clears affected cached summary text immediately to prevent injection of obsolete facts. The optional summary worker can then rebuild affected topics. If new wording cannot be embedded, Go drops the old vector and keeps lexical retrieval usable. These safeguards deliberately go beyond the Python reference.
 
 Run `.venv/bin/python3 -m parity.evolution --binary build/infinitum` after `make go-build`, or use `make go-check`. The [comparison](../parity/evolution.py) checks normalized memories, source links, observations, observation sources, embeddings and FTS after each of four turns. It also tests warm-session injection, direct access to history, concurrent confirmations, mode isolation and restart replay. The comparison uses disposable stores, pinned time and scripted loopback providers.
+
+### Topic reuse checks
+
+Run `.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum` after building. This [comparison](../parity/topic_reuse.py) runs in `make go-check`. It checks the two prompt sections and the stored observation under both runtimes. The [baseline and open question](OPTIMIZATIONS.md#topic-reuse-baseline) explain why matching the reference still leaves a project-name collision to investigate. For private data use [the standalone Go audit](GO_STARTUP.md#audit-topic-reuse-offline).
 
 ### Conflict checks
 

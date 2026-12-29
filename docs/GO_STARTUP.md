@@ -148,3 +148,40 @@ mcp_post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"infini
 Expect `mcp_enabled: true` in the API status and only the selected tools in `tools/list`. Successful calls return both `structuredContent` and JSON text. An empty result can be valid. A 401 means a missing or invalid credential. A 403 points to a Host or Origin check. A 405 on GET is expected.
 
 The server implements a stateless subset of the MCP [transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports), [lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) specifications. POST one JSON-RPC message per request, up to 32 KiB. It supports initialize, initialized notifications, ping, tool listing and tool calls with JSON responses. Clients can negotiate 2025-11-25, 2025-06-18 or 2025-03-26. There is no stdio, SSE stream, session ID, OAuth flow or server-initiated request.
+
+## Audit topic reuse offline
+
+Use `infinitum topic-audit` to count single-memory topics and look for similar facts filed under different names. It runs locally against a **standalone backup** with the current schema. It never starts workers, calls a provider, rewrites a topic or changes thresholds.
+
+If you already have a stationary backup, skip the copy step. Otherwise stop the exclusive writer cleanly, set `src` to the actual recording database and make a new backup. You can restart the writer on its original file as soon as `snapshot` succeeds. Keep the backup private. It contains your full history. A filesystem copy of a live SQLite file can miss committed changes.
+
+```sh
+umask 077
+src="$HOME/infinitum-go-trial/lifecycle.db"
+audit_dir=$(mktemp -d)
+./infinitum snapshot --source "$src" --out "$audit_dir/topics.db"
+```
+
+Run the audit on the backup. The binary prints aggregate JSON to standard output. On Windows, use `.\infinitum.exe` with the equivalent file paths.
+
+```sh
+./infinitum topic-audit --snapshot "$audit_dir/topics.db" --config "$HOME/infinitum.yaml"
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--snapshot FILE` | Required. Refuses WAL, shared memory or rollback journal sidecars. Never delete those files to bypass a check. |
+| `--config FILE` | Read the prompt size, topic floor and two reinforcement thresholds from explicit YAML. Omit for built-in defaults, regardless of `INFINITUM_CONFIG`. The database always comes from `--snapshot`. |
+| `--since RFC3339` | Optional. Split named active rows by creation time before and at or after your actual cutover. Unparseable dates are counted separately. This cannot identify the writer or date of a reinforcement. |
+| `--limit N` | Screen the newest 1–2,500 named rows, default 2,500. The inventory always covers every active row. |
+| `--review N` | Include up to 50 pairs in comparison order. **Private** names and memory text appear in the JSON when N is positive. Keep this output local and out of tickets and logs. Default 0. |
+
+Read the inventory first. `topics` counts exact nonempty names on active memories. Divide `singleton_topics` by `topics` when nonzero. `by_type` counts within each name and type, so a mixed topic can appear more than once. `topics_with_summary` counts populated summaries regardless of freshness. `changed_since_checkpoint` counts topics by how many active rows were created or updated after their last consolidation checkpoint. It ignores scheduling gates. `legacy_backfill_marker` reports the presence of a nonempty historical completion marker.
+
+Then inspect `cross_topic`.
+
+- Check `outside_sample` and `skipped_text`. The screen skips blank text and content over 4,096 bytes. It compares each same-type pair from different topics once. It uses stored nonzero finite vectors only if model names and dimensions match, up to 4,096 dimensions. Missing vectors leave text comparisons available.
+- `candidates` is the union of byte-identical content, lexical matches and semantic matches. These counts overlap. The default floors are 0.86 for lexical and 0.90 for semantic similarity. `singleton_topics_flagged` counts distinct singleton names involved. `conflict_flags` counts candidate pairs that trip conflict checks. A flag calls for review. A clear check cannot establish agreement.
+- `at_slug_floor` counts candidates whose names meet the topic similarity floor. `older_name_outside_frequency_list` compares the older name against the current most frequent names, before excluding nearby hits. Neither field can recover what an earlier prompt contained or why a model chose a name.
+
+Review examples locally before deciding whether missed reuse matters. A singleton may be exactly right. This screen can miss paraphrases, and it cannot detect two projects already assigned the same name.

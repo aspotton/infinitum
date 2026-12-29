@@ -9,7 +9,7 @@ Use this table to pick and track the next optimization. Each ID links to a [work
 | ID and work brief | State | First deliverable | PR or findings |
 | --- | --- | --- | --- |
 | [OPT-1 Repeated private searches](OPTIMIZATIONS.md#opt-1-repeated-private-searches) | Ready | Separate duplicate searches from useful follow-ups and count upstream rounds. | — |
-| [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Ready | Identify missed reuse in the prompt and at apply time using T2. | — |
+| [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Waiting | T2 audit and replay implemented. Review private samples and test the project prefix collision before widening reuse. | [13 scripted cases](OPTIMIZATIONS.md#topic-reuse-baseline) · `feat/opt-2-topic-audit` |
 | [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | Done | Guard automatic learning and consolidation. All 40 synthetic conflict cases retained both facts. | [SQLite results and checks](OPTIMIZATIONS.md#sqlite-results-and-regression-checks) |
 | [OPT-4 Retrieval candidates](OPTIMIZATIONS.md#opt-4-retrieval-candidates) | Ready | Explain each fallback and compare ordered hits with an exhaustive search. | — |
 | [OPT-5 Large stores](OPTIMIZATIONS.md#opt-5-large-stores) | Ready | Isolate the text cache budget from the full-scan row limit. | — |
@@ -121,12 +121,13 @@ go test ./internal/store -run '^$' -bench '^BenchmarkConsolidationSweep$' -bench
 
 The benchmark uses 50,000 active rows, 25,000 topics and 3,000 outstanding jobs. It should project 22,000 available topics at two and zero at eight. Compare timing on the same host when changing the query. Keep classification off the request path.
 
-### T2. Measure missed reuse — next quality investigation
+### T2. Measure missed reuse — local evaluation pending
 
-- Start with an offline, read-only report on a standalone private backup. Compare both runtimes from the same starting state and scripted proposals. Group active rows by the exact nonempty name, then by type within each name. Separate old rows from newly learned ones and episodic memories from durable facts. Measure singleton share, distribution of sizes and changes, summary coverage and repeated facts split across names. Report aggregate counts by default. Keep any review of names, evidence and content local.
-- Trace the extraction prompt and the **actual** apply-time decision. [Go](../internal/learn/learn.go) and [Python](../src/infinitum/learning.py) offer up to `memory.topic_canonicalization_prompt_topics` additional existing topics (default 40). The prompt can omit rare topics even though deterministic matching sees the full active list. Check [Go candidate parsing](../internal/learn/parse.go), `canonicalTopic`, [TopicSlugSimilarity](../internal/recall/text.go), Python `MemoryLearner._canonical_topic` and the [one-time Python backfill](../src/infinitum/runtime.py). Check its completion marker without resetting it. Determine whether the desired name was shown, returned, remapped or missed.
-- Extend the [topic-discipline scenario](../benchmarks/scenarios/topic-discipline.yaml) in a separate evaluation fixture while the reference is pinned. Replay paraphrases across sessions, a rare name omitted from a list of 40, unrelated one-off facts, similar project names, date/version siblings, an undated bridge, and contradictory settings. Label expected reuse, distinct subjects, duplicate facts, conflicts and uncertain pairs separately. Measure candidate recall, false joins, retrieval precision and recall, and prompt cost against the current policy. A smaller topic count alone is insufficient.
-- Deliver a reproducible command, synthetic fixtures and before/after counts. Report the number of reviewed pairs and unresolved cases. If the sample contains mostly distinct facts, retain the existing grouping and document that conclusion.
+The [offline Go audit](GO_STARTUP.md#audit-topic-reuse-offline) and [scripted comparison](OPTIMIZATIONS.md#topic-reuse-baseline) address two different questions. The audit measures the current distribution and flags similar pairs. Only the replay can observe both what the learner saw and what it wrote. The 13 labeled cases reproduced three splits, one wrong project assignment and one ambiguous undated proposal. The base and audit builds agreed with the frozen learner. No private pairs have been reviewed here.
+
+1. Run `topic-audit` on a standalone private backup. Use `--since` if the actual cutover time is known. Keep the database and any `--review` output local. Record aggregate counts, thresholds, sample exclusions and vector coverage.
+2. Label a local sample by subject and fact separately. Count genuine missed reuse, distinct subjects, related but different facts, conflicts and uncertain pairs. Record the number reviewed and how the sample was chosen. Spot-check known paraphrases that the screen missed. A large singleton share alone does not justify a change.
+3. Reproduce the project prefix collision in both directions before trying T3. Keep `deploy` and `deployment` as a positive control. Preserve the numeric veto and keep both dated names active when an undated bridge appears. Document the decision even if the frequency list stays unchanged.
 
 ### T3. Improve name reuse only where T2 demonstrates misses — proposed
 

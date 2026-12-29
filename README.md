@@ -229,7 +229,7 @@ Infinitum exposes an OpenAI-compatible surface (`POST /v1/chat/completions`, `GE
 
 ## Persistence
 
-A dedicated SQLite store retains events, requests, memories, evidence, embeddings and queued work. Run one writer per file. Back up with `infinitum snapshot`, review existing layouts with `infinitum migrate --check` and explicitly select the database at startup. [Storage and recovery](docs/GO_CUTOVER.md#rehearse-on-a-stopped-copy) cover that sequence.
+A dedicated SQLite store retains events, requests, memories, evidence, embeddings and queued work. Run one writer per file. Back up with `infinitum snapshot`, review existing layouts with `infinitum migrate --check` and explicitly select the database at startup. [Storage and recovery](docs/GO_CUTOVER.md#rehearse-on-a-stopped-copy) cover that sequence. Use [topic-audit](docs/GO_STARTUP.md#audit-topic-reuse-offline) on a private backup to check topic distribution and possible repeated facts.
 
 ## Headroom and LiteLLM
 

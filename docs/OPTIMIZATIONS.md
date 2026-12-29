@@ -36,9 +36,38 @@ go test -count=1 ./internal/recall -run '^TestTopicSlugParity$'
 go test -count=1 ./internal/store -run '^TestConsolidationEligibility$'
 ```
 
-**First PR.** Build a read-only T2 report with labeled cases based on [topic discipline](../benchmarks/scenarios/topic-discipline.yaml). Seed 40 frequent names and one rare name. Replay a paraphrase across sessions. Record separately whether the rare name appeared in nearby hits or the additional list, what the extractor proposed, and what the full apply-time list resolved. Repeat with unrelated one-offs, similar projects, numbered versions, dates and conflicting facts. Separate historical rows from new writes.
+### Topic reuse baseline
 
-**Decision.** Report reviewed pairs, missed reuse, false joins, uncertain pairs, retrieval precision and recall, and prompt tokens. If omissions explain misses, compare a relevance-ranked list at the same prompt budget. Require no new false joins on protected pairs. Preserve the numeric veto and deterministic representative order. Leave thresholds and historical names alone during diagnosis. A shared topic alone never authorizes a merge.
+Use the [Go command](GO_STARTUP.md#audit-topic-reuse-offline) on a standalone copy for field diagnostics. For the synthetic replay use the [development environment](GO_PORT.md#build-and-test).
+
+```sh
+make go-build
+go test -count=1 ./cmd/infinitum ./internal/recall -run '^Test(TopicAudit|CompareTopics)$'
+.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum
+```
+
+The [fixture](../parity/topic_reuse.py) seeds 40 frequent names plus the target, a fixed clock and an earlier session. Each case starts from independent copies. It keeps the legacy startup repair marker set, disables embeddings and submits an identical scripted proposal to each learner through loopback HTTP. It inspects the actual two prompt sections and follows the later session's observation to the active fact, including reinforcements. The fixture compares the aggregate audits after closing both writers. Add `--serve-binary /path/to/base/infinitum` to run an older Go learner while using the current binary for the audit.
+
+The merged base `e7b5ebf` and the diagnostic build agreed with the pinned reference on all 13 cases. These are purposefully constructed conditions. The script chooses the response even if the prompt omits the target. The results cannot estimate live extraction quality.
+
+| Measure | Base | With audit |
+| --- | ---: | ---: |
+| Correct existing topic shown anywhere, six reuse cases | 3/6 | 3/6 |
+| Nearby topic precision on those cases | 2/2 | 2/2 |
+| Nearby topic recall on those cases | 2/6 | 2/6 |
+| Reused the intended topic | 3/6 | 3/6 |
+| Incorrectly shared a topic on five distinct subjects | 1/5 | 1/5 |
+| Opposing settings retained as separate facts | 1/1 | 1/1 |
+| Undated proposal requiring review | 1 | 1 |
+| Estimated extraction prompt tokens over all 13 turns | 13,856 | 13,856 |
+
+Precision and recall count distinct nearby names per reuse case. The token estimate sums the fallback approximation over prompt text, excluding message envelopes. The additional list contributed one correct name. The screen flagged both exact repeats under different names. It missed the third split, a paraphrase without vectors. A missing flag cannot rule out missed reuse.
+
+**Where the three splits occurred.** Two proposals drifted when the old name was absent. One drifted even though it was nearby. Conversely, the learner resolved `argocd-deployment-pipeline` to the omitted `argocd-deploy-pipeline` using the full active list. Record visibility, proposal and final attribution separately in future tests. Stored final rows alone cannot reconstruct these decisions.
+
+**Protected subjects.** In `project-prefix` the [prefix matcher](../internal/recall/text.go) accepts `juniperx` as a variant of `juniper`. The rest of the name is identical, so `juniperx-deploy` resolves to `juniper-deploy` even at the maximum score. Both facts survive. This error can be invisible to a cross-topic report. Version and date siblings stayed separate. The undated bridge selected the earlier dated topic, with both dated facts preserved. The differing port values shared a subject but stayed separate facts.
+
+**Next experiment.** Reproduce the project error in both orders and compare a conservative rule for prefix-only matches against legitimate suffix variants. Raising the floor alone cannot fix a score of one. Keep the reference evidence and pin the intended Go difference if this changes. Use local labels to decide whether to test a relevance-ranked list at the same prompt budget. Require no new false joins or lost contradictions. Do not infer that a flagged pair authorizes a merge or historical rename.
 
 ## OPT-3 Conflicting facts
 
