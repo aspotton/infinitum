@@ -1,0 +1,112 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func serverFile(t *testing.T, body string) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "settings.yaml")
+	if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func TestRuntimePriorityAndCheck(t *testing.T) {
+	file := serverFile(t, `
+runtime:
+  profile: full
+  record_db: ${TRIAL}
+  job_workers: 3
+  admin_writes: true
+  timings: true
+  listen: 127.0.0.1:8888
+learning:
+  model: local
+  consolidation: true
+  extra_body: {key: secret-1}
+upstream:
+  api_key: secret-2
+memory:
+  tools_enabled: false
+`)
+	path := filepath.Join(t.TempDir(), "missing.db")
+	t.Setenv("TRIAL", path)
+	t.Setenv("INFINITUM_CONFIG", file)
+	t.Setenv("INFINITUM_LISTEN", "127.0.0.1:1111")
+	t.Setenv("INFINITUM_JOB_WORKERS", "2")
+	t.Setenv("INFINITUM_MAINTENANCE", "false")
+	t.Setenv("INFINITUM_ADMIN_WRITES", "false")
+	t.Setenv("INFINITUM_TIMINGS", "true")
+	t.Setenv("INFINITUM_TOKENIZER", "invalid-but-overridden")
+	var out bytes.Buffer
+	err := run(t.Context(), []string{"serve", "--check", "--timings=false", "--listen", "127.0.0.1:4444", "--tokenizer", "cl100k_base"}, nil, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan map[string]any
+	if strings.Contains(out.String(), "secret") || json.Unmarshal(out.Bytes(), &plan) != nil {
+		t.Fatal("invalid or unsafe output")
+	}
+	for key, want := range map[string]any{"job_workers": float64(2), "database": path, "maintenance_enabled": false, "admin_writes_enabled": false, "learning_enabled": true, "topic_summaries_enabled": true, "consolidation_enabled": true, "evolution_enabled": true, "timings": false, "memory_tools_enabled": false, "listen": "127.0.0.1:4444", "tokenizer": "cl100k_base"} {
+		if plan[key] != want {
+			t.Errorf("%s: %v, want %v", key, plan[key], want)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("check touched SQLite")
+	}
+}
+
+func TestRuntimeDatabaseSelection(t *testing.T) {
+	file := serverFile(t, "server: {host: 0.0.0.0, port: 8788}\nmemory: {database_path: py.db}\nlearning: {enabled: true, consolidation: true}\n")
+	if _, err := parseServe([]string{"--config", file}, io.Discard); err == nil {
+		t.Fatal("inherited Python writer")
+	}
+	t.Setenv("INFINITUM_RECORD_DB", "trial.db")
+	t.Setenv("INFINITUM_CONFIG", file)
+	o, err := parseServe([]string{"--source", "readonly.db"}, io.Discard)
+	if err != nil || o.source != "readonly.db" || o.record != "" || o.workers != 0 || o.listen != "127.0.0.1:8789" || o.learning() {
+		t.Fatal("unexpected implicit options", err)
+	}
+	if _, err = parseServe([]string{"--source", ""}, io.Discard); err == nil {
+		t.Fatal("empty path became a writer")
+	}
+	t.Setenv("INFINITUM_SOURCE", "conflict.db")
+	if _, err = parseServe(nil, io.Discard); err == nil {
+		t.Fatal("conflicting environment accepted")
+	}
+	if _, err = parseServe([]string{"--snapshot", "override.db"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFullProfileAndGuards(t *testing.T) {
+	o, err := parseServe([]string{"--record-db", "trial.db", "--profile", "full"}, io.Discard)
+	if err != nil || o.workers != 1 || !o.cfg.Learning.Evolve || !o.cfg.Learning.Maintenance || !o.cfg.Learning.Summary.Run || o.cfg.Learning.Consolidation.Run || o.admin {
+		t.Fatal(err)
+	}
+	file := serverFile(t, "runtime: {profile: full, record_db: trial.db}\nlearning: {topic_summaries: false, consolidation: true}\n")
+	if _, err := parseServe([]string{"--config", file}, io.Discard); err == nil {
+		t.Fatal("implicit consolidation without model")
+	}
+	o, err = parseServe([]string{"--config", file, "--learning-model", "test", "--maintenance=false"}, io.Discard)
+	if err != nil || o.cfg.Learning.Maintenance || o.cfg.Learning.Summary.Run || !o.cfg.Learning.Consolidation.Run {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"unknown: true", "now: 2026-01-01", "check: true", "job_workers: 17", "timings: no-way", "listen: bad", "profile: bad"} {
+		if _, err := parseServe([]string{"--config", serverFile(t, "runtime:\n  record_db: trial.db\n  "+bad)}, io.Discard); err == nil {
+			t.Fatal(bad)
+		}
+	}
+	if _, err := parseServe([]string{"--config", serverFile(t, "runtime: {record_db: trial.db, profile: full}\nlearning: {enabled: false}")}, io.Discard); err == nil {
+		t.Fatal("ignored disabled learning")
+	}
+}

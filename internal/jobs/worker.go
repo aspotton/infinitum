@@ -58,7 +58,7 @@ type Pool struct {
 
 func seconds(n float64) time.Duration { return time.Duration(n * float64(time.Second)) }
 
-func validate(cfg config.Learning, workers int) error {
+func ValidateSettings(cfg config.Learning, workers int) error {
 	if !cfg.Enabled {
 		return errors.New("--job-workers requires learning.enabled")
 	}
@@ -73,7 +73,7 @@ func validate(cfg config.Learning, workers int) error {
 
 func Start(ctx context.Context, db *store.Snapshot, settings config.Config, workers int, fixed *time.Time, busy func() bool, learner *learn.Learner) (*Pool, error) {
 	cfg := settings.Learning
-	if err := validate(cfg, workers); err != nil {
+	if err := ValidateSettings(cfg, workers); err != nil {
 		return nil, err
 	}
 	var q *store.Queue

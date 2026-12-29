@@ -1,5 +1,5 @@
-// Package config reads retrieval and proxy settings. The snapshot and listener
-// are explicit CLI options, independent of the Python deployment.
+// Package config reads retrieval and proxy settings. Go server controls are
+// separate from the Python listener and database settings.
 package config
 
 import (
@@ -22,9 +22,9 @@ type Upstream struct {
 // nil until YAML names it, so the reference's tool_choice default survives.
 type Learning struct {
 	Consolidation   Consolidation  `yaml:",inline"`
-	Maintenance     bool           `yaml:"-"` // Explicit trial flag, never enabled by a Python config.
+	Maintenance     bool           `yaml:"-"` // Explicit Go runtime setting.
 	Summary         Summaries      `yaml:",inline"`
-	Evolve          bool           `yaml:"-"` // Only an explicit serve flag permits updates.
+	Evolve          bool           `yaml:"-"` // Set by the Go startup plan.
 	Enabled         bool           `yaml:"enabled"`
 	SkipSubsessions bool           `yaml:"skip_subsessions"`
 	SkipBusy        bool           `yaml:"skip_when_upstream_busy"`
@@ -152,6 +152,23 @@ func expand(n *yaml.Node) {
 }
 
 func Load(path string) (Config, error) {
+	return load(path, nil)
+}
+
+// ServeSections contains only process settings. Other commands, including
+// replay and offline database tools, never interpret these controls.
+type ServeSections struct {
+	Runtime map[string]string `yaml:"runtime"`
+	MCP     map[string]string `yaml:"mcp"`
+}
+
+func LoadServe(path string) (Config, ServeSections, error) {
+	var sections ServeSections
+	cfg, err := load(path, &sections)
+	return cfg, sections, err
+}
+
+func load(path string, sections *ServeSections) (Config, error) {
 	cfg := Defaults()
 	if path == "" {
 		return cfg, nil
@@ -166,6 +183,11 @@ func Load(path string) (Config, error) {
 	}
 	if len(doc.Content) > 0 {
 		expand(&doc)
+		if sections != nil {
+			if err = doc.Decode(sections); err != nil {
+				return Config{}, errors.New("invalid runtime or mcp settings (expected scalar values)")
+			}
+		}
 		if err = doc.Decode(&cfg); err != nil {
 			return Config{}, errors.New("invalid retrieval or context setting")
 		}

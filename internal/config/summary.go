@@ -2,7 +2,7 @@ package config
 
 import "errors"
 
-// Summaries uses the Python YAML keys. Run is set only by the CLI, independently
+// Summaries uses the Python YAML keys. Run is set by the Go runtime, independently
 // of Enabled, since the Python default must not enable work on an imported DB.
 type Summaries struct {
 	Run       bool    `yaml:"-"`
