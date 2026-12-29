@@ -33,6 +33,7 @@ type object = map[string]json.RawMessage
 type fields = map[string]any
 
 type Server struct {
+	mcpStatus                                  fields
 	admin                                      *store.Admin
 	jobs                                       *jobs.Pool
 	jobSequence                                atomic.Uint64
@@ -234,6 +235,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	h["active_requests"] = s.active.Load()
 	h["memory_enabled"] = s.cfg.Memory.Enabled
 	h["admin_writes_enabled"] = s.admin != nil
+	h["mcp_enabled"] = s.mcpStatus != nil
+	if s.mcpStatus != nil && r.URL.Path == "/status" {
+		h["mcp"] = s.mcpStatus
+	}
 	if r.URL.Path == "/status" {
 		now := s.stamp()
 		stats, counts, skips, err := s.db.Statistics(r.Context(), now)
@@ -361,6 +366,12 @@ type turn struct {
 }
 
 func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
+	t := s.begin(r)
+	w.Header().Set("X-Infinitum-Request-Id", t.id)
+	return t
+}
+
+func (s *Server) begin(r *http.Request) *turn {
 	s.active.Add(1)
 	user, derived := resolve(r.Header, s.cfg.Affinity)
 	debug := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Infinitum-Debug")))
@@ -382,7 +393,6 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 			s.fallbacks.Add(1)
 		}
 	})
-	w.Header().Set("X-Infinitum-Request-Id", t.id)
 	return t
 }
 

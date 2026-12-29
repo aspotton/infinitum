@@ -22,6 +22,8 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 }
 
 func serveCommand(ctx context.Context, args []string, log, out io.Writer) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	o, err := parseServe(args, log)
 	if err != nil {
 		return err
@@ -96,18 +98,29 @@ func serveCommand(ctx context.Context, args []string, log, out io.Writer) error 
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
+	// Bind both ports before recovery or the first job claim. A collision
+	// must never leave a partially started deployment modifying the store.
+	var mcpListener net.Listener
+	if o.endpoint != nil {
+		addr := o.mcp.Listen
+		if host, port, _ := net.SplitHostPort(addr); host == "localhost" {
+			addr = net.JoinHostPort("127.0.0.1", port)
+		}
+		mcpListener, err = net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("MCP listener: %w", err)
+		}
+		defer mcpListener.Close()
+	}
 	if o.workers != 0 {
 		if err := proxyServer.StartJobs(ctx, o.workers, learning); err != nil {
-			_ = ln.Close()
 			return err
 		}
 		mode += fmt.Sprintf(", preparing jobs with %d worker(s)", o.workers)
 		// The learning state is stated once, in the suffix below: appending
 		// "learning new memories" here too printed it twice per startup.
 	}
-	srv := &http.Server{Handler: proxyServer, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 90 * time.Second,
-		BaseContext: func(net.Listener) context.Context { return ctx }}
-	done := make(chan error, 1)
 	state := "learning disabled"
 	if l.Evolve {
 		state = "memory evolution enabled"
@@ -124,21 +137,44 @@ func serveCommand(ctx context.Context, args []string, log, out io.Writer) error 
 		state = "learning new memories"
 	}
 	fmt.Fprintf(log, "Infinitum Go listening on %s (%s, %s)\n", ln.Addr(), mode, state)
-	go func() { done <- srv.Serve(ln) }()
+	type service struct {
+		server   *http.Server
+		listener net.Listener
+	}
+	services := []service{}
+	add := func(listener net.Listener, handler http.Handler) {
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 90 * time.Second,
+			BaseContext: func(net.Listener) context.Context { return ctx }}
+		services = append(services, service{srv, listener})
+	}
+	add(ln, proxyServer)
+	if mcpListener != nil {
+		add(mcpListener, proxyServer.MCPHandler(o.endpoint))
+		fmt.Fprintf(log, "Infinitum MCP listening on %s%s (read-only, tools=%s)\n", mcpListener.Addr(), o.mcp.Path, o.mcp.Tools)
+		if o.endpoint.Status()["external"] == true {
+			fmt.Fprintln(log, "Warning: external MCP uses plain HTTP. Restrict access and terminate TLS at a trusted proxy.")
+		}
+	}
+	done := make(chan error, len(services))
+	for _, svc := range services {
+		go func() { done <- svc.server.Serve(svc.listener) }()
+	}
 	select {
 	case <-ctx.Done():
-		proxyServer.StopClaiming()
-		grace, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(grace); err != nil {
-			_ = srv.Close()
-			return err
-		}
-		return nil
-	case err := <-done:
+	case err = <-done:
 		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+			err = nil
 		}
-		return err
 	}
+	stop()
+	proxyServer.StopClaiming()
+	grace, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, svc := range services {
+		if shutdownErr := svc.server.Shutdown(grace); shutdownErr != nil {
+			_ = svc.server.Close()
+			err = errors.Join(err, shutdownErr)
+		}
+	}
+	return err
 }

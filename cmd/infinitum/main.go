@@ -25,7 +25,7 @@ const usage = `Infinitum • Go memory runtime
   infinitum version
   infinitum healthcheck [--port 8789]
   infinitum serve [--config FILE] [--record-db FILE | --source FILE | --snapshot FILE]
-                  [--profile manual|full] [--check] [--timings]
+                  [--profile manual|full] [--mcp] [--check] [--timings]
   infinitum serve --help
   infinitum init     --out NEW_FILE
   infinitum migrate  --source FILE (--check | --out NEW_FILE)

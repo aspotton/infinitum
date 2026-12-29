@@ -15,10 +15,13 @@ import (
 	"github.com/aspotton/infinitum/internal/config"
 	"github.com/aspotton/infinitum/internal/jobs"
 	"github.com/aspotton/infinitum/internal/learn"
+	"github.com/aspotton/infinitum/internal/mcp"
 	"github.com/aspotton/infinitum/internal/proxy"
 )
 
 type serveOptions struct {
+	mcp                                     mcp.Options
+	endpoint                                *mcp.Endpoint
 	cfg                                     config.Config
 	profile, listen, tokenizer              string
 	source, snapshot, record                string
@@ -38,10 +41,15 @@ func (o *serveOptions) report(out io.Writer) error {
 		mode, path = "snapshot", o.snapshot
 	}
 	l := o.cfg.Learning
+	mcpStatus := o.endpoint.Status()
+	if o.endpoint != nil {
+		mcpStatus["listen"] = o.mcp.Listen
+		mcpStatus["path"] = o.mcp.Path
+	}
 	// Allowlist only. Never print the full config, credentials, URLs, extra_body
 	// or raw environment even for a development build.
 	return json.NewEncoder(out).Encode(map[string]any{
-		"profile": o.profile, "listen": o.listen, "database_mode": mode, "database": path,
+		"mcp": mcpStatus, "profile": o.profile, "listen": o.listen, "database_mode": mode, "database": path,
 		"read_only": o.record == "", "admin_writes_enabled": o.admin, "job_workers": o.workers,
 		"learning_enabled": o.learning(), "evolution_enabled": l.Evolve,
 		"topic_summaries_enabled": l.Summary.Run, "maintenance_enabled": l.Maintenance,
@@ -59,7 +67,7 @@ func parseServe(args []string, log io.Writer) (*serveOptions, error) {
 
   infinitum serve --config config.yaml --check
   infinitum serve --record-db trial.db --config config.yaml --profile full
-  infinitum serve --source live.db --timings
+  infinitum serve --source live.db --timings --mcp --mcp-tools search,get
 
 Flags override INFINITUM_* variables, then runtime YAML, then profile defaults.
 Set a boolean explicitly with --flag=false. See docs/GO_STARTUP.md.`)
@@ -88,6 +96,13 @@ Set a boolean explicitly with --flag=false. See docs/GO_STARTUP.md.`)
 	fs.StringVar(&l.Model, "learning-model", "", "override learning.model")
 	fs.BoolVar(&o.cfg.Embeddings.Enabled, "embeddings", false, "override embeddings.enabled")
 	fs.StringVar(&o.cfg.Embeddings.Model, "embeddings-model", "", "override embeddings.model")
+	fs.BoolVar(&o.mcp.Enabled, "mcp", false, "enable the separate read-only MCP server (INFINITUM_MCP_ENABLED)")
+	fs.StringVar(&o.mcp.Listen, "mcp-listen", "127.0.0.1:8790", "MCP IP:port")
+	fs.StringVar(&o.mcp.Path, "mcp-path", "/mcp", "Streamable HTTP endpoint")
+	fs.StringVar(&o.mcp.Tools, "mcp-tools", "search,get", "comma-separated MCP tool allowlist")
+	fs.IntVar(&o.mcp.MaxResults, "mcp-max-results", 10, "maximum search results per MCP request (1-50)")
+	fs.StringVar(&o.mcp.TokenFile, "mcp-token-file", "", "file containing a bearer token (alternative to INFINITUM_MCP_TOKEN)")
+	fs.BoolVar(&o.mcp.AllowExternal, "mcp-allow-external", false, "allow a non-loopback MCP bind with a required bearer token")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -150,6 +165,20 @@ Set a boolean explicitly with --flag=false. See docs/GO_STARTUP.md.`)
 	if err = o.validate(*clock); err != nil {
 		return nil, err
 	}
+	if o.mcp.Enabled {
+		if !o.cfg.Memory.Enabled {
+			return nil, errors.New("--mcp requires memory.enabled")
+		}
+		if set["mcp-token-file"] && o.mcp.TokenFile == "" {
+			return nil, errors.New("empty --mcp-token-file")
+		}
+		if o.mcp.Listen == o.listen && !strings.HasSuffix(o.listen, ":0") {
+			return nil, errors.New("MCP needs its own listener")
+		}
+	}
+	if o.endpoint, err = o.mcp.Resolve(); err != nil {
+		return nil, err
+	}
 	return o, nil
 }
 
@@ -167,14 +196,27 @@ func applySettings(fs *flag.FlagSet, sections config.ServeSections) error {
 		}
 		allowed[f.Name] = true
 		key := "INFINITUM_" + strings.ToUpper(strings.ReplaceAll(f.Name, "-", "_"))
+		if f.Name == "mcp" {
+			key = "INFINITUM_MCP_ENABLED"
+		}
 		if value, ok := os.LookupEnv(key); ok {
 			env[f.Name] = value
 		}
 	})
 	for key, value := range sections.Runtime {
 		name := strings.ReplaceAll(key, "_", "-")
-		if !allowed[name] || strings.Contains(key, "-") {
+		if !allowed[name] || strings.Contains(key, "-") || strings.HasPrefix(name, "mcp") {
 			return fmt.Errorf("unknown runtime setting %q", key)
+		}
+		yml[name] = value
+	}
+	for key, value := range sections.MCP {
+		name := "mcp-" + strings.ReplaceAll(key, "_", "-")
+		if key == "enabled" {
+			name = "mcp"
+		}
+		if !allowed[name] || strings.Contains(key, "-") {
+			return fmt.Errorf("unknown mcp setting %q", key)
 		}
 		yml[name] = value
 	}

@@ -110,3 +110,37 @@ func TestFullProfileAndGuards(t *testing.T) {
 		t.Fatal("ignored disabled learning")
 	}
 }
+
+func TestMCPOptions(t *testing.T) {
+	file := serverFile(t, `
+runtime:
+  snapshot: trial.db
+mcp:
+  enabled: true
+  listen: 127.0.0.1:8901
+  max_results: 5
+  path: /tools
+  tools: search
+`)
+	t.Setenv("INFINITUM_MCP_TOKEN", "do-not-print")
+	t.Setenv("INFINITUM_MCP_MAX_RESULTS", "8")
+	t.Setenv("INFINITUM_MCP_LISTEN", "127.0.0.1:8902")
+	var output bytes.Buffer
+	if err := run(t.Context(), []string{"serve", "--check", "--config", file, "--mcp-max-results", "3"}, nil, &output); err != nil {
+		t.Fatal(err)
+	}
+	data := output.String()
+	for _, want := range []string{`"max_results":3`, `"auth_required":true`, `"path":"/tools"`, `"listen":"127.0.0.1:8902"`, `"tools":["infinitum_memory_search"]`} {
+		if !strings.Contains(data, want) || strings.Contains(data, "do-not-print") {
+			t.Fatal("missing safe MCP settings", want)
+		}
+	}
+	if o, err := parseServe([]string{"--config", file, "--mcp=false"}, io.Discard); err != nil || o.endpoint != nil {
+		t.Fatal("override", err)
+	}
+	for _, arg := range []string{"--mcp-tools=archive", "--mcp-tools=", "--mcp-max-results=51", "--mcp-token-file=", "--mcp-listen=0.0.0.0:8790", "--mcp-path=/../admin"} {
+		if _, err := parseServe([]string{"--config", file, arg}, io.Discard); err == nil {
+			t.Fatal(arg)
+		}
+	}
+}
