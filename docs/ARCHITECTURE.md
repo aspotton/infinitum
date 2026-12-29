@@ -1,4 +1,4 @@
-# Infinitum v0.7.0 Architecture
+# Infinitum v0.8.0 Architecture
 
 ## Request path
 

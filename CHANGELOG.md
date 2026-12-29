@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.0] - 2026-12-29
+
 - Run Infinitum as a standalone Go binary on Linux, macOS and Windows, each on AMD64 and ARM64. Each archive includes a starter YAML and operating guides. Check the download against `SHA256SUMS.txt`.
 - Use `infinitum init` for a fresh database. Existing deployments can check a schema, take a WAL-aware backup, upgrade a private copy and review pending work with `migrate`, `snapshot` and `handoff`. Keep a single writer and preserve your original database through the rollback window.
 - The default API address is now `127.0.0.1:8789`. Select a store explicitly. Run `serve --check` to preview configuration. Flags override environment variables and YAML. Use `--profile full` for evolution, maintenance and configured topic jobs. Manual creation and archive require `--admin-writes`.
