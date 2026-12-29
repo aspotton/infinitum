@@ -111,6 +111,21 @@ func TestFullProfileAndGuards(t *testing.T) {
 	}
 }
 
+func TestFullProfileCannotUpgradeExplicitLearningChoice(t *testing.T) {
+	t.Setenv("INFINITUM_LEARN_NEW", "true")
+	for _, tc := range []struct {
+		arg       string
+		wantLearn bool
+	}{
+		{"--learn-new=false", false}, {"--learn-evolve=false", false}, {"--learn-new", true},
+	} {
+		o, err := parseServe([]string{"--record-db", "trial.db", "--profile", "full", tc.arg}, io.Discard)
+		if err != nil || o.cfg.Learning.Evolve || o.cfg.Learning.Maintenance || o.learning() != tc.wantLearn || (o.workers > 0) != tc.wantLearn {
+			t.Fatal(tc.arg, err)
+		}
+	}
+}
+
 func TestMCPOptions(t *testing.T) {
 	file := serverFile(t, `
 runtime:

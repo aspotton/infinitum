@@ -142,7 +142,9 @@ Set a boolean explicitly with --flag=false. See docs/GO_STARTUP.md.`)
 	switch o.profile {
 	case "manual":
 	case "full":
-		if !set["learn-evolve"] && !o.newOnly {
+		// The two learning flags form a group. Explicitly switching off
+		// create-only learning must never turn on the more powerful mode.
+		if !set["learn-evolve"] && !set["learn-new"] {
 			l.Evolve = true
 		}
 		if !set["job-workers"] && o.learning() {

@@ -77,6 +77,10 @@ func (o Options) Resolve() (*Endpoint, error) {
 		if configured {
 			return nil, errors.New("choose either INFINITUM_MCP_TOKEN or --mcp-token-file")
 		}
+		// Reject FIFOs and devices before opening, including during --check.
+		if stat, err := os.Stat(o.TokenFile); err != nil || !stat.Mode().IsRegular() {
+			return nil, errors.New("MCP token file must be an existing regular file")
+		}
 		file, err := os.Open(o.TokenFile)
 		if err != nil {
 			return nil, errors.New("cannot open MCP token file")

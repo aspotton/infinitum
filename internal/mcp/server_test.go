@@ -53,6 +53,10 @@ func TestResolve(t *testing.T) {
 	if _, err := opts.Resolve(); err == nil {
 		t.Fatal("missing external token")
 	}
+	opts.TokenFile = os.DevNull
+	if _, err := opts.Resolve(); err == nil {
+		t.Fatal("token from device")
+	}
 	opts.TokenFile = filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(opts.TokenFile, []byte("secret\n"), 0600); err != nil {
 		t.Fatal(err)
