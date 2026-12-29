@@ -13,10 +13,25 @@ import (
 // Only the first worker schedules and claims consolidation. Give the usual
 // interaction and summary queues a turn ahead of every continuation.
 type consolidationWorker struct {
-	q                                                                                *store.Queue
-	next                                                                             time.Time
-	sweeps, enqueued, passes, noops, clusters, merged, conflicts, skipped, continued atomic.Uint64
-	retries, failures, stale, lost                                                   atomic.Uint64
+	q                                                              *store.Queue
+	next                                                           time.Time
+	lastSweep                                                      atomic.Pointer[sweepStatus]
+	passes, noops, clusters, merged, conflicts, skipped, continued atomic.Uint64
+	retries, failures, stale, lost                                 atomic.Uint64
+}
+
+// Only the primary worker publishes. Keep these counters and their last
+// committed selection together so status never pairs a new count with stale data.
+type sweepStatus struct {
+	sweeps, enqueued uint64
+	eligibility      *store.ConsolidationEligibility
+}
+
+func (c *consolidationWorker) sweep() sweepStatus {
+	if last := c.lastSweep.Load(); last != nil {
+		return *last
+	}
+	return sweepStatus{}
 }
 
 func (c *consolidationWorker) status(ctx context.Context) (map[string]any, error) {
@@ -24,8 +39,10 @@ func (c *consolidationWorker) status(ctx context.Context) (map[string]any, error
 	if err != nil {
 		return nil, err
 	}
+	last := c.sweep()
 	return map[string]any{
-		"queue": queue, "sweeps": c.sweeps.Load(), "enqueued": c.enqueued.Load(), "passes": c.passes.Load(),
+		"queue": queue, "sweeps": last.sweeps, "enqueued": last.enqueued,
+		"eligibility": last.eligibility, "passes": c.passes.Load(),
 		"no_ops": c.noops.Load(), "clusters": c.clusters.Load(), "merged": c.merged.Load(), "conflicts": c.conflicts.Load(),
 		"skipped": c.skipped.Load(), "continuations": c.continued.Load(), "stale": c.stale.Load(),
 		"retries": c.retries.Load(), "failures": c.failures.Load(), "lost_claims": c.lost.Load(),
@@ -40,17 +57,20 @@ func (p *Pool) pollConsolidation(polls, work context.Context, lease time.Duratio
 	now := p.now()
 	if !now.Before(c.next) {
 		c.next = now.Add(time.Minute)
-		queued, err := c.q.ScheduleConsolidation(polls, now)
+		report, err := c.q.ScheduleConsolidation(polls, now)
 		if err != nil {
 			if polls.Err() == nil {
 				p.storeErrors.Add(1)
 			}
 			return false
 		}
-		c.sweeps.Add(1)
-		if queued {
-			c.enqueued.Add(1)
+		next := c.sweep()
+		next.sweeps++
+		if report.Eligible > 0 {
+			next.enqueued++
 		}
+		next.eligibility = &report
+		c.lastSweep.Store(&next)
 	}
 	b, err := c.q.ClaimConsolidation(polls, p.now(), lease, p.ready)
 	if err != nil {

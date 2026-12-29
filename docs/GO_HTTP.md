@@ -6,7 +6,7 @@ Keep Python running on its existing database. Point one test client at `http://1
 | --- | --- | --- |
 | `--source FILE` | Creates a temporary backup of a live source | Read-only |
 | `--snapshot FILE` | Opens an existing standalone backup | Read-only |
-| `--record-db FILE` | Opens an existing, dedicated writable copy | Appends requests, events and injection links to the copy |
+| `--record-db FILE` | Opens a [newly initialized store](#start-empty) or a dedicated writable copy | Appends requests, events and injection links |
 
 ## Start the trial
 
@@ -25,6 +25,26 @@ Use the **host paths** to your SQLite file and YAML. Export any variables the YA
 - Keep the default `--listen 127.0.0.1:8789` on a trusted host. This trial has no client authentication or TLS. A container's loopback address belongs to the container. Start with a client running on the host. Requests can send queries to the embedding provider and retrieved memory to the upstream model. Use only approved endpoints.
 
 For scripted comparisons only, `--now 2026-12-24T18:00:00Z` freezes retrieval time and locally generated timestamps. Add `--test-ids` to assign deterministic request IDs. The first scripted chat gets `req_0001_00001`. Searches and model listings use a separate counter. Leave both options off for normal trials.
+
+## Start empty
+
+To start a **new empty** Go trial without installing Python, use a new path in a private directory. For existing history, skip this section and use [a copy](#record-chat-history). If you already have a trial, reuse its `--record-db` path directly.
+
+```sh
+trial="$HOME/infinitum-go-trial"
+install -d -m 700 "$trial"
+./build/infinitum init --out "$trial/empty.db"
+./build/infinitum inspect --snapshot "$trial/empty.db"
+```
+
+Expect zero counts, an empty jobs object and `fts5: true`. Initialization fails if the destination or any SQLite sidecar already exists. Choose another path or confirm which existing store you intend to resume. Keep all sidecars intact. Never replace a missing historical database with an empty one to silence a path error.
+
+Start the trial after a successful initialization. Use the same command for restarts. This example enables recording only. The opt-in learning flags also work with this store.
+
+```sh
+./build/infinitum serve --record-db "$HOME/infinitum-go-trial/empty.db" \
+  --config "$HOME/infinitum.yaml" --timings
+```
 
 ## Record chat history
 
@@ -287,7 +307,7 @@ trial="$HOME/infinitum-go-consolidation"
 
 ### Check consolidation
 
-1. Run `curl -fsS http://127.0.0.1:8789/status | python3 -m json.tool`. Confirm `consolidation_enabled`. Allow the idle grace, then check [jobs.consolidation](API.md#go-consolidation-diagnostics). The first worker schedules at most one eligible topic per minute. A recent Python checkpoint, a copied pending job or too few changes can leave `enqueued` at zero. A pass can complete with zero merges.
+1. Run `curl -fsS http://127.0.0.1:8789/status | python3 -m json.tool`. Confirm `consolidation_enabled`. Allow the idle grace, then check [jobs.consolidation](API.md#go-consolidation-diagnostics). The first worker schedules at most one eligible topic per minute. A recent Python checkpoint, a copied pending job or too few changes can leave `enqueued` at zero. A pass can complete with zero merges. See [how to explain an idle sweep](#explain-an-idle-sweep).
 2. Use a fresh client session to check a changed topic. After stopping Go, inspect the copy locally. The following query shows the pass counts and conflicts without printing memory text.
 
 ```sh
@@ -300,6 +320,24 @@ sqlite3 -readonly "$HOME/infinitum-go-consolidation/trial.db" \
 
 3. Review a few survivor and predecessor pairs before trusting the model. The predecessor keeps its ID, sources and observations. Inspect `superseded_by` on the old row and `last_reinforcement` in the survivor metadata. Conflicts retain the original active rows.
 4. Restart with the same flags to resume eligible Go jobs. Omit `--consolidate` to pause. A pause keeps completed merges. For rollback, return the client to the Python service on its original database. Never point both writers at the trial file.
+
+### Explain an idle sweep
+
+While the server is running with `--consolidate`, query it from a second terminal. The recorder holds an exclusive SQLite lock even between writes. Direct queries can fail with `SQLITE_BUSY`. Use the HTTP view while running and stop Go cleanly before any offline inspection. Never bypass the lock using an immutable view of a live database.
+
+```sh
+curl -fsS http://127.0.0.1:8789/status | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+if not s.get("consolidation_enabled"):
+    sys.exit("Consolidation is disabled")
+print(json.dumps(s["jobs"]["consolidation"], indent=2))'
+```
+
+- `eligibility: null` means the worker has yet to finish a sweep. Allow the idle grace and check `jobs.store_errors` in the full status if the timestamp stops advancing.
+- When `eligible_now` is zero, use the [six reason counts](API.md#eligibility-snapshot). Compare `singleton_topics` with `topics` for the overall distribution. Check `eligible_at_min_changed` before editing the configuration. These projections leave the running settings unchanged.
+- If every topic outside the interval has at most six changed memories and `min_changed` is eight, no new topic can be scheduled. A smaller threshold could add work. It cannot combine topics, guarantee a merge or make a singleton eligible. The [roadmap](ROADMAP.md#topic-fragmentation-and-consolidation) gives the test procedure.
+- A positive `eligible_now` can coexist with an empty queue. The snapshot describes selection before enqueue, while a worker may have already finished. Check `as_of`, `passes` and `failures`.
 
 ## Check the connection
 

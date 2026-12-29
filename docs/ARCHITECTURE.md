@@ -22,7 +22,7 @@ flowchart TD
 
 ### Go recording trial
 
-The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database. The foreground path records `requests`, `events` and `request_memories`. The recorder holds an exclusive SQLite connection for the trial. Each transaction ends before the next network call.
+The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database prepared by [`init`](GO_PORT.md#fresh-databases) or `snapshot`. It never creates a store during server startup. The foreground path records `requests`, `events` and `request_memories`. The recorder holds an exclusive SQLite connection for the trial. Each transaction ends before the next network call.
 
 1. Validate and compile the request. Keep the caller's original messages separate from the injected prompt. A generated session ID supplies provenance only.
 2. Commit the request, `request.received`, `message.user` and all selected links together. Each link retains the one-based rank, retrieval score and rendered token cost. Session cache hits reuse the same selection. Memory-off requests retain the transcript without links.
@@ -283,7 +283,9 @@ Archival and vector changes advance the corpus version, invalidating cached sess
 
 #### Go consolidation worker
 
-The [first evolution worker](GO_PORT.md#topic-consolidation) selects one eligible topic at a time. Each proposal covers a bounded page. The worker releases SQLite before clustering and calling the model. The commit rechecks the page and ownership. Continuations use a new claim and share the worker with ordinary learning and summary tasks.
+The [first evolution worker](GO_PORT.md#topic-consolidation) classifies nonempty active topics and selects at most one per sweep, ranking by changed count and then name. One SQLite statement produces both the selected name and the aggregate [eligibility snapshot](API.md#eligibility-snapshot). The worker publishes only the counts, settings and timestamp together with the sweep counters after the transaction commits. Status reads leave the snapshot unchanged and issue no additional eligibility query.
+
+The worker claims enrolled jobs independently of new scheduling. Each proposal covers a bounded page. The worker releases SQLite before clustering and calling the model. The commit rechecks the page and ownership. Continuations use a new claim and share the worker with ordinary learning and summary tasks.
 
 ```mermaid
 flowchart TD

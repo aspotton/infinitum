@@ -147,6 +147,53 @@ def inspect(path):
             fts=db.execute("SELECT memory_id,content FROM memories_fts ORDER BY 1").fetchall())
 
 
+async def projected_jobs(path, reference):
+    # Each Python run owns a fresh copy so an earlier floor cannot block later ones.
+    expected = {}
+    for floor in (2, 4, 6, 8):
+        replica = reference / f"floor-{floor}.db"
+        L.copy(path, replica)
+        db = Database(str(replica))
+        await db.connect()
+        try:
+            expected[str(floor)] = await db.ensure_consolidation_jobs(
+                interval_seconds=604800, batch_cap=2000, model=MODEL, min_changed=floor)
+        finally:
+            await db.close()
+    return expected
+
+
+def eligibility(binary, tmp):
+    # Reproduce the aggregate counts of the trial with invented topic sizes.
+    # The distribution among the 210 multi-memory topics is unknown.
+    db = asyncio.run(seed(tmp / "fragments.db", []))
+    stamp = L.CLOCK.isoformat()
+    sizes = [1] * 1331 + [2] * 9 + [3] * 200 + [6]
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at) VALUES(?,'fact',?,?,?,?)",
+            ((f"item-{i}-{j}", f"hidden-topic-{i}", "hidden-fact", stamp, stamp)
+             for i, size in enumerate(sizes) for j in range(size)))
+    expected = asyncio.run(projected_jobs(db, tmp))
+    require(expected == {"2": 210, "4": 1, "6": 1, "8": 0}, str(expected))
+    script = Script()
+    with serve(binary, tmp, db, script, consolidation_min_changed_memories=8) as (port, _):
+        stats = L.wait_for("eligibility sweep", lambda: state(port), lambda s: s["sweeps"] > 0)
+        report = stats["eligibility"]
+        require(report["as_of"] and report["active_memories"] == 1955 and report["topics"] == 1541
+                and report["singleton_topics"] == report["one_active_memory"] == 1331
+                and report["below_min_changed"] == 210 and report["min_changed"] == 8
+                and report["interval_seconds"] == 604800 and report["eligible_now"] == 0
+                and report["max_changed_outside_interval_with_multiple_memories"] == 6
+                and report["eligible_at_min_changed"] == expected, str(stats))
+        require("hidden-" not in json.dumps(L.status(port)), "topic or content leaked into status")
+        require(state(port)["eligibility"] == report and not stats["enqueued"], "unexpected selection")
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        require(not script.prompts and not conn.execute("SELECT 1 FROM jobs").fetchone(),
+                "threshold projections triggered work")
+    print("PASS 1,955 synthetic memories, 1,541 topics, no eligible jobs at eight, projections agree with Python")
+
+
 def compare(binary, tmp):
     db = asyncio.run(seed(tmp / "go.db"))
     ref = tmp / "ref.db"
@@ -156,6 +203,8 @@ def compare(binary, tmp):
     with serve(binary, tmp, db, script, full=True) as (port, _):
         stats = passed(port)
         require(stats["merged"] == stats["conflicts"] == 1 and stats["clusters"] == 2, str(stats))
+        require(stats["eligibility"]["eligible_now"] == 1 and stats["eligibility"]["active_memories"] == 4,
+                "expected the pre-enqueue snapshot to survive completion")
         require(script.prompts == [messages], "proposal prompt differs from Python")
         status = L.status(port)
         require(status["consolidation_enabled"] and status["active_memories"] == 3 and
@@ -167,6 +216,8 @@ def compare(binary, tmp):
         require(expected[key] == actual[key], f"{key} differs: {expected[key]} vs {actual[key]}")
     with serve(binary, tmp, db, script) as (port, _):
         stats = L.wait_for("restart sweep", lambda: state(port), lambda x: x["sweeps"] == 1)
+        require(stats["eligibility"]["interval"] == 1 and stats["eligibility"]["active_memories"] == 3,
+                "restart did not observe the fresh checkpoint")
         require(not stats["enqueued"] and not stats["queue"]["pending"] and len(script.prompts) == 1, str(stats))
     require(inspect(db) == actual, "restart duplicated evidence")
     print("PASS Python prompt, survivor, predecessor, event audits, evidence fingerprints, FTS and checkpoint")
@@ -259,7 +310,7 @@ def main():
     args = parser.parse_args()
     verify()
     with TemporaryDirectory(prefix="infinitum-consolidation-") as directory:
-        for check in (compare, rotate, semantic, recover, overlap):
+        for check in (eligibility, compare, rotate, semantic, recover, overlap):
             check(args.binary.resolve(), Path(directory))
 
 

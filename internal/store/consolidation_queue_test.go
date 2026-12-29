@@ -46,8 +46,8 @@ func takePage(t *testing.T, q *Queue, at time.Time) *ConsolidationBatch {
 }
 func schedulePage(t *testing.T, q *Queue, want bool) {
 	t.Helper()
-	if ok, err := q.ScheduleConsolidation(t.Context(), evoClock); err != nil || ok != want {
-		t.Fatal(ok, err)
+	if report, err := q.ScheduleConsolidation(t.Context(), evoClock); err != nil || (report.Eligible > 0) != want {
+		t.Fatal(report, err)
 	}
 }
 

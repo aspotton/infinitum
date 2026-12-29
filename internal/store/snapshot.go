@@ -1,9 +1,6 @@
-// Package store reads Infinitum SQLite databases and optionally appends interactions. It never boots a
-// service or runs migrations. The recording path never touches memories, claims
-// Python jobs or rebuilds FTS. The --learn-new learning phase deliberately
-// narrows those non-goals: it creates memory rows (with their sources, one
-// observation and FTS maintenance) and consumes only Go-enrolled learn
-// interaction jobs, without ever writing schema. See internal/store/learn.go.
+// Package store reads Infinitum snapshots and provides opt-in recording and
+// learning on a dedicated database. Only Initialize creates an empty schema.
+// Opening a store never migrates it or claims existing Python jobs.
 package store
 
 import (
@@ -145,24 +142,12 @@ func Backup(ctx context.Context, source, dest string) error {
 	if err != nil {
 		return err
 	}
-	target, err := filepath.Abs(dest)
-	if err != nil {
-		return err
-	}
-	if err = noSidecars(target); err != nil {
-		return err
-	}
-	if _, err = os.Lstat(target); err == nil {
-		return os.ErrExist
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	dir, err := os.MkdirTemp(filepath.Dir(target), ".infinitum-backup-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	tmp := filepath.Join(dir, "snapshot.db")
+	return publishNew(ctx, dest, func(tmp string) error {
+		return copyDatabase(ctx, abs, tmp)
+	})
+}
+
+func copyDatabase(ctx context.Context, abs, tmp string) error {
 	db, err := sql.Open("sqlite", uri(abs, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"))
 	if err != nil {
 		return err
@@ -196,7 +181,34 @@ func Backup(ctx context.Context, source, dest string) error {
 		}
 		return nil
 	})
+	return err
+}
+
+// Build and verify privately on the destination filesystem. Never open the
+// destination for writing, even when initialising a fresh store.
+func publishNew(ctx context.Context, dest string, build func(string) error) error {
+	if dest == "" {
+		return errors.New("a new output filename is required")
+	}
+	target, err := filepath.Abs(dest)
 	if err != nil {
+		return err
+	}
+	if err = noSidecars(target); err != nil {
+		return err
+	}
+	if _, err = os.Lstat(target); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(target), ".infinitum-db-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	tmp := filepath.Join(dir, "snapshot.db")
+	if err := build(tmp); err != nil {
 		return err
 	}
 	if err = os.Chmod(tmp, 0600); err != nil {
@@ -207,6 +219,12 @@ func Backup(ctx context.Context, source, dest string) error {
 		return err
 	}
 	if err = s.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := noSidecars(target); err != nil {
 		return err
 	}
 	// Same filesystem. Link fails atomically if a concurrent backup won.

@@ -19,9 +19,75 @@ The Go migration has a separate sequence from the product phases below. The [Pyt
 | 7 | Implemented, opt-in | [Incremental summaries](GO_PORT.md#incremental-topic-summaries). Compare bounded prompts, fallback, recovery and concurrent corrections. Confirm refresh behavior with a local model on a private copy before cutover. |
 | 8 | Implemented, opt-in | [Memory lifecycle and maintenance](GO_PORT.md#memory-lifecycle-and-maintenance). Track access, retire weak episodes, backfill vectors, compress legacy events and purge aged Go jobs. Check [trial counters and restart behavior](GO_HTTP.md#run-maintenance) on a private copy before cutover. |
 | 9 | Implemented, opt-in | [Topic consolidation](GO_PORT.md#topic-consolidation). Compare proposals, conflict events, evidence, continuation and recovery with Python. Review real model decisions on a [dedicated copy](GO_HTTP.md#consolidate-topics) before cutover. |
-| 10 | Next | **Production transition.** Finish schema initialization and migration, API and administrative coverage, backlog handoff, real-client validation, backup and rollback drills, binary releases and Docker packaging. Retain Python through the rollback window. |
+| 9a | Implemented | [Live consolidation eligibility](API.md#go-consolidation-diagnostics) and read-only threshold projections. Reproduce the [fragmentation investigation](#topic-fragmentation-and-consolidation) without a live model. |
+| 10a | Implemented | [Fresh Go databases](GO_PORT.md#fresh-databases). Verify schema parity, refusal to overwrite, and an evidence round trip through Python. |
+| 10b | Next | **Existing database migration.** Preflight a standalone copy, reject unknown layouts, apply additive migrations and backfills on a new destination, and compare evidence, IDs, FTS, temporal fields, job ownership and audit rows before and after. Test interruption, rerun and Python rollback on legacy fixtures. |
+| 10c | Planned | **Production transition.** Complete API and administrative coverage, explicit backlog handoff, real-client validation, backup and rollback drills, binary releases and Docker packaging. Retain Python through the rollback window. |
 
 Use [the trial guide](GO_HTTP.md) for local validation and [the cutover checklist](GO_PORT.md#before-switching-the-live-writer) before changing the live writer.
+
+## Topic fragmentation and consolidation
+
+**Why this matters.** A healthy scheduler can do no work indefinitely if related facts keep landing under different names. A low merge count can also be correct if each topic really is distinct. Determine which explanation fits before broadening eligibility. This investigation follows the existing [N1 work](#n1--topic-discipline-canonicalization-at-apply-time-boilerplate-suppression-quality-root-cause) and the [topic-level scheduler](#15-periodic-deep-consolidation-scheduler).
+
+### Evidence and limits
+
+On 2026-12-28 a dedicated copy reported 1,955 active memories with 1,955 active 1,024-dimensional vectors. Two successful sweeps enqueued nothing. A stopped-copy check of `memories.topic` found the following.
+
+| Observation | Result |
+| --- | ---: |
+| Distinct nonempty topics among active memories | 1,541 |
+| Singletons | 1,331 (86.4% of topics) |
+| Multiple active memories, too few changes | 210 |
+| Excluded by the seven-day interval | 0 |
+| Already queued in Go or blocked by an unenrolled job after other checks | 0 |
+| Most changes in any multi-memory topic outside the interval | 6 |
+| Required changes per topic | 8 |
+| Eligible topics | 0 |
+
+The change threshold alone excludes all 210 multi-memory topics. Waiting seven days cannot fix that without more changes. At least one topic clears the numeric requirement at four. An existing job can still block it, because the earlier check counted below-threshold topics before testing for pending work. Use the projections to see how many actually qualify. Lowering the threshold cannot help singletons. Distinct active topic names and rows in `topics` measure different things. The latter contains summaries.
+
+The December 8 Python baseline was already 86% singletons. This snapshot cannot establish a Go regression, over-fragmentation, or that two similar names represent the same fact. Separately, one live model test with four synthetic memories in **one** topic merged a duplicate pair, kept both contradictory ports active and preserved source links and audits. That tested the proposal and commit path. It says nothing about whether real duplicates ever meet in the same topic.
+
+### T1. Explain the scheduler on a live trial — implemented
+
+1. Follow [the trial setup](GO_HTTP.md#consolidate-topics) using a dedicated writable copy. After the idle grace, read [eligibility](GO_HTTP.md#explain-an-idle-sweep) twice. A null report means no successful sweep yet. Check `as_of`, `sweeps` and `jobs.store_errors` before interpreting zeros. The exclusive writer blocks external SQLite readers. Stop it before inspecting the file or taking another snapshot.
+2. Confirm the six first-match counts sum to `topics`. Compare `eligible_now` to the matching threshold projection if listed. A projection estimates schedulable topics. Cluster count, model calls and merges require separate observations. To try another floor, use separate copies of the **same** starting backup and YAML, changing only `learning.consolidation_min_changed_memories`. Keep the interval fixed. Stop the trial between runs. Reusing a modified copy confounds the comparison with earlier checkpoints and merges.
+3. Reproduce without private data from the repository root. The [synthetic fixture](../parity/consolidation.py) uses 1,331 singletons, nine pairs, 200 triples and one group of six. These synthetic sizes match the observed totals. The actual size distribution was unavailable. Python and Go should agree on 210, 1, 1 and 0 eligible topics at floors 2, 4, 6 and 8. At eight there must be no job, model call or exposed topic name.
+
+```sh
+make go-build
+.venv/bin/python3 -m parity.consolidation --binary build/infinitum
+go test ./internal/store ./internal/jobs -run 'Consolidation|Eligibility'
+go test ./internal/store -run '^$' -bench '^BenchmarkConsolidationSweep$' -benchmem
+```
+
+The benchmark uses 50,000 active rows, 25,000 topics and 3,000 outstanding jobs. It should project 22,000 available topics at two and zero at eight. Compare timing on the same host when changing the query. Keep classification off the request path.
+
+### T2. Measure missed reuse — next quality investigation
+
+- Start with an offline, read-only report on a standalone private backup. Compare both runtimes from the same starting state and scripted proposals. Group active rows by the exact nonempty name, then by type within each name. Separate old rows from newly learned ones and episodic memories from durable facts. Measure singleton share, distribution of sizes and changes, summary coverage and repeated facts split across names. Report aggregate counts by default. Keep any review of names, evidence and content local.
+- Trace the extraction prompt and the **actual** apply-time decision. [Go](../internal/learn/learn.go) and [Python](../src/infinitum/learning.py) offer up to `memory.topic_canonicalization_prompt_topics` additional existing topics (default 40). The prompt can omit rare topics even though deterministic matching sees the full active list. Check [Go candidate parsing](../internal/learn/parse.go), `canonicalTopic`, [TopicSlugSimilarity](../internal/recall/text.go), Python `MemoryLearner._canonical_topic` and the [one-time Python backfill](../src/infinitum/runtime.py). Check its completion marker without resetting it. Determine whether the desired name was shown, returned, remapped or missed.
+- Extend the [topic-discipline scenario](../benchmarks/scenarios/topic-discipline.yaml) in a separate evaluation fixture while the reference is pinned. Replay paraphrases across sessions, a rare name omitted from a list of 40, unrelated one-off facts, similar project names, date/version siblings, an undated bridge, and contradictory settings. Label expected reuse, distinct subjects, duplicate facts, conflicts and uncertain pairs separately. Measure candidate recall, false joins, retrieval precision and recall, and prompt cost against the current policy. A smaller topic count alone is insufficient.
+- Deliver a reproducible command, synthetic fixtures and before/after counts. Report the number of reviewed pairs and unresolved cases. If the sample contains mostly distinct facts, retain the existing grouping and document that conclusion.
+
+### T3. Improve name reuse only where T2 demonstrates misses — proposed
+
+Try a bounded, relevance-ranked set of existing names within the current prompt budget before changing `memory.topic_canonical_floor` (default 0.85). Compare against today's frequency ordering. For spelling variants, evaluate deterministic aliases with a preview of collisions. Preserve the representative order (active count descending, earliest creation, then lexical order), numeric veto, exact memory type on reinforcement and explicit correction behavior. A shared name does not authorize a fact merge.
+
+Keep bulk renames separate from ingestion. For any repair, preview the mapping, compare with Python `Database.rename_topics`, and test FTS, dirty summaries, checkpoints, queued work and cache invalidation. Preserve IDs, raw events, source links and observation fingerprints. A second run should produce no changes. Reject any regression on protected distinct pairs or contradiction retention.
+
+```sh
+go test ./internal/recall ./internal/learn -run 'Topic|Canonical'
+.venv/bin/python3 -m pytest -q tests/test_topic_slug_similarity.py tests/test_topic_canonicalization.py tests/test_topic_backfill.py tests/test_topic_rename.py
+.venv/bin/python3 -m parity.corpus --both-tokenizers
+```
+
+### T4. Evaluate cross-topic consolidation — deferred
+
+Start with an offline candidate report only if T2 shows meaningful duplicates across stable, distinct names. Compare bounded same-type lexical neighbors with nearest stored vectors from the same model and dimension. Include missing vectors, similar facts in different projects, opposing port numbers and transitive chains as negative controls. Apply any future hard scope filter before ranking. Today project and user context are soft signals.
+
+Review candidate precision and missed duplicates against T2. Require zero destructive merges on the negative controls. Keep unrelated, contradictory or ambiguous facts active. Any future write path needs separate opt-in, an explicit surviving topic, deterministic checks on both topics after model calls, atomic evidence and audit updates, invalidation for both summaries and retrieval caches, and restart, stale-claim and rollback tests. See [the current guarded commit](../internal/store/consolidation_commit.go). This branch makes no cross-topic writes.
 
 ## Progress at a glance
 
@@ -80,9 +146,9 @@ Each package is independently plannable: a planning agent should be able to turn
 
 ### N1 — Topic discipline: canonicalization at apply time, boilerplate suppression (quality root cause)
 
-**Status.** Landed on `feat/topic-canonicalization` (open PR, pre-release): apply-time canonicalization at `memory.topic_canonical_floor`, a bounded existing-topics list in the extraction prompt, similarity-gated implicit supersede/refine routes, and a one-time idempotent startup backfill; the `topic-discipline` corpus scenario is the standing regression gate. Boilerplate suppression is now deterministic as well: the store-quality-loop release added the episodic duplicate-skip guard in `_apply` (a near-verbatim episodic candidate against a still-fresh active episodic is never created) plus periodic retirement of stale unreinforced episodic rows, and the extraction-prompt rule was broadened to name session-start boilerplate and housekeeping notices explicitly.
+**Status.** Python implements apply-time canonicalization at `memory.topic_canonical_floor`, a bounded existing-topics list in the extraction prompt, similarity checks for implicit supersede and refine routes, and a one-time idempotent startup backfill. The `topic-discipline` corpus scenario is the standing regression gate. The learner skips near-verbatim duplicates of fresh active episodes and periodically retires stale unreinforced episodes. The prompt also discourages session-start boilerplate and housekeeping notices. See [the follow-up investigation](#topic-fragmentation-and-consolidation) for the Go comparison.
 
-**Problem.** Topic strings are free-form LLM output — the extraction prompt asks for a `"short-stable-topic"` and nothing validates it against the existing topic namespace. The live store shows the result: 1,760 distinct topics for 2,121 active memories, including per-run slugs such as `...-execution-start-2026-09-24` where session-start boilerplate was learned as durable episodic memory with a date in the topic, so every session mints a fresh topic and a fresh memory. Consequences compound: topic summaries never trigger for one-memory topics (85% of the store has no summary); consolidation cannot find duplicates because they were filed under different topics (cross-topic passes are deferred); the topic relevance tier of the scorer is nearly inert; the store grows with session count rather than with new information.
+**Original problem.** Topic strings were free-form LLM output. The extraction prompt requested a `"short-stable-topic"` without validating the name against existing topics. A historical sample had 1,760 distinct topics for 2,121 active memories. Repeated session-start notices with names like `...-execution-start-2026-09-24` could create a new name per run. Singletons missed the summary threshold, topic scoring had little to match against, and duplicates separated by topic could escape consolidation. The sample suggested several possible improvements.
 
 **Design guidance.**
 
@@ -409,7 +475,7 @@ Retrieval ranking can later use bounded evidence features such as `log1p(indepen
 
 ### 1.5 Periodic deep consolidation scheduler
 
-**Status: implemented at topic-level depth — cross-topic/corpus passes deferred. The design prose below is preserved as the historical plan of record.**
+**Topic-level consolidation is implemented.** See [the cross-topic evaluation plan](#t4-evaluate-cross-topic-consolidation--deferred) for the next evidence requirements. The historical design follows.
 
 V0.1.2+ already handles the **incremental** layer, so the next scheduler should be explicitly slower and deeper rather than another per-turn summarizer. It should operate on dirty/high-churn topics first, then optionally across topic boundaries.
 
