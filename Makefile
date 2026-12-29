@@ -20,6 +20,7 @@ go-test:
 
 go-parity: go-build
 	$(PYTHON) -m parity.reference
+	$(PYTHON) -m parity.initialize --binary build/infinitum
 	$(PYTHON) -m parity.corpus --both-tokenizers
 	$(PYTHON) -m parity.edges --both-tokenizers
 	$(PYTHON) -m parity.http_contract --binary build/infinitum
