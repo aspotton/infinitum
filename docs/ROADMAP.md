@@ -2,7 +2,25 @@
 
 This roadmap describes the intended evolution from the current global-memory runtime into the larger AI Runtime & Context Platform design. The goal is to preserve the event-sourced memory core while adding identity, hierarchical scopes, organization directives, document provenance, deep retrieval, distributed storage, and enterprise governance.
 
-The phases are ordered so each one can be built and validated independently.
+## Go optimization backlog
+
+Use this table to pick and track the next optimization. Each ID links to a [work brief](OPTIMIZATIONS.md) with observations, relevant Go code, tests and a decision to make. The first deliverable for each item is evidence. No change to production defaults is implied. [Milestone 11](#go-runtime-milestones) tracks operator validation separately.
+
+| ID and work brief | State | First deliverable | PR or findings |
+| --- | --- | --- | --- |
+| [OPT-1 Repeated private searches](OPTIMIZATIONS.md#opt-1-repeated-private-searches) | Ready | Separate duplicate searches from useful follow-ups and count upstream rounds. | — |
+| [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Ready | Identify missed reuse in the prompt and at apply time using T2. | — |
+| [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | Ready | Check whether the three incorrect reinforcement proposals reach a database commit. | [Decision probe](OPTIMIZATIONS.md#reproduced-learner-decisions) |
+| [OPT-4 Retrieval candidates](OPTIMIZATIONS.md#opt-4-retrieval-candidates) | Ready | Explain each fallback and compare ordered hits with an exhaustive search. | — |
+| [OPT-5 Large stores](OPTIMIZATIONS.md#opt-5-large-stores) | Ready | Isolate the text cache budget from the full-scan row limit. | — |
+| [OPT-6 Cross-topic duplicates](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) | Waiting | Only if OPT-2 finds missed duplicates and OPT-3 supplies conflict tests, evaluate pairs offline. | — |
+| [OPT-7 Retrieval outcomes](OPTIMIZATIONS.md#opt-7-retrieval-outcomes) | Ready | Measure correction and drill-down signals offline before considering ranking changes. | — |
+
+**Start with OPT-3.** The learner proposed reinforcement for opposite facts in isolation. Verify the end-to-end impact first. OPT-1 addresses chat latency and OPT-2 covers topic quality. The other ready investigations can proceed independently. Use the same search fixtures for OPT-4 and OPT-5.
+
+1. Pick one ID. Change its state to **In progress** and put the branch or PR in the last column. Keep status here so the briefs and older design notes cannot drift out of sync.
+2. Record the command, baseline, result, controls and decision in the PR or a linked repository note. Remove private data. Link the evidence in the row.
+3. Mark **Done** when the decision is documented and any agreed change is verified. A measured decision to leave behavior alone can close an item. If more work remains, name the next experiment or mark **Waiting** with its dependency.
 
 ---
 
@@ -62,6 +80,8 @@ To repeat on a new release, [rehearse an upgrade](GO_CUTOVER.md#rehearse-on-a-st
 | `POST /memory`, `DELETE /memory/{id}` | Explicit `--admin-writes` on recorders | Check null-session evidence, embedding failure, FTS, soft archive, [transaction rollback](../internal/store/admin_test.go) and [late summaries](../internal/store/summary_test.go). |
 
 ## Topic fragmentation and consolidation
+
+[OPT-2](OPTIMIZATIONS.md#opt-2-topic-reuse) tracks T2 and any justified T3 experiment. [OPT-6](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) covers the read-only part of T4.
 
 **Why this matters.** A healthy scheduler can do no work indefinitely if related facts keep landing under different names. A low merge count can also be correct if each topic really is distinct. Determine which explanation fits before broadening eligibility. This investigation follows the existing [N1 work](#n1--topic-discipline-canonicalization-at-apply-time-boilerplate-suppression-quality-root-cause) and the [topic-level scheduler](#15-periodic-deep-consolidation-scheduler).
 
@@ -130,7 +150,7 @@ Review candidate precision and missed duplicates against T2. Require zero destru
 
 This historical feature checklist records the original product phases. See the [Go milestones](#go-runtime-milestones) for current release status. A checked box means the item is shipped; unchecked headings with checked sub-items are partially complete. Details and caveats live in each section below.
 
-The recommended execution order for product work is the evidence-ranked **Immediate next work** section below (N1–N7), which supersedes any implicit ordering in the phase list.
+For current optimization work, use the [Go backlog](#go-optimization-backlog). The [earlier work packages](#historical-work-order-after-v060) explain the measurements and decisions behind this checklist.
 
 - [x] **Phase 0 — Global intelligent memory** — shipped by v0.3
   - [x] Event-sourced global memory, hybrid retrieval, bounded context compilation, async learning
@@ -163,7 +183,7 @@ The recommended execution order for product work is the evidence-ranked **Immedi
 
 ---
 
-## Immediate next work (post-v0.6.0) — evidence-ranked
+## Historical work order after v0.6.0
 
 Work packages N1–N7, ordered by evidence collected 2026-10-09 from the maintainer's daily-driver instance (v0.6.0, one user, three CWD-derived projects, ~480 interactions in a five-hour working window, 42 days of history), refreshed with live-store measurements on 2026-10-17 (v0.6.2, six CWD-derived projects) and 2026-12-08. Rows carry their own measurement date; older rows stay as dated history, not current values.
 
@@ -179,7 +199,7 @@ Work packages N1–N7, ordered by evidence collected 2026-10-09 from the maintai
 | Consolidation output | 8 memories merged across 5,086 `consolidation.pass` events (changed dist: 2,937 zero-churn, 1,886 one-churn); fixed by the store-quality-loop release — the churn floor now gates the enqueue itself and the checkpoint advances only on executed passes (2026-10-17) |
 | Scale headroom | the N2 candidate fast path is live and working (retrieval latency 0.37–1.07s at ~2.4k actives) (2026-10-17) |
 
-Each package is independently plannable: a planning agent should be able to turn any one of N1–N7 into a decision-complete plan without re-deriving the problem. Recommended sequence: **N1 → N2 → N3 (ops decision) → N4 → N5 → N6**, with N7 planned deliberately afterwards.
+N1–N7 describe the original Python work order. Keep the [comparison suite](GO_PORT.md#build-and-test) pinned. For the Go follow-ups to N1, N2 and N5, see [OPT-2, OPT-4, OPT-5 and OPT-7](#go-optimization-backlog).
 
 ### N1 — Topic discipline: canonicalization at apply time, boilerplate suppression (quality root cause)
 
@@ -204,7 +224,7 @@ Each package is independently plannable: a planning agent should be able to turn
 
 **Status.** Implemented in `feat/n2-fts-first-candidates`. Above `memory.full_scan_threshold` (default 500), retrieval combines FTS5, semantic matches, high-authority memories and two phrase-length filters. A saturated candidate set triggers a full scan. Python and Go score up to 50,000 active memories in that scan. Debug searches report truncation only when rows remain beyond the window.
 
-Every SQL query that builds the candidate set accepts the N7 eligibility predicate through `extra_predicate_sql`. ANN indexes and scoped eligibility remain open. See [retrieval behavior](ARCHITECTURE.md#relevance-eligibility) for the conditions that trigger a fallback.
+The Python candidate builder accepts the N7 eligibility predicate through `extra_predicate_sql`. For the Go implementation, follow [OPT-4](OPTIMIZATIONS.md#opt-4-retrieval-candidates) and [OPT-5](OPTIMIZATIONS.md#opt-5-large-stores). ANN indexes and scoped eligibility remain open. See [retrieval behavior](ARCHITECTURE.md#relevance-eligibility) for the conditions that trigger a fallback.
 
 **Original problem.** Earlier versions scored every active memory on each request and silently stopped at 5,000. The following design notes describe the original plan.
 
@@ -243,6 +263,8 @@ Every SQL query that builds the candidate set accepts the N7 eligibility predica
 **Live-store A/B (measured 2026-12-08, pre-merge, on a consistent snapshot copy of the maintainer's instance; the production store was not modified).** Three results. (1) The session-attribution prerequisite is proven on real data: the startup backfill attributed session provenance to 7,877 of 7,879 observation rows in ~79 ms (the 2 survivors are source-less legacy rows that stay NULL by design), re-runs write zero rows, and no event or memory row is touched. (2) After attribution, the evidence feature is near-constant on the real store: across 1,971 actives the median, p75, and p95 all sit at the single-assertion value (0.32), with 8 distinct values total and a max of 0.95 — the naive pre-attribution spread was inflated by exactly the same-session repetition the per-session MAX exists to collapse. (3) The reason is structural, not a timing artifact: cross-session corroborations are 3.4% of observations (Sep) and 4.5% (Oct) historically — reinforcements happen overwhelmingly within single sessions in real usage. The offline corpus sweep is correspondingly flat by saturation and was reproduced independently; reorder frequency at 0.08 is predicted near-zero by the distribution above. **Disposition:** merge and deploy (dormant, zero behavior change), leave `retrieval_weights.evidence` at `0.0`, and re-run the distribution probe at 30 days or +2,000 observations, whichever comes first, counting memories above the 0.32 plateau. If the tail is still under ~2% at the second checkpoint, retire the ranking term to diagnostics permanently — the ledger's corroboration data remains valuable for display regardless of ranking frequency (see the N6 reframe). Enablement does not depend on deployment timing for data preservation: source-event session attribution is recovered by the startup backfill at first boot of any newer build, so no provenance is lost while an older build is still serving.
 
 ### N5 — Retrieval outcome signals v0 (completes 1.2)
+
+Start with [OPT-7](OPTIMIZATIONS.md#opt-7-retrieval-outcomes) to check which signals the Go recorder can support before adding events.
 
 **Problem.** 1.2 is offline-only: `request_memories` records injections, but no outcome signals are ingested, so quality loops run on manual replay alone.
 
