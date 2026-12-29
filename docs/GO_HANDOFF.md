@@ -21,6 +21,8 @@ src="$trial/lifecycle.db"
 
 Check output is aggregate JSON. No YAML, endpoint or credentials are needed. The source is opened read-only with committed WAL data visible. SQLite can create coordination files beside the source. Leave those files in place.
 
+Run the [copy-only writer drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy) after draining the queue. Its helper checks the private copy again before starting either server.
+
 ## Read the inventory
 
 | Field | Interpretation |

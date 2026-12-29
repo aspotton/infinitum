@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added [Go history and management routes](docs/API.md#go-management-routes), shared pagination cursors, whole-store statistics and `--admin-writes` for manual creation and archival. Writes keep evidence, FTS and retrieval caches consistent.
+- Added [a full Python rollback drill](docs/GO_CUTOVER.md#rehearse-on-a-stopped-copy) and direct [HTTP comparisons](parity/admin.py) covering compressed events, admin evidence, job totals, session reuse and restart.
+- Added `version`, `healthcheck`, Linux amd64 and arm64 release archives with SHA256SUMS and a [separate Go container](docs/DOCKER.md#go-image). Existing Python release tags remain available.
+
 - Added [offline queue review and handoff](docs/GO_HANDOFF.md). Inspect ownership, worker modes, failures and unassigned summary changes with `handoff --check`. A confirmed selection can transfer untouched topic summaries and initial consolidation jobs to a new database. Chat learning permissions stay unchanged.
 - Added a [cross-runtime queue test](parity/handoff.py) to `make go-check`, plus optional interruption and retry checks for Linux.
 - Added [Go database migration](docs/GO_MIGRATION.md). Use `migrate --source FILE --check` to check compatibility and count outstanding jobs. Use `--out NEW_FILE` to create a verified copy with evidence backfills and rebuilt FTS5. The importer leaves job ownership and the original database intact.

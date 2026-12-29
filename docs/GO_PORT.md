@@ -1,6 +1,6 @@
 # Infinitum Go port • recording, learning and offline comparisons
 
-Python owns the live database. The optional [Go recorder](GO_HTTP.md#record-chat-history) appends foreground history to a dedicated copy. Its [opt-in job workers](GO_HTTP.md#prepare-learning-jobs) prepare Python-compatible learning inputs without changing the memory corpus. A further [flag](GO_HTTP.md#learn-new-memories), `serve --learn-new`, lets the same worker extract and create genuinely new memories from chats enrolled while it was active, still without reinforcement, refinement, supersession, topic summaries or consolidation. The separate [evolution mode](#memory-evolution) adds updates and corrections. Separate flags enable [topic summaries](#incremental-topic-summaries), [memory maintenance](#memory-lifecycle-and-maintenance) and [topic consolidation](#topic-consolidation). The Docker release path is unchanged. The Go binary can copy a live SQLite database, inspect the resulting standalone backup, retrieve evidence and memories, compile a context block, and prepare the first chat request. The [side-by-side trial](GO_HTTP.md) uses `serve` to forward live requests from a test client and retrieve from a private snapshot. Only `serve` contacts model endpoints. Use a separate filename for the comparison binary if the Python CLI is on your PATH.
+Keep Python as the existing writer until you have verified the [switch and rollback](GO_CUTOVER.md). The optional [Go recorder](GO_HTTP.md#record-chat-history) appends foreground history to a dedicated copy. Its [opt-in job workers](GO_HTTP.md#prepare-learning-jobs) prepare Python-compatible learning inputs without changing the memory corpus. A further [flag](GO_HTTP.md#learn-new-memories), `serve --learn-new`, lets the same worker extract and create genuinely new memories from chats enrolled while it was active, still without reinforcement, refinement, supersession, topic summaries or consolidation. The separate [evolution mode](#memory-evolution) adds updates and corrections. Separate flags enable [topic summaries](#incremental-topic-summaries), [memory maintenance](#memory-lifecycle-and-maintenance) and [topic consolidation](#topic-consolidation). Go has [separate release artifacts](DOCKER.md#go-image). The Go binary can copy a live SQLite database, inspect the resulting standalone backup, retrieve evidence and memories, compile a context block, and prepare the first chat request. The [side-by-side trial](GO_HTTP.md) uses `serve` to forward live requests from a test client and retrieve from a private snapshot. Only `serve` contacts model endpoints. Use a separate filename for the comparison binary if the Python CLI is on your PATH.
 
 ## Build and test
 
@@ -15,6 +15,14 @@ make go-check PYTHON=.venv/bin/python3
 ```
 
 `make go-linux` cross-compiles single-file binaries for `build/linux-amd64/infinitum` and `build/linux-arm64/infinitum` with CGO disabled. The binaries include SQLite, XZ and the optional cl100k_base vocabulary. No Python installation is needed to run them. Dependency installation and the Python tokenizer's first vocabulary load may need network access. All model traffic in the test suite is scripted locally.
+
+## Management and release checks
+
+All 12 HTTP application routes are registered across the runtime modes. [Read endpoints](../internal/proxy/pages.go) accept the Python cursor positions. [Administrative writes](../internal/proxy/admin.go) require `--record-db FILE --admin-writes` and use the [same transaction primitives](../internal/store/admin.go) as learning. The optional workers remain independently controlled.
+
+The [management comparison](../parity/admin.py) starts Python, compares both Go modes against the same history, checks manual mutations and returns a post-write copy through Python startup and another Go restart. Run [the separate local drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy) for a representative database. Use trusted hardware with enough disk for disposable copies.
+
+`make go-package-check` produces checksummed Linux archives and starts the extracted native binary twice. `make go-image-check` uses Docker Buildx and ARM emulation to exercise two container architectures. The [release workflow](../.github/workflows/release.yml) uploads the archives on a published release after version and test checks. It keeps the pinned Python reference and image available for rollback.
 
 ## Fresh databases
 
@@ -115,7 +123,7 @@ The [manifest](../parity/python-reference.json) pins [the Python comparison base
 
 ## Memory extraction with `--learn-new`
 
-The recording path keeps the [store](../internal/store/snapshot.go) non-goals: no migrations, no touching memories, no claiming Python jobs, no FTS rebuild. The learning phase narrows exactly two of them, deliberately and in writing: it creates memory rows with their sources, one observation and FTS entries where the index exists, and it claims `learn_interaction` jobs. It never writes schema, never heals or re-embeds existing rows, never merges, refines, supersedes or retires, and never claims a job it did not enrol.
+Without `--admin-writes`, the recording path keeps the [store](../internal/store/snapshot.go) non-goals: no migrations, no touching memories, no claiming Python jobs, no FTS rebuild. The learning phase narrows exactly two of them, deliberately and in writing: it creates memory rows with their sources, one observation and FTS entries where the index exists, and it claims `learn_interaction` jobs. It never writes schema, never heals or re-embeds existing rows, never merges, refines, supersedes or retires, and never claims a job it did not enrol.
 
 **Ownership lifecycle.** A chat completed while `--learn-new` was active stores its job id in the existing `meta` table under a `go_learn_eligible|` key, inside the same transaction that stages the prepared reference, so eligibility survives interruption before or after publication. The claim predicate joins that record. Publication rewrites the staged row into a schema-identical `learn_interaction`, so ownership must never be inferred from an ID prefix, timestamp, status or payload shape, and a copied backlog stays untouched. Every consumed job ends terminal, done or failed with a fixed reason, so a Python process opened later never re-extracts it; a retry that fails returns to the queue with the usual capped backoff, and interrupted claims are requeued at startup with eligibility intact. A late worker cannot double-apply: the whole accepted write set commits with the terminal transition in one transaction fenced on the live claim.
 
@@ -196,6 +204,8 @@ Run `.venv/bin/python3 -m parity.lifecycle --binary build/infinitum` after build
 Run `.venv/bin/python3 -m parity.consolidation --binary build/infinitum` or `make go-check`. The [comparison](../parity/consolidation.py) uses synthetic SQLite stores and loopback providers. It compares prompts, evidence fingerprints, observations, source links, audits, FTS and checkpoints with Python. It also tests recovery, malformed output, a delayed response, semantic matching and page rotation. Review [diagnostics](API.md#go-consolidation-diagnostics) alongside the local trial. The [fragmentation fixture](ROADMAP.md#topic-fragmentation-and-consolidation) compares eligibility estimates against fresh Python queues at four thresholds.
 
 ## Before switching the live writer
+
+Use the [step-by-step cutover guide](GO_CUTOVER.md) to retain new writes during a reversal.
 
 1. Compare a representative private backup and recorded query vectors locally. Measure warm and cold latency separately from embedding and model time. The synthetic suite does not establish production speed or complete compatibility.
 2. Exercise HTTP controls, streaming, cancellation and the private tool loop with real clients and models. Retain the [memory-tool tests](../tests/test_memory_tools.py) and independent HTTP checks. Preserve client fields, hide internal calls, and skip learning on incomplete streams.

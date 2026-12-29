@@ -48,6 +48,10 @@ Read-only consolidated diagnostics: everything `/health` reports, plus store, qu
 
 For a whole-store inventory use [`handoff --check`](GO_HANDOFF.md#read-the-inventory) after stopping the recorder. Go's live summary and consolidation queues count enrolled work. An unenrolled job can block scheduling even when a live queue reports zero pending jobs. The offline command introduces no HTTP route.
 
+#### Go runtime counters
+
+`/health` and `/status` include `runtime`, `recording_enabled`, `admin_writes_enabled` and `read_only`. Go reports durable `jobs.pending`, `jobs.running` and `jobs.failed` even with workers off. These totals include unenrolled jobs. Worker-specific counts such as `jobs.failures` describe this process. `store.active_total` matches `active_memories`. `skips.episodic_total` and `consolidation_7d` reflect stored history.
+
 #### Go summary diagnostics
 
 In [evolution mode](GO_HTTP.md#evolve-existing-memories), `GET /status` reports `topic_summaries_enabled`. When true, `jobs.summaries` contains the following fields. No topic names, prompt text or provider response bodies are exposed by these counters.
@@ -84,7 +88,7 @@ A running server can report `status: ok` during a failed sweep. Restart the same
 
 #### Go consolidation diagnostics
 
-In evolution mode `GET /status` reports `consolidation_enabled`. When enabled, `consolidation_7d` shows `passes`, `no_ops` and `merges` from the last seven days of consolidation audit events, including Python history. The [Go trial](GO_HTTP.md#consolidate-topics) also reports `jobs.consolidation`.
+In evolution mode `GET /status` reports `consolidation_enabled`. In all modes, `consolidation_7d` shows `passes`, `no_ops` and `merges` from the last seven days of consolidation audit events, including Python history. The [Go trial](GO_HTTP.md#consolidate-topics) also reports `jobs.consolidation`.
 
 | Field | Meaning |
 | --- | --- |
@@ -125,6 +129,17 @@ Each nonempty topic contributes to the **first matching** row below. These six c
 | `eligible_now` | Available for new scheduling at the configured threshold |
 
 A job can block selection even if its retry time is in the future. A busy topic below the configured threshold counts under `below_min_changed` and remains excluded from all projections. A continuation uses its existing job and can run with zero newly eligible topics. See [trial examples](GO_HTTP.md#explain-an-idle-sweep).
+
+### Go management routes
+
+Go serves lists, detail, search and request context on both snapshots and recorders. `GET /events` decodes compressed content after releasing the SQLite connection. A page may end before the requested limit near 64 MiB of event data. Follow `X-Next-Cursor` until absent. Both runtimes accept the same cursor positions. Use the returned opaque value directly, since JSON escaping can differ.
+
+Manual mutations are disabled by default (405). Enable `serve --record-db FILE --admin-writes` on a trusted listener. There is no built-in authentication, user isolation or per-project access control. This option does not start workers.
+
+- A create requires string content. The defaults are `fact`, topic `general`, importance 0.5 and confidence 1.0. Use JSON numbers in [0,1], an object for metadata and at most 1,000 distinct existing event IDs. Invalid fields or unknown or duplicate sources return 422. A store still requiring legacy session attribution can return 409 for sourced manual entries. [Migrate a copy](GO_MIGRATION.md) first.
+- Each successful create records one `manual_admin` observation with null session. The detail response includes the earliest source time. The service embeds outside the transaction and can fall back to lexical retrieval. A retry after an ambiguous response can create a second memory. Check the list before retrying.
+- DELETE archives the row, removes its FTS entry and keeps evidence and embeddings. Go also clears an affected active topic summary so archived text cannot survive through the old summary. An in-flight summary must recheck its inputs before publication. Neither mutation schedules a new learning job. A missing ID returns 404.
+- Successful responses use the Python application fields. Invalid input can have different error details. Framework-provided FastAPI documentation and validation endpoints are outside the Go application routes.
 
 ### `GET /memory`
 

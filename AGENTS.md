@@ -211,6 +211,8 @@ For [existing Go stores](docs/GO_MIGRATION.md), keep migration explicit and copy
 
 For [queue handoff](docs/GO_HANDOFF.md), preserve the separation between migration, explicit topic enrollment and actual worker claims. Keep unsupported and attempted jobs untouched. Run [the Python to Go handoff drill](parity/handoff.py) with `--interrupt` on Linux. Test changes to dirty markers, job payloads or permissions against stale plans, duplicate owners and late claims.
 
+Keep the [Go management routes](docs/API.md#go-management-routes) covered by [cross-runtime comparisons](parity/admin.py). Require explicit administrative permission and test stale summary responses when changing manual edits. Use `make go-package-check` on Linux and `make go-image-check` with Buildx and ARM emulation. Keep real data out of CI. Follow the [writer drill](docs/GO_CUTOVER.md) on private copies before any live transition.
+
 ## Roadmap direction
 
 Read `docs/ROADMAP.md` before implementing larger features. The recommended next-release order is the evidence-ranked **Immediate next work (N1–N7)** section in `docs/ROADMAP.md` (topic canonicalization and FTS-first retrieval candidates are implemented; live embeddings/tools decision, evidence features in ranking, outcome signals v0, history/event drill-down tools, PROJECT-vs-GLOBAL hard eligibility remain); N2's `extra_predicate_sql` candidate seam is where N7's eligibility predicate drops in. Key future work includes:
