@@ -1,0 +1,225 @@
+"""OPT-2. Compare actual extraction prompts and applied topics on scripted turns."""
+
+import argparse
+import asyncio
+import json
+import re
+import sqlite3
+import subprocess
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from fastapi.testclient import TestClient
+
+from infinitum.app import create_app
+from infinitum.database import Database
+from infinitum.models import Event, Memory
+
+from . import db_diff, evolution
+from . import learning as L
+from .compare import require
+from .reference import verify
+
+RARE = "argocd-deploy-pipeline"
+FACT = "Deploy pipeline standardized on ArgoCD instead of Jenkins"
+PARAPHRASE = "GitOps automation choice reconfirmed."
+FREQUENT = "catalog-00"
+DATED = "rehearsal-2026-01-01"
+NEXT = "rehearsal-2026-01-02"
+
+
+@dataclass(frozen=True)
+class Case:
+    label: str
+    kind: str
+    prior: str
+    stored: str
+    query: str
+    proposed: str
+    content: str
+    expected: str
+    channel: str = ""
+
+
+# Each trial starts afresh. "expected" is the observed policy baseline.
+# For reuse, "prior" is the independently labeled desired topic.
+CASES = [
+    Case("hidden-alias", "reuse", RARE, FACT, PARAPHRASE,
+         "argocd-deployment-pipeline", FACT, RARE, "omitted"),
+    Case("hidden-drift", "reuse", RARE, FACT, PARAPHRASE,
+         "gitops-choice", FACT, "gitops-choice", "omitted"),
+    Case("hidden-paraphrase", "reuse", RARE, FACT, PARAPHRASE,
+         "gitops-choice", "ArgoCD is the chosen deployment tool, replacing Jenkins.",
+         "gitops-choice", "omitted"),
+    Case("nearby", "reuse", RARE, FACT, "Deploy pipeline standardized on ArgoCD over Jenkins",
+         RARE, FACT, RARE, "nearby"),
+    Case("nearby-drift", "reuse", RARE, FACT, "Deploy pipeline standardized on ArgoCD over Jenkins",
+         "gitops-choice", FACT, "gitops-choice", "nearby"),
+    Case("listed", "reuse", FREQUENT, "Canary gate requires signed approval.",
+         "Reconfirm rollout policy.", FREQUENT, "Canary gate requires signed approval.",
+         FREQUENT, "listed"),
+    Case("one-off", "distinct", RARE, FACT, "Lime trees prefer sunlight.",
+         "lime-care", "Lime trees prefer sunlight.", "lime-care"),
+    Case("projects", "distinct", "juniper-deploy", "Juniper deploys via Podman.",
+         "JuniperX ships on Kubernetes.", "juniperx-rollout", "JuniperX ships on Kubernetes.",
+         "juniperx-rollout"),
+    Case("project-prefix", "distinct", "juniper-deploy", "Juniper deploys via Podman.",
+         "JuniperX ships on Kubernetes.", "juniperx-deploy", "JuniperX ships on Kubernetes.",
+         "juniper-deploy"),
+    Case("versions", "distinct", "cedar-v1", "Cedar v1 uses HTTP.",
+         "Cedar v2 uses gRPC.", "cedar-v2", "Cedar v2 uses gRPC.", "cedar-v2"),
+    Case("dates", "distinct", DATED, "January 1 rehearsal is local.",
+         "January 2 rehearsal is remote.", NEXT, "January 2 rehearsal is remote.", NEXT),
+    Case("bridge", "uncertain", DATED, "January 1 rehearsal is local.",
+         "Rehearsal needs a host.", "rehearsal", "Rehearsal needs a host.", DATED),
+    Case("ports", "conflict", "cedar-monitoring", "Cedar listens on port 7412.",
+         "Cedar only accepts 9635.", "cedar-monitoring", "Cedar only accepts 9635.",
+         "cedar-monitoring"),
+]
+
+
+async def seed(path, case):
+    db = Database(str(path))
+    await db.connect()
+    try:
+        # Forty names outrank every singleton. Freeze legacy startup repair so
+        # the two learners see the same state, including both dated siblings.
+        await db.set_meta_value("topic_canonicalization_done", "1")
+        items = [(f"catalog-{i:02}", f"Index{i} entry{j}") for i in range(40) for j in range(2)]
+        items.append((case.prior, case.stored))
+        if case.label == "bridge":
+            items.append((NEXT, "January 2 rehearsal is remote."))
+        for i, (topic, text) in enumerate(items):
+            at = L.CLOCK - timedelta(hours=2, minutes=-i)
+            event = Event(id=f"evt-seed-{i}", session_id="earlier", event_type="message.user",
+                          role="user", content=text, created_at=at)
+            await db.add_event(event)
+            memory = Memory(id=f"seed-{i}", topic=topic, content=text, created_at=at,
+                            updated_at=at, source_event_ids=[event.id])
+            await db.create_memory(memory, session_id=event.session_id)
+    finally:
+        await db.close()
+
+
+class Capture(L.Control):
+    def __init__(self, case):
+        super().__init__()
+        self.case = case
+        self.assistant = "Noted."
+        self.prompt = ""
+
+    def learn(self, body):
+        self.prompt = db_diff._text(body["messages"])
+        return L.answer(L.candidate(self.case.content, self.case.proposed))
+
+
+def reference(path, control):
+    clock = L.ReferenceIds()
+    with L.scripted(control) as (port, _), clock.installed():
+        cfg = db_diff._config(path, port)
+        cfg.embeddings.enabled = False
+        cfg.learning.topic_summaries = False
+        with TestClient(create_app(cfg)) as client:
+            clock.turn = 1
+            reply = client.post(L.CHAT, json={"model": L.LEARN_CHAT, "messages": [
+                {"role": "user", "content": control.case.query}]}, headers={
+                    **L.CONTEXT, "X-Infinitum-Session-ID": "later", "X-Infinitum-Memory": "off"})
+            require(reply.status_code == 200, "reference chat failed")
+            db_diff.drain(path)
+
+
+def trial(binary, server, tmp, src, case, lane):
+    path = tmp / f"{lane}.db"
+    L.copy(src, path)
+    control = Capture(case)
+    if lane == "python":
+        reference(path, control)
+    else:
+        settings = {"upstream_idle_grace_seconds": 0, "poll_interval_seconds": 0.02}
+        with L.service([server], tmp, record_db=path, handler=L.scripted_handler(control),
+                       serve_args=(*L.FLAGS, "--learn-evolve", "--job-workers", "1"),
+                       learning=settings) as (port, _):
+            reply = L.chat(port, case.query, session="later", memory="off")
+            require(reply.status_code == 200, "Go chat failed")
+            evolution.settled(port, 1)
+    require(control.calls["learn"] == 1 and not control.calls["embed"], "unexpected model calls")
+    prompt = control.prompt
+    nearby = set(re.findall(r"^\S+ \| fact \| (\S+) \| ", prompt, re.M))
+    listed = re.findall(r"^- (\S+)$", prompt, re.M)
+    require(len(listed) == 40 and not nearby.intersection(listed), "additional prompt names")
+    channel = "nearby" if case.prior in nearby else "listed" if case.prior in listed else "omitted"
+    # Measure actual observation attribution, including reinforcement where
+    # no new memory exists. A shared name does not imply a merged fact.
+    with closing(sqlite3.connect(path)) as db:
+        result = db.execute("SELECT m.topic, m.content, m.observation_count FROM memories m "
+                            "JOIN memory_observations o ON o.memory_id=m.id "
+                            "WHERE o.session_id='later' AND m.status='active'").fetchall()
+        retained = db.execute("SELECT count(*) FROM memories WHERE status='active' "
+                              "AND id LIKE 'seed-%'").fetchone()[0]
+    require(len(result) == 1 and retained == 81 + (case.label == "bridge"),
+            f"{lane} lost facts {result}")
+    resolved, text, observations = result[0]
+    require(resolved == case.expected and text == case.content, f"{case.label} {lane} {result}")
+    require(not case.channel or case.channel == channel, f"{case.label} {lane} {channel}")
+    same = case.kind == "reuse" and resolved == case.prior
+    require(observations == (2 if same else 1), f"{case.label} {lane} event attribution")
+    # Both runtimes use the same synthetic message contents. Count prompt
+    # text with the Go fallback approximation, excluding envelope overhead.
+    audit = json.loads(subprocess.check_output(
+        [binary, "topic-audit", "--snapshot", path, "--since", L.CLOCK.isoformat()], timeout=30))
+    require(audit["created"]["at_or_after"] == int(not same), "creation versus reinforcement")
+    return channel, resolved, nearby, listed, (len(prompt) + 2) // 3, audit
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=Path("build/infinitum"))
+    parser.add_argument("--serve-binary", type=Path,
+                        help="run the learner from another build and audit with --binary")
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    server = (args.serve_binary or binary).resolve()
+    verify()
+    shown = found = retrieved = reused = targets = flagged = distinct = 0
+    joins = []
+    costs = []
+    for case in CASES:
+        with TemporaryDirectory(prefix="infinitum-topics-") as name:
+            tmp = Path(name)
+            src = tmp / "seed.db"
+            asyncio.run(seed(src, case))
+            ref = trial(binary, server, tmp, src, case, "python")
+            go = trial(binary, server, tmp, src, case, "go")
+            require(ref == go, f"{case.label} prompt or application differs {ref} {go}")
+            channel, resolved, nearby, _, tokens, audit = go
+            costs.append(tokens)
+            if case.kind == "reuse":
+                targets += 1
+                shown += channel != "omitted"
+                found += case.prior in nearby
+                retrieved += len(nearby)
+                reused += resolved == case.prior
+                if resolved != case.prior:
+                    flagged += audit["cross_topic"]["candidates"] > 0
+            elif case.kind == "distinct":
+                distinct += 1
+                if resolved == case.prior:
+                    joins.append(case.label)
+            split = case.label in ("hidden-drift", "nearby-drift")
+            require(audit["cross_topic"]["exact_text"] == int(split), "wrong exact split count")
+            require(audit["cross_topic"]["candidates"] == int(split), "changed screen baseline")
+            print(f"PASS {case.label} prior={channel} proposal={case.proposed} "
+                  f"applied={resolved} prompt_tokens~{tokens}")
+    # This is a baseline measurement. Keep the false join visible until a
+    # separately evaluated policy can protect both project and suffix cases.
+    require(joins == ["project-prefix"], f"changed project collision baseline {joins}")
+    print(f"reuse={reused}/{targets} shown={shown}/{targets} nearby_precision={found}/{retrieved} "
+          f"nearby_recall={found}/{targets} false_joins={len(joins)}/{distinct} "
+          f"splits_flagged={flagged}/{targets-reused} prompt_tokens~{sum(costs)}")
+
+
+if __name__ == "__main__":
+    main()
