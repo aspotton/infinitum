@@ -77,6 +77,19 @@ Enable [maintenance](GO_HTTP.md#run-maintenance) with `--maintenance` on an evol
 
 Compression and completed-job cleanup use fixed bounds. See the [lifecycle rules](GO_PORT.md#memory-lifecycle-and-maintenance) and [diagnostics](API.md#go-maintenance-diagnostics).
 
+## Go consolidation settings
+
+The [Go consolidation trial](GO_HTTP.md#consolidate-topics) uses the [periodic settings](#periodic-consolidation-controls) and requires `--consolidate --learn-evolve` on an existing `--record-db` with positive `--job-workers`. Enable both `memory.enabled` and `learning.enabled`. Startup rejects a missing `learning.model` or disabled `learning.consolidation` when explicitly requested. An old Python YAML alone cannot start it.
+
+| Learning key | Default | Go trial limits |
+| --- | --- | --- |
+| `consolidation_interval_seconds` | 604800 | Finite, 0 to 9 billion seconds. New topic selection still runs at most once per minute. |
+| `consolidation_min_changed_memories` | 8 | At least 1. Only topics with at least two active rows qualify. |
+| `consolidation_max_memories_per_pass` | 60 | 2 to 256 rows |
+| `consolidation_max_tokens` | 2048 | 1 to 65536 output tokens |
+
+The worker uses the learning model, endpoint, key, extra body, timeout, idle gate and retry budget. Clustering uses `memory.dedup_similarity` and `memory.reinforce_semantic_similarity`. With embeddings enabled it uses stored vectors for the selected model. `--maintenance` lets vector backfill run again after a merge. `--topic-summaries` enables refresh after the survivor changes. See [status counters](API.md#go-consolidation-diagnostics).
+
 ## Minimal config
 
 ```yaml
@@ -392,7 +405,7 @@ Dirty state is cleared only after a usable model summary or the deterministic ac
 
 ## Periodic consolidation controls
 
-Periodic deep consolidation is the third timescale: a slow sweep over stale, changed topics that clusters near-duplicates, canonicalizes them, and records conflicts. It is opt-in and requires `learning.enabled`, because the learner worker hosts the sweep.
+In Python, periodic deep consolidation is the third timescale: a slow sweep over stale, changed topics that clusters near-duplicates, canonicalizes them, and records conflicts. It is opt-in and requires `learning.enabled`, because the learner worker hosts the sweep.
 
 ```yaml
 learning:

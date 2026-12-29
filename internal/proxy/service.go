@@ -255,6 +255,15 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 					h["evolution_enabled"] = true
 					h["topic_summaries_enabled"] = s.cfg.Learning.Summary.Run
 					h["maintenance_enabled"] = s.cfg.Learning.Maintenance
+					h["consolidation_enabled"] = s.cfg.Learning.Consolidation.Run
+					if s.cfg.Learning.Consolidation.Run {
+						stats, err := s.db.ConsolidationWeek(r.Context(), s.stamp())
+						if err != nil {
+							problem(w, 500, "consolidation status unavailable")
+							return
+						}
+						h["consolidation_7d"] = stats
+					}
 				}
 				h["learning_skips"] = map[string]uint64{
 					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),

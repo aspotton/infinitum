@@ -14,6 +14,7 @@ const (
 	purgeSelection    = `SELECT j.id,j.created_at,m.key FROM jobs j JOIN meta m ON
         (j.job_type='learn_interaction' AND m.key IN (?||j.id,?||j.id))
         OR (j.job_type='refresh_topic_summary' AND m.key=?||j.id)
+        OR (j.job_type='consolidate_topic' AND m.key=?||j.id)
         WHERE j.status='done' AND j.id>? AND julianday(j.created_at)<=julianday(?)
         ORDER BY j.id LIMIT ?`
 	legacyEvents = `SELECT id,CASE WHEN length(CAST(content AS BLOB))<=? THEN content END
@@ -35,7 +36,7 @@ func (q *Queue) PurgeDone(ctx context.Context, cutoff time.Time, after string) (
 		return "", 0, false, errMaintenanceOff
 	}
 	err = q.learnFence(ctx, func(tx *sql.Tx) error {
-		rows, e := tx.QueryContext(ctx, purgeSelection, learnEligiblePrefix, evolveEligiblePrefix, summaryDone, after, ISOTime(cutoff), maintenanceBatch)
+		rows, e := tx.QueryContext(ctx, purgeSelection, learnEligiblePrefix, evolveEligiblePrefix, summaryDone, consolidationKey, after, ISOTime(cutoff), maintenanceBatch)
 		if e != nil {
 			return e
 		}

@@ -80,6 +80,24 @@ In evolution mode `GET /status` reports `maintenance_enabled`. The [maintenance 
 
 A running server can report `status: ok` during a failed sweep. Restart the same copy after fixing a failed startup pass. A completed backfill describes a single pass. Later edits can create new gaps.
 
+#### Go consolidation diagnostics
+
+In evolution mode `GET /status` reports `consolidation_enabled`. When enabled, `consolidation_7d` shows `passes`, `no_ops` and `merges` from the last seven days of consolidation audit events, including Python history. The [Go trial](GO_HTTP.md#consolidate-topics) also reports `jobs.consolidation`.
+
+| Field | Meaning |
+| --- | --- |
+| `queue.pending`, `queue.running`, `queue.failed` | Durable Go-enrolled jobs by state, including delayed retries under pending |
+| `queue.recovered` | Interrupted Go claims requeued on this startup |
+| `sweeps`, `enqueued` | Completed eligibility checks and new scheduled topics |
+| `passes`, `no_ops` | Committed pass events and the subset that left the checkpoint untouched |
+| `clusters`, `merged`, `conflicts` | Candidate groups, committed merges and recorded conflicts |
+| `skipped` | Ineligible statements and discarded proposal entries |
+| `continuations` | Follow-up jobs created after merges on full pages |
+| `stale`, `lost_claims` | Changed snapshots and attempts that lost ownership |
+| `retries`, `failures` | Attempts rescheduled and attempts that ended in terminal failure |
+
+Process counts reset on restart. The separate `consolidation_7d` rollup survives. A zero-merge pass may still have advanced the checkpoint. Inspect `consolidation.pass` and `consolidation.conflict` on a stopped private copy for details. Conflict events can contain memory text. Status reports counts only.
+
 ### `GET /memory`
 
 Lists memories. Optional `status` query parameter.

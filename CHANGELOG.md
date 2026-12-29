@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added [opt-in topic consolidation](docs/GO_HTTP.md#consolidate-topics) to the Go evolution trial. A bounded proposal can merge near-duplicates within a topic or flag conflicts for review. Commits preserve evidence, reject stale proposals, and checkpoint progress with the audit events.
+- Added [offline consolidation comparisons](parity/consolidation.py) to `make go-check` covering the Python prompt, evidence fingerprints, conflicts, interrupted calls, concurrent reinforcement, oversized topics and vector refresh.
+
 - Added [opt-in maintenance](docs/GO_HTTP.md#run-maintenance) for dedicated Go evolution copies. The trial tracks fresh injections, archives stale episodes, fills missing embeddings, compresses legacy events and removes aged, completed Go jobs. [Status counters](docs/API.md#go-maintenance-diagnostics) expose progress and failures.
 - Added [lifecycle comparisons](parity/lifecycle.py) to `make go-check`. They reopen a Go-written copy in Python, compare decoded events and vectors, and check recovery after a failed or interrupted provider call.
 

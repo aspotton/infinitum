@@ -1,6 +1,6 @@
 # Try the Go proxy alongside Python
 
-Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Only the two explicit learning flags write to the memory corpus. Evolution supports independent flags for [summary refresh](#refresh-topic-summaries) and [maintenance](#run-maintenance). Consolidation and administrative memory writes remain disabled. Choose exactly one database input.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Evolution supports independent flags for [summary refresh](#refresh-topic-summaries), [maintenance](#run-maintenance) and [consolidation](#consolidate-topics). Administrative memory writes remain disabled. Choose exactly one database input.
 
 | Serve option | Database | Chat history |
 | --- | --- | --- |
@@ -244,6 +244,62 @@ Start Go with the following command. Use this same command on restart to keep th
 2. Send a chat that retrieves memories in a new session. Check that `accesses` increases. Repeating the chat in the same session with `X-Infinitum-Retrieval: session` reuses the block without touching those rows again. A direct search also leaves access times alone.
 3. Stop Go with Ctrl-C. Run `./build/infinitum inspect --snapshot "$HOME/infinitum-go-trial/lifecycle.db"` while the file is closed. Restart Go on that file and check that completed work stays complete. If backfill failed, check the embedding endpoint, model and dimensions before restart.
 4. To pause maintenance, restart without `--maintenance`. Committed changes remain on the copy and already scheduled summaries follow their own flag. For a clean reset, create a new snapshot under a different name. Keep Python on its original database.
+
+## Consolidate topics
+
+**Use a new writable copy for the first trial.** The first idle sweep can send existing memory text to the configured learning model and merge rows already in the backup without waiting for a new chat. Python keeps its original store. Stop the previous Go trial before reusing its port.
+
+Run the offline comparison first. Create the database and config copies once. Use a new directory name if these files already exist.
+
+```sh
+make go-build
+.venv/bin/python3 -m parity.consolidation --binary build/infinitum
+trial="$HOME/infinitum-go-consolidation"
+install -d -m 700 "$trial"
+./build/infinitum snapshot --source "$HOME/infinitum.db" --out "$trial/trial.db"
+cp -n "$HOME/infinitum.yaml" "$trial/config.yaml"
+```
+
+In the copied YAML, edit the existing `learning` section. Preserve your endpoint, credentials and other settings. Set `model` to an ID served by the learning endpoint. This example assumes it exposes `qwen`.
+
+```yaml
+learning:
+  enabled: true
+  model: qwen
+  consolidation: true
+  consolidation_interval_seconds: 604800
+  consolidation_min_changed_memories: 8
+  consolidation_max_memories_per_pass: 60
+  consolidation_max_tokens: 2048
+```
+
+Start or resume the trial with the same files.
+
+```sh
+trial="$HOME/infinitum-go-consolidation"
+./build/infinitum serve \
+  --record-db "$trial/trial.db" --config "$trial/config.yaml" \
+  --job-workers 1 --learn-evolve --topic-summaries --maintenance \
+  --consolidate --timings
+```
+
+`--consolidate` requires `--learn-evolve` with a writable copy, a positive worker count, memory and learning enabled, `learning.consolidation: true` and a nonblank `learning.model`. Summary refresh and maintenance are optional. Together they refresh affected topics and replace invalidated vectors when embeddings are enabled. Review [the maintenance scope](#run-maintenance) before enabling it.
+
+### Check consolidation
+
+1. Run `curl -fsS http://127.0.0.1:8789/status | python3 -m json.tool`. Confirm `consolidation_enabled`. Allow the idle grace, then check [jobs.consolidation](API.md#go-consolidation-diagnostics). The first worker schedules at most one eligible topic per minute. A recent Python checkpoint, a copied pending job or too few changes can leave `enqueued` at zero. A pass can complete with zero merges.
+2. Use a fresh client session to check a changed topic. After stopping Go, inspect the copy locally. The following query shows the pass counts and conflicts without printing memory text.
+
+```sh
+sqlite3 -readonly "$HOME/infinitum-go-consolidation/trial.db" \
+  "SELECT created_at, event_type, json_extract(metadata_json,'$.topic'),
+          json_extract(metadata_json,'$.merged'), json_extract(metadata_json,'$.conflicts')
+   FROM events WHERE session_id='consolidation'
+   ORDER BY rowid DESC LIMIT 20"
+```
+
+3. Review a few survivor and predecessor pairs before trusting the model. The predecessor keeps its ID, sources and observations. Inspect `superseded_by` on the old row and `last_reinforcement` in the survivor metadata. Conflicts retain the original active rows.
+4. Restart with the same flags to resume eligible Go jobs. Omit `--consolidate` to pause. A pause keeps completed merges. For rollback, return the client to the Python service on its original database. Never point both writers at the trial file.
 
 ## Check the connection
 

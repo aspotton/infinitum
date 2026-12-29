@@ -32,6 +32,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	timings := fs.Bool("timings", false, "log per-request timing and retrieval diagnostics without payloads")
 	clock := fs.String("now", "", "freeze retrieval and response timestamps at an RFC3339 instant")
 	testIDs := fs.Bool("test-ids", false, "deterministic minted request ids; requires --now")
+	consolidate := fs.Bool("consolidate", false, "periodically consolidate changed topics (requires --learn-evolve, learning.consolidation and learning.model)")
 	maintenance := fs.Bool("maintenance", false, "track access, archive weak stale episodes and run startup maintenance (requires --learn-evolve on a dedicated copy)")
 	summaries := fs.Bool("topic-summaries", false, "refresh summaries for newly changed topics (requires --learn-evolve and learning.topic_summaries)")
 	evolve := fs.Bool("learn-evolve", false, "create, reinforce, refine and supersede memories from newly enrolled chats on a dedicated --record-db")
@@ -73,6 +74,12 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		return errors.New("select either --learn-new or --learn-evolve")
 	}
 	cfg.Learning.Evolve = *evolve
+	cfg.Learning.Consolidation.Run = *consolidate
+	if *consolidate {
+		if err := cfg.ValidateConsolidation(); err != nil {
+			return err
+		}
+	}
 	cfg.Learning.Maintenance = *maintenance
 	if *maintenance {
 		if !*evolve {
@@ -196,6 +203,9 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		}
 		if *maintenance {
 			state += ", maintenance enabled"
+		}
+		if *consolidate {
+			state += ", topic consolidation enabled"
 		}
 	} else if *learnNew {
 		state = "learning new memories"

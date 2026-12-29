@@ -208,3 +208,30 @@ func TestServeMaintenanceGate(t *testing.T) {
 		}
 	}
 }
+
+func TestConsolidationRequiresExplicitConfig(t *testing.T) {
+	for _, tc := range []struct{ settings, flag, want string }{
+		{"", "--learn-new", "--learn-evolve"},
+		{"", "--learn-evolve", "learning.consolidation"},
+		{"consolidation: true", "--learn-evolve", "learning.model"},
+		{"consolidation: true\n  model: local\n  consolidation_interval_seconds: .nan", "--learn-evolve", "invalid consolidation"},
+		{"consolidation: true\n  model: local\n  consolidation_max_tokens: 0", "--learn-evolve", "invalid consolidation"},
+		{"consolidation: true\n  model: local\n  consolidation_max_memories_per_pass: 257", "--learn-evolve", "invalid consolidation"},
+		{"consolidation: true\n  model: local\n  consolidation_min_changed_memories: 0", "--learn-evolve", "invalid consolidation"},
+		{"consolidation: true\n  model: local\nmemory:\n  enabled: false", "--learn-evolve", "memory.enabled"},
+	} {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.yaml")
+		db := filepath.Join(dir, "absent.db")
+		if err := os.WriteFile(path, []byte("learning:\n  "+tc.settings+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--config", path, "--record-db", db, "--job-workers", "1", tc.flag, "--consolidate"}
+		if err := serve(t.Context(), args, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatal(tc, err)
+		}
+		if _, err := os.Stat(db); !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+}

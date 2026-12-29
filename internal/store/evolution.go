@@ -233,6 +233,23 @@ func (q *Queue) updateTarget(ctx context.Context, tx *sql.Tx, plan EvolutionPlan
 		stats.Duplicate++
 		return nil
 	}
+	if err := applyReinforcement(ctx, tx, &old, row, change.Evidence, fresh, rewrite, stamp); err != nil {
+		return err
+	}
+	if change.Kind == Refine {
+		row.Topic = old.Topic
+		if err := refreshIndex(ctx, tx, q.store, old.ID, row, stamp); err != nil {
+			return err
+		}
+		stats.Refined++
+	} else {
+		stats.Reinforced++
+	}
+	return q.markTopic(ctx, tx, plan, old.Topic, old.ID, stamp, rewrite)
+}
+
+// Shared scoring and metadata rules for interaction and derived evidence.
+func applyReinforcement(ctx context.Context, tx *sql.Tx, old *Memory, row MemoryRow, evidence map[string]any, fresh, rewrite bool, stamp string) error {
 	if fresh {
 		old.Count++
 		old.Confidence = min(1, old.Confidence+(row.Confidence-old.Confidence)/float64(old.Count)+0.02)
@@ -241,11 +258,12 @@ func (q *Queue) updateTarget(ctx context.Context, tx *sql.Tx, plan EvolutionPlan
 		if json.Unmarshal(old.Metadata, &meta) != nil || meta == nil {
 			return errors.New("invalid reinforcement metadata")
 		}
-		details := make(map[string]any, len(change.Evidence)+1)
-		for k, v := range change.Evidence {
+		details := make(map[string]any, len(evidence)+1)
+		for k, v := range evidence {
 			details[k] = v
 		}
 		details["at"] = stamp
+		var err error
 		if meta["last_reinforcement"], err = json.Marshal(details); err != nil {
 			return err
 		}
@@ -259,23 +277,12 @@ func (q *Queue) updateTarget(ctx context.Context, tx *sql.Tx, plan EvolutionPlan
 	if _, err := tx.ExecContext(ctx, updateMemory, old.Content, old.Count, old.Confidence, old.Importance, string(old.Metadata), stamp, old.ID); err != nil {
 		return err
 	}
-	if change.Kind == Refine {
-		row.Topic = old.Topic
-		if rewrite {
-			// Never let yesterday's vector describe today's wording when
-			// the embedding endpoint is unavailable or disabled.
-			if _, err := tx.ExecContext(ctx, deleteVector, old.ID); err != nil {
-				return err
-			}
-		}
-		if err := refreshIndex(ctx, tx, q.store, old.ID, row, stamp); err != nil {
-			return err
-		}
-		stats.Refined++
-	} else {
-		stats.Reinforced++
+	if rewrite {
+		// A vector for the previous wording must never describe a new statement.
+		_, err := tx.ExecContext(ctx, deleteVector, old.ID)
+		return err
 	}
-	return q.markTopic(ctx, tx, plan, old.Topic, old.ID, stamp, rewrite)
+	return nil
 }
 
 // Suppress obsolete wording immediately. The optional summary job is part

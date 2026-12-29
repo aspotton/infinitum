@@ -30,6 +30,7 @@ type backend interface {
 }
 
 type Pool struct {
+	consolidation                                     *consolidationWorker
 	maintenance                                       *maintenanceWorker
 	summary                                           *summaryWorker
 	queue                                             backend
@@ -78,20 +79,13 @@ func Start(ctx context.Context, db *store.Snapshot, settings config.Config, work
 	var q *store.Queue
 	var recovered, learnRecovered int64
 	var err error
-	if cfg.Maintenance {
-		if !cfg.Evolve || learner == nil {
-			return nil, errors.New("maintenance requires memory evolution")
-		}
-		q, recovered, learnRecovered, err = db.OpenQueueMaintenance(ctx, cfg.Summary)
-	} else if cfg.Summary.Run {
-		if !cfg.Evolve || learner == nil {
-			return nil, errors.New("topic summaries require memory evolution")
-		}
-		q, recovered, learnRecovered, err = db.OpenQueueSummaries(ctx, cfg.Summary)
+	if (cfg.Maintenance || cfg.Summary.Run || cfg.Consolidation.Run) && (!cfg.Evolve || learner == nil) {
+		return nil, errors.New("optional topic and maintenance workers require memory evolution")
+	}
+	if cfg.Evolve && learner != nil {
+		q, recovered, learnRecovered, err = db.OpenEvolution(ctx, settings)
 	} else if learner == nil {
 		q, recovered, err = db.OpenQueue(ctx)
-	} else if cfg.Evolve {
-		q, recovered, learnRecovered, err = db.OpenQueueEvolution(ctx)
 	} else {
 		q, recovered, learnRecovered, err = db.OpenQueueLearn(ctx)
 	}
@@ -116,6 +110,9 @@ func Start(ctx context.Context, db *store.Snapshot, settings config.Config, work
 	}
 	if cfg.Maintenance {
 		p.maintenance = newMaintenance(q, settings)
+	}
+	if cfg.Consolidation.Run {
+		p.consolidation = &consolidationWorker{q: q}
 	}
 	p.run(shutdownGrace)
 	return p, nil
@@ -223,6 +220,13 @@ func (p *Pool) Status(ctx context.Context) (map[string]any, error) {
 			learning["episodic_skips"] = p.episodic.Load()
 		}
 		out["learning"] = learning
+		if p.consolidation != nil {
+			view, err := p.consolidation.status(ctx)
+			if err != nil {
+				return nil, err
+			}
+			out["consolidation"] = view
+		}
 		if p.maintenance != nil {
 			out["maintenance"] = p.maintenance.status()
 		}
@@ -268,9 +272,14 @@ func (p *Pool) loop(polls, work context.Context, primary bool) {
 					p.processLearn(work, c)
 					// Offer a due refresh one turn even with a learn backlog.
 					p.pollSummary(polls, work, lease)
+					if primary {
+						p.pollConsolidation(polls, work, lease)
+					}
 					continue
 				}
-				if p.pollSummary(polls, work, lease) {
+				summarized := p.pollSummary(polls, work, lease)
+				consolidated := primary && p.pollConsolidation(polls, work, lease)
+				if summarized || consolidated {
 					continue
 				}
 			}
