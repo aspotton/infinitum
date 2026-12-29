@@ -24,11 +24,13 @@ import (
 const usage = `Infinitum • Go snapshot tools and chat proxy
   infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
   infinitum init     --out NEW_FILE
+  infinitum migrate  --source FILE (--check | --out NEW_FILE)
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
 Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event).
-Use init for an empty database or snapshot for a copy. Neither overwrites a file.
+Use init for a fresh database, snapshot for a backup or migrate for an upgraded copy.
+These commands never overwrite an existing file. Migration never starts workers.
 Only --record-db writes chat history. Use a dedicated trial file.
 Optional workers prepare pending jobs. Use --learn-new for creation only or
 --learn-evolve to also reinforce, refine and supersede existing memories.
@@ -69,6 +71,34 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return errors.New(usage)
 		}
 		return store.Initialize(ctx, *dst)
+	case "migrate":
+		src := fs.String("source", "", "Infinitum SQLite database to read")
+		dst := fs.String("out", "", "new upgraded database (never overwrites)")
+		check := fs.Bool("check", false, "report schema compatibility and backlog without creating a file")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *src == "" || *check == (*dst != "") {
+			return errors.New("migrate requires --source FILE and exactly one of --check or --out NEW_FILE")
+		}
+		var report any
+		var err error
+		if *check {
+			report, err = store.CheckMigration(ctx, *src)
+		} else {
+			report, err = store.Migrate(ctx, *src, *dst)
+		}
+		if err != nil {
+			var sqliteErr interface{ Code() int }
+			if errors.As(err, &sqliteErr) {
+				switch sqliteErr.Code() & 0xff {
+				case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+					return fmt.Errorf("database locked, stop the recording server cleanly before migration: %w", err)
+				}
+			}
+			return err
+		}
+		return json.NewEncoder(out).Encode(report)
 	case "snapshot":
 		src := fs.String("source", "", "source SQLite database")
 		dst := fs.String("out", "", "new standalone snapshot")

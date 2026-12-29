@@ -1,5 +1,5 @@
 // Package store reads Infinitum snapshots and provides opt-in recording and
-// learning on a dedicated database. Only Initialize creates an empty schema.
+// learning on a dedicated database. Explicit database creation and migration publish new files only.
 // Opening a store never migrates it or claims existing Python jobs.
 package store
 
@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 
 	"modernc.org/sqlite"
@@ -193,6 +194,13 @@ func publishNew(ctx context.Context, dest string, build func(string) error) erro
 	target, err := filepath.Abs(dest)
 	if err != nil {
 		return err
+	}
+	// A new file named like another database's absent journal could be
+	// overwritten by SQLite or interfere with that database's recovery.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if strings.HasSuffix(target, suffix) {
+			return fmt.Errorf("reserved SQLite sidecar suffix %s", suffix)
+		}
 	}
 	if err = noSidecars(target); err != nil {
 		return err

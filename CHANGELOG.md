@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added [Go database migration](docs/GO_MIGRATION.md). Use `migrate --source FILE --check` to check compatibility and count outstanding jobs. Use `--out NEW_FILE` to create a verified copy with evidence backfills and rebuilt FTS5. The importer leaves job ownership and the original database intact.
+- Added [Python migration and recovery comparisons](parity/migration.py) to `make go-check` and an optional Linux interruption drill. New database outputs reject filenames ending in a SQLite journal or WAL sidecar suffix.
 - Added [live consolidation eligibility](docs/API.md#eligibility-snapshot) to Go status. Operators can see how many topics passed each check and compare thresholds without stopping the recorder or changing the configuration.
 - Added [`infinitum init --out NEW_FILE`](docs/GO_HTTP.md#start-empty) to create an empty Go trial database with FTS5. Existing files are preserved. The [schema comparison](parity/initialize.py) checks a recording and learning round trip through Python.
 
