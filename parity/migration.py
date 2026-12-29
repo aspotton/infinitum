@@ -172,23 +172,34 @@ def interrupt(binary, tmp):
         INSERT INTO memory_sources SELECT id,id FROM memories;
         """)
 
+    cmd = [binary, "migrate", "--source", src, "--out", out]
+    retry = interrupt_and_retry(cmd, src, out, "snapshot.db-wal")
+    require(retry["verified_source_rows"] == 109559 + 1961 * 2, "retry copy failed")
+    require(retry["observations_added"] == retry["sessions_attributed"] == retry["fts5_rows"] == 1961,
+            "retry lost evidence")
+    print("PASS retry verified 113481 original rows and rebuilt 1961 observations")
+
+
+def interrupt_and_retry(cmd, src, out, watch):
+    """Kill disposable processes only after the private copy has received data."""
+    tmp = out.parent
+
     def digest():
         with src.open("rb") as f:
             return hashlib.file_digest(f, "sha256").digest()
 
     before = digest()
-    cmd = [binary, "migrate", "--source", src, "--out", out]
     for sig in (signal.SIGTERM, signal.SIGKILL):
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:
                 deadline = time.monotonic() + 60
                 while child.poll() is None and time.monotonic() < deadline:
-                    if any(p.stat().st_size > 3_000_000 for p in tmp.glob(".infinitum-db-*/snapshot.db-wal")):
+                    if any(p.stat().st_size > 3_000_000 for p in tmp.glob(f".infinitum-db-*/{watch}")):
                         child.send_signal(sig)
                         break
                     time.sleep(0.003)
                 else:
-                    raise RuntimeError("missed the private WAL write window")
+                    raise RuntimeError("missed the private copy write window")
                 stdout, stderr = child.communicate(timeout=60)
             finally:
                 if child.poll() is None:
@@ -199,12 +210,10 @@ def interrupt(binary, tmp):
             require(b"canceled" in stderr and not list(tmp.glob(".infinitum-db-*")), "unclean SIGTERM")
         else:
             require(child.returncode == -signal.SIGKILL, "expected forced termination")
-        print("PASS", sig.name, "during import left original intact and no published file")
+        print("PASS", sig.name, "during", cmd[1], "left original intact and no published file")
     retry = json.loads(subprocess.check_output(cmd, timeout=180))
-    require(retry["verified_source_rows"] == 109559 + 1961 * 2 and digest() == before, "retry copy failed")
-    require(retry["observations_added"] == retry["sessions_attributed"] == retry["fts5_rows"] == 1961,
-            "retry lost evidence")
-    print("PASS retry verified 113481 original rows and rebuilt 1961 observations")
+    require(digest() == before, "retry changed the source")
+    return retry
 
 
 def main():

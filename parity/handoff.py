@@ -18,7 +18,7 @@ from infinitum.models import Event, Memory
 from . import consolidation as C
 from . import learning as L
 from .compare import require
-from .migration import rows
+from .migration import interrupt_and_retry, rows
 from .reference import verify
 
 TOPIC = "office-location"
@@ -153,9 +153,31 @@ def workers(binary, tmp, db, foreign, adopted):
     print("PASS Go processed both adopted jobs once, retained unrelated rows and restarted without duplicate work")
 
 
+def interrupt(binary, tmp):
+    src = asyncio.run(seed(tmp / "source.db"))
+    with closing(sqlite3.connect(src)) as c, c:
+        c.execute("""
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50000)
+            INSERT INTO events(id,session_id,event_type,content,created_at)
+            SELECT i,'synthetic','message.user',hex(zeroblob(320)),'2026-01-01T00:00:00+00:00' FROM n
+        """)
+    base = [binary, "handoff", "--source", src, *FLAGS]
+    plan = invoke(*base, "--check")
+    out = tmp / "retry.db"
+    cmd = [*base, "--out", out, "--confirm", plan["plan_id"]]
+    retry = interrupt_and_retry(cmd, src, out, "snapshot.db")
+    require(retry["adopted_jobs"] == 2 and retry["adopted_updates"] == 1, "partial handoff")
+    with closing(sqlite3.connect(out)) as c:
+        require(c.execute("SELECT count(*) FROM meta WHERE key GLOB 'go_handoff_job|*'").fetchone() == (2,),
+                "missing or duplicate handoff receipt")
+        require(c.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "damaged retry copy")
+    print("PASS retry applied the reviewed plan and wrote exactly two audit records")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/infinitum"))
+    parser.add_argument("--interrupt", action="store_true", help="also interrupt two Linux backup processes")
     args = parser.parse_args()
     binary = args.binary.resolve()
     verify()
@@ -169,6 +191,9 @@ def main():
         for table in ("memories", "memory_observations", "memory_observation_sources", "memory_sources"):
             require(original[table] == processed[table], f"unexpected change to {table}")
         require(len(original["topic_updates"]) == 1, "rollback source lost its dirty update")
+    if args.interrupt:
+        with TemporaryDirectory(prefix="infinitum-handoff-stop-") as name:
+            interrupt(binary, Path(name))
 
 
 if __name__ == "__main__":
