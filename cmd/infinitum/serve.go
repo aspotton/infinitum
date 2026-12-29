@@ -23,7 +23,7 @@ var version = "dev"
 func serve(ctx context.Context, args []string, log io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	path := fs.String("snapshot", "", "existing standalone backup from infinitum snapshot")
-	record := fs.String("record-db", "", "append chat history to a dedicated writable database copy (learning off by default)")
+	record := fs.String("record-db", "", "append chat history to an existing dedicated trial database (learning off by default)")
 	workers := fs.Int("job-workers", 0, "prepare learning jobs on --record-db (1-16 workers, default off, extraction requires a learning flag)")
 	source := fs.String("source", "", "take a temporary online backup from this live SQLite file")
 	settings := fs.String("config", os.Getenv("INFINITUM_CONFIG"), "Infinitum YAML settings")
@@ -167,6 +167,9 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	if *record != "" {
 		mode = "recording chat history"
 		db, err = store.OpenRecorder(*record)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w. Check --record-db or use snapshot --source FILE --out NEW_FILE for a copy or init --out NEW_FILE for an empty trial", err)
+		}
 	} else {
 		db, err = store.Open(*path)
 	}
