@@ -37,7 +37,7 @@ Full release history lives in [CHANGELOG.md](CHANGELOG.md).
 
 ### Go development build
 
-See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), [upgrading an existing store](docs/GO_MIGRATION.md), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
+See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), [upgrading an existing store](docs/GO_MIGRATION.md), [reviewing outstanding jobs](docs/GO_HANDOFF.md), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
 
 ## What it does
 

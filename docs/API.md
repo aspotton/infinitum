@@ -46,6 +46,8 @@ Read-only consolidated diagnostics: everything `/health` reports, plus store, qu
 
 `store` counts only active memories (`episodic_share` is the episodic fraction of actives, `created_7d` memories created in the last 7 days). `jobs` is the durable queue by state. `consolidation_7d` aggregates `consolidation.pass` events from the last 7 days (executed and no-op passes, plus total memories merged). `skips.episodic_total` is the lifetime count of episodic duplicate-skip guard hits; it is a best-effort diagnostic (a retried learn job can re-count a skip), not a precise ledger.
 
+For a whole-store inventory use [`handoff --check`](GO_HANDOFF.md#read-the-inventory) after stopping the recorder. Go's live summary and consolidation queues count enrolled work. An unenrolled job can block scheduling even when a live queue reports zero pending jobs. The offline command introduces no HTTP route.
+
 #### Go summary diagnostics
 
 In [evolution mode](GO_HTTP.md#evolve-existing-memories), `GET /status` reports `topic_summaries_enabled`. When true, `jobs.summaries` contains the following fields. No topic names, prompt text or provider response bodies are exposed by these counters.

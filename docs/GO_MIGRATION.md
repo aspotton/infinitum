@@ -45,6 +45,10 @@ For an older schema, use a consistent private backup made with the original writ
 - `jobs.pending_or_running_with_go_marker` counts rows with a Go enrollment key for that job type. Presence of a key alone does not establish a valid claim. The companion `pending_or_running_without_go_marker` includes legacy work. Their sum equals `pending + running`. The importer preserves leases, payloads, attempts, errors and markers. It never starts a worker, transfers ownership, retries or drops a job.
 - Preflight runs SQLite quick and foreign key checks plus vector storage, dimension and event header checks. `inspect` additionally decodes event bodies and vectors. On a current source you can run `snapshot` and `inspect` on a separate baseline backup of the same stopped source. Compare `events_sha256`, `vectors_sha256`, jobs and counts with the upgraded output. Account for new observations, links and the session marker. A baseline from an earlier day may legitimately differ.
 
+## Review surviving work
+
+After `inspect`, check [job ownership](GO_HANDOFF.md) on the stopped copy. `migrate` preserves all queue records. `handoff --check` distinguishes existing Go modes, unassigned changes, failed jobs and work left with the original owner. Only the separate confirmed handoff command can transfer eligible topic jobs, and it always writes another new file.
+
 ## Exercise and roll back
 
 After checking the output, try retrieval first. Use this just for the test client.

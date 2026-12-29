@@ -209,6 +209,8 @@ Keep [eligibility diagnostics](docs/API.md#eligibility-snapshot) and selection i
 
 For [existing Go stores](docs/GO_MIGRATION.md), keep migration explicit and copy-only. Review the [accepted layouts](internal/store/migration_schema.go) and update [the comparison with Python](parity/migration.py) on schema changes. Never infer job ownership from successful import. On Linux use `.venv/bin/python3 -m parity.migration --binary build/infinitum --interrupt` to exercise mid-copy termination and retry.
 
+For [queue handoff](docs/GO_HANDOFF.md), preserve the separation between migration, explicit topic enrollment and actual worker claims. Keep unsupported and attempted jobs untouched. Run [the Python to Go handoff drill](parity/handoff.py) with `--interrupt` on Linux. Test changes to dirty markers, job payloads or permissions against stale plans, duplicate owners and late claims.
+
 ## Roadmap direction
 
 Read `docs/ROADMAP.md` before implementing larger features. The recommended next-release order is the evidence-ranked **Immediate next work (N1–N7)** section in `docs/ROADMAP.md` (topic canonicalization and FTS-first retrieval candidates are implemented; live embeddings/tools decision, evidence features in ranking, outcome signals v0, history/event drill-down tools, PROJECT-vs-GLOBAL hard eligibility remain); N2's `extra_predicate_sql` candidate seam is where N7's eligibility predicate drops in. Key future work includes:
