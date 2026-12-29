@@ -98,6 +98,32 @@ In evolution mode `GET /status` reports `consolidation_enabled`. When enabled, `
 
 Process counts reset on restart. The separate `consolidation_7d` rollup survives. A zero-merge pass may still have advanced the checkpoint. Inspect `consolidation.pass` and `consolidation.conflict` on a stopped private copy for details. Conflict events can contain memory text. Status reports counts only.
 
+##### Eligibility snapshot
+
+With consolidation enabled, `jobs.consolidation.eligibility` is `null` until the first successful sweep. It describes the most recent successful sweep **before** its one possible enqueue. Even when a job finishes immediately, the selection remains visible until the next sweep. Use `queue` for current Go work and `passes` for completed passes. Restarting resets the snapshot. A failed sweep leaves the last successful snapshot intact and increments `jobs.store_errors` during normal operation.
+
+| Field | Meaning |
+| --- | --- |
+| `as_of` | UTC scheduler time at selection. With `--now` the scheduler starts at the supplied instant and advances for leases and sweeps. |
+| `min_changed`, `interval_seconds` | Effective configuration for this sweep |
+| `active_memories` | All active rows at selection, including those without a name |
+| `topics`, `singleton_topics` | Distinct nonempty active names and the subset with one row, including recent checkpoints |
+| `max_changed_outside_interval_with_multiple_memories` | Largest changed count among named, multi-row topics outside the interval, including busy ones. Zero if none changed. |
+| `eligible_at_min_changed` | Counts at hypothetical thresholds `2`, `4`, `6`, `8`. Each retains the interval, two-row minimum and busy-topic exclusions. No writes or model calls arise from these estimates. |
+
+Each nonempty topic contributes to the **first matching** row below. These six counts sum to `topics`. A change is an active row created or updated strictly after the last consolidation checkpoint. With no checkpoint all ordinary dated rows count.
+
+| Field | Test |
+| --- | --- |
+| `interval` | Checkpoint newer than the interval cutoff |
+| `one_active_memory` | One active row after the interval check |
+| `below_min_changed` | Fewer changed rows than `min_changed` |
+| `already_queued_go` | A pending or running job has Go enrollment, even if an unenrolled one also exists |
+| `blocked_by_unenrolled_job` | Only pending or running jobs without Go enrollment, such as copied Python work |
+| `eligible_now` | Available for new scheduling at the configured threshold |
+
+A job can block selection even if its retry time is in the future. A busy topic below the configured threshold counts under `below_min_changed` and remains excluded from all projections. A continuation uses its existing job and can run with zero newly eligible topics. See [trial examples](GO_HTTP.md#explain-an-idle-sweep).
+
 ### `GET /memory`
 
 Lists memories. Optional `status` query parameter.

@@ -79,6 +79,8 @@ Compression and completed-job cleanup use fixed bounds. See the [lifecycle rules
 
 ## Go consolidation settings
 
+The [eligibility snapshot](API.md#eligibility-snapshot) uses the configured values and estimates the effect of four alternate thresholds. It requires no extra flag. Compare projected counts before testing changes on a separate copy. Neither the threshold nor the interval changes which rows can merge inside a cluster.
+
 The [Go consolidation trial](GO_HTTP.md#consolidate-topics) uses the [periodic settings](#periodic-consolidation-controls) and requires `--consolidate --learn-evolve` on an existing `--record-db` with positive `--job-workers`. Enable both `memory.enabled` and `learning.enabled`. Startup rejects a missing `learning.model` or disabled `learning.consolidation` when explicitly requested. An old Python YAML alone cannot start it.
 
 | Learning key | Default | Go trial limits |

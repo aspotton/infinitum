@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added [live consolidation eligibility](docs/API.md#eligibility-snapshot) to Go status. Operators can see how many topics passed each check and compare thresholds without stopping the recorder or changing the configuration.
+- Added [`infinitum init --out NEW_FILE`](docs/GO_HTTP.md#start-empty) to create an empty Go trial database with FTS5. Existing files are preserved. The [schema comparison](parity/initialize.py) checks a recording and learning round trip through Python.
+
 - Added [opt-in topic consolidation](docs/GO_HTTP.md#consolidate-topics) to the Go evolution trial. A bounded proposal can merge near-duplicates within a topic or flag conflicts for review. Commits preserve evidence, reject stale proposals, and checkpoint progress with the audit events.
 - Added [offline consolidation comparisons](parity/consolidation.py) to `make go-check` covering the Python prompt, evidence fingerprints, conflicts, interrupted calls, concurrent reinforcement, oversized topics and vector refresh.
 

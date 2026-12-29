@@ -205,6 +205,8 @@ Learning and summary jobs must retain enrollment and claim checks. Keep model ca
 
 [Topic consolidation](docs/GO_PORT.md#topic-consolidation) accepts at most one proposal response per page. Preserve the claim, page and checkpoint checks, retain predecessor evidence, and compare against [the offline consolidation suite](parity/consolidation.py).
 
+Keep [eligibility diagnostics](docs/API.md#eligibility-snapshot) and selection in the same sweep. Publish aggregates only after commit and keep scans out of status requests. See [the topic investigation](docs/ROADMAP.md#topic-fragmentation-and-consolidation) before changing grouping rules. When editing [the fresh Go schema](internal/store/schema.sql), run [the initialization comparison](parity/initialize.py). Keep creation explicit and preserve existing files.
+
 ## Roadmap direction
 
 Read `docs/ROADMAP.md` before implementing larger features. The recommended next-release order is the evidence-ranked **Immediate next work (N1–N7)** section in `docs/ROADMAP.md` (topic canonicalization and FTS-first retrieval candidates are implemented; live embeddings/tools decision, evidence features in ranking, outcome signals v0, history/event drill-down tools, PROJECT-vs-GLOBAL hard eligibility remain); N2's `extra_predicate_sql` candidate seam is where N7's eligibility predicate drops in. Key future work includes:
