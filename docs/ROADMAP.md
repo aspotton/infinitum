@@ -22,16 +22,29 @@ The Go migration has a separate sequence from the product phases below. The [Pyt
 | 9a | Implemented | [Live consolidation eligibility](API.md#go-consolidation-diagnostics) and read-only threshold projections. Reproduce the [fragmentation investigation](#topic-fragmentation-and-consolidation) without a live model. |
 | 10a | Implemented | [Fresh Go databases](GO_PORT.md#fresh-databases). Verify schema parity, refusal to overwrite, and an evidence round trip through Python. |
 | 10b | Implemented | [Copy-only database migration](GO_MIGRATION.md). Check a committed SQLite view, import supported layouts, compare all application rows, backfill evidence and rebuild FTS. [Test](../parity/migration.py) rollback, interruption, rerun, backup and Python reopen. |
-| 10c | In progress | **Production transition.** The importer reports job markers and the synthetic backup drill passes. Complete the [remaining transition work](#production-transition) before moving a live writer. |
+| 10c | In progress | **Production transition.** [Queue review and limited topic handoff](GO_HANDOFF.md) are implemented. Backup and recovery are tested on fixtures. Complete the [remaining transition work](#production-transition) before moving a live writer. |
 
 Use [the trial guide](GO_HTTP.md) for local validation and [the cutover checklist](GO_PORT.md#before-switching-the-live-writer) before changing the live writer.
 
 ### Production transition
 
-1. **Next, account for outstanding jobs.** Use [the migration report](GO_MIGRATION.md#read-the-report) on a stopped copy. Go preserves pending and running Python jobs without claiming them. Leaving an unenrolled job behind can block a topic indefinitely. Compare the [Python recovery tests](../tests/test_job_recovery.py) with Go's [preparation](../internal/store/jobs.go), [learning](../internal/store/learn.go), summary and consolidation queues. Start with a documented drain under the owning runtime. For anything that cannot drain, design explicit, auditable decisions per job type. A plain import must never grant enrollment. Seed pending, running, overdue, failed, unknown and already enrolled work in one fixture. Test repeat attempts, interrupted handoff, late completion and rollback. Require one outcome per accepted job, no duplicate evidence and untouched unsupported rows.
-2. **Close the HTTP gaps.** Inventory the [OpenAI](../src/infinitum/routes/openai.py), [memory](../src/infinitum/routes/memory.py) and [admin](../src/infinitum/routes/admin.py) routes against [the Go trial](GO_HTTP.md), including request diagnostics and administrative writes. Add fixture comparisons for supported endpoints, malformed inputs, pagination, retrieval after writes and evidence preservation. Keep administrative mutation disabled until the invariants hold. Exercise streaming, tools, cancellation and retries with the real clients.
+1. **Queue handoff implemented for untouched topic work.** [Drain the original owner](GO_HANDOFF.md#drain-the-original-queue) and check the stopped copy. A copied consolidation can block a topic indefinitely. Review `unresolved_jobs` and `unassigned_updates`. Transfer only eligible pending summaries and initial consolidations to a new file with an explicit model and confirmed plan. Preserve unenrolled chats, retries, running jobs, failures, unknown types and existing Go enrollment. [Run the handoff drill](../parity/handoff.py) with `--interrupt` on Linux. Verify one outcome per adopted job and no duplicate evidence after restart. If a chat cannot drain, investigate its original evidence and permissions in isolation. No automated chat adoption is authorized by a database import.
+2. **Next, close the read-only HTTP gaps.** Compare the [Python admin routes](../src/infinitum/routes/admin.py), [memory routes](../src/infinitum/routes/memory.py) and [OpenAI routes](../src/infinitum/routes/openai.py) with [the Go router](../internal/proxy/service.go). Follow the [route inventory](#go-http-coverage) below. Reuse the pinned Python fixtures and scripted loopback upstream. Keep administrative writes disabled during this step.
 3. **Rehearse a writer switch.** The automated comparison reopens a backup with the Python database layer. Repeat on a private realistic copy, run full runtime recovery with isolated endpoints, compare decoded event and vector digests, verify job outcomes and measure downtime. Prove how to preserve post-switch writes during rollback before changing a live deployment. Keep the Python release available throughout.
 4. **Package and release.** Validate the Linux amd64 and arm64 single binaries and container images with existing configuration, mounted data, permissions, signal handling and a clean restart. Test upgrading and reverting a release tag.
+
+### Go HTTP coverage
+
+| Surface | Current Go coverage | Next comparison |
+| --- | --- | --- |
+| `GET /health`, `GET /status` | Available with runtime-specific diagnostics | Preserve Go fields and distinguish whole-store totals from enrolled worker counts. |
+| `GET /v1/models`, `POST /v1/chat/completions` | Proxy available | Exercise real clients, streaming cancellation, private tools and request controls. |
+| `GET /memory/{id}`, `POST /memory/search` | Available | Compare evidence, missing IDs, temporal views and scan-cap diagnostics. |
+| `GET /request-context` | Missing | Resolve headers, derived project, parent session and subsession without a model call. |
+| `GET /events`, `GET /topics`, `GET /memory` | Missing | Compare filtered lists, compressed event decoding, ties, `X-Next-Cursor`, invalid cursors, rejected offsets and limit bounds on a standalone backup and a recorder. |
+| `POST /memory`, `DELETE /memory/{id}` | Explicitly refused | Separate opt-in milestone. Test manual evidence with a null session, embedding failure, archival, FTS and session cache invalidation. |
+
+For each read endpoint run the same requests on both runtimes via [the HTTP comparison](../parity/http_contract.py). Check status codes, bodies, pagination headers, zero upstream calls for local diagnostics and unchanged database rows. Keep the trial on a trusted interface. Request provenance does not isolate users or projects.
 
 ## Topic fragmentation and consolidation
 

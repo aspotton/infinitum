@@ -50,6 +50,10 @@ Start the trial after a successful initialization. Use the same command for rest
 
 For older layouts or a recovery rehearsal, follow the [migration and rollback guide](GO_MIGRATION.md). Stop any recorder holding the source first. Use `migrate --source FILE --check` for a compatibility and queue report. With `--out NEW_FILE` in place of `--check`, the importer builds a verified copy suitable for `--snapshot` or `--record-db`. Leave the original file available for rollback. Already using a current trial? You can restart it directly.
 
+## Review copied jobs
+
+Run [`handoff --check`](GO_HANDOFF.md) on a stopped trial before switching writers. Prefer draining the queue with the original owner. For untouched Python summaries and initial consolidations, the separate handoff command can enroll reviewed work on a new copy. Server flags alone do not transfer ownership. Keep unenrolled chats with their original owner.
+
 ## Record chat history
 
 **Use a separate copy.** The file passed to `--record-db` is modified in place. Never point it at the live Python database. The YAML database path does not select the recording file. The copy contains existing history plus new original messages, model replies and tool evidence. Treat it as sensitive data. Keep the trial directory private.
@@ -231,7 +235,7 @@ For a deterministic check, run `.venv/bin/python3 -m parity.summaries --binary b
 
 ### Pause and recover
 
-Restart without `--topic-summaries` to pause refreshes. Evolution can still clear stale summary text when a fact changes. Restart with both flags to resume owned work. The worker processes changes marked while the flag was enabled. It leaves copied Python jobs and unrelated older changes alone. Enabling the flag does not summarize every existing topic.
+Restart without `--topic-summaries` to pause refreshes. Evolution can still clear stale summary text when a fact changes. Restart with both flags to resume owned work. The worker processes enrolled changes, including any [explicitly transferred](GO_HANDOFF.md#preview-a-specific-transfer) on a handoff copy. It leaves unenrolled Python jobs and unrelated older changes alone. Enabling the flag does not summarize every existing topic.
 
 A model transport failure follows the learning retry budget. An empty answer uses a bounded fallback from active facts. A terminal failure leaves the changes pending for a future edit to the topic. Inspect `queue.failed` and `queue.dirty` together. A subsequent successful job can drain the dirty rows while the historical failed row remains.
 

@@ -152,6 +152,12 @@ func planMigration(ctx context.Context, tx *sql.Tx, source string) (MigrationPla
 // CheckMigration performs the same preflight against a disposable in-memory
 // reference schema. No migration or model calls run in this mode.
 func CheckMigration(ctx context.Context, source string) (MigrationPlan, error) {
+	return checkMigration(ctx, source, nil)
+}
+
+// An optional read-only inspection sees exactly the database view whose
+// schema, keys and storage were validated, including committed WAL frames.
+func checkMigration(ctx context.Context, source string, inspect func(*sql.Tx, MigrationPlan) error) (MigrationPlan, error) {
 	var p MigrationPlan
 	abs, err := existing(source)
 	if err != nil {
@@ -174,5 +180,8 @@ func CheckMigration(ctx context.Context, source string) (MigrationPlan, error) {
 		return p, err
 	}
 	p, _, err = planMigration(ctx, tx, abs)
+	if err == nil && inspect != nil {
+		err = inspect(tx, p)
+	}
 	return p, err
 }
