@@ -1,5 +1,5 @@
 // Package store reads Infinitum snapshots and provides opt-in recording and
-// learning on a dedicated database. Only Initialize creates an empty schema.
+// learning on a dedicated database. Explicit database creation and migration publish new files only.
 // Opening a store never migrates it or claims existing Python jobs.
 package store
 
