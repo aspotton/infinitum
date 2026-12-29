@@ -24,7 +24,7 @@ cd "$tmp/$name"
 test "$(./infinitum version)" = "$version"
 ./infinitum init --out "$tmp/trial.db"
 for pass in first restart; do
-    ./infinitum serve --record-db "$tmp/trial.db" --admin-writes --listen 127.0.0.1:0 \
+    env -i PATH="$PATH" ./infinitum serve --record-db "$tmp/trial.db" --admin-writes --listen 127.0.0.1:0 \
         --config config.example.yaml > "$tmp/$pass.log" 2>&1 &
     pid=$!
     for attempt in $(seq 1 100); do

@@ -120,7 +120,7 @@ mcp:
   listen: 127.0.0.1:8901
   max_results: 5
   path: /tools
-  tools: search
+  tools: [search]
 `)
 	t.Setenv("INFINITUM_MCP_TOKEN", "do-not-print")
 	t.Setenv("INFINITUM_MCP_MAX_RESULTS", "8")
@@ -143,4 +143,16 @@ mcp:
 			t.Fatal(arg)
 		}
 	}
+}
+
+// Shell settings for the operator's live service must not affect any CLI
+// fixture. Each test may then opt into its own environment via t.Setenv.
+func TestMain(m *testing.M) {
+	for _, pair := range os.Environ() {
+		key, _, _ := strings.Cut(pair, "=")
+		if strings.HasPrefix(key, "INFINITUM_") {
+			_ = os.Unsetenv(key)
+		}
+	}
+	os.Exit(m.Run())
 }

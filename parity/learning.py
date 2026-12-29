@@ -41,7 +41,6 @@ import asyncio
 import contextlib
 import hashlib
 import json
-import os
 import re
 import socket
 import sqlite3
@@ -71,7 +70,7 @@ from infinitum.tokenizer import TokenCounter
 from . import db_diff
 from .compare import require
 from .db_diff import CLOCK, MODEL, Checkpoint, MemorySpec, Scenario, Turn, _Determinism, diff, dump
-from .http_contract import CHAT, HOST, encode, request, service, upstream_response
+from .http_contract import CHAT, HOST, encode, fixture_environment, request, service, upstream_response
 from .reference import verify
 
 FLAGS = ("--now", CLOCK.isoformat(), "--test-ids", "--tokenizer", "cl100k_base")
@@ -1068,7 +1067,7 @@ def _refused(binary: Path, tmp: Path, database: Path, args: list[str], reason: s
              *, enabled=True) -> None:
     """One --learn-new startup rejection: no serving, no mutation, named cause."""
     before = _digest(database)
-    env = dict(os.environ, INFINITUM_CONFIG="", NO_PROXY=HOST, no_proxy=HOST)
+    env = fixture_environment()
     settings = tmp / "reject.yaml"
     settings.write_bytes(encode({
         "server": {"host": HOST, "port": 1, "log_level": "warning"},

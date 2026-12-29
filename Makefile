@@ -24,6 +24,7 @@ go-parity: go-build
 	$(PYTHON) -m parity.migration --binary build/infinitum
 	$(PYTHON) -m parity.handoff --binary build/infinitum
 	$(PYTHON) -m parity.admin --binary build/infinitum
+	$(PYTHON) -m parity.startup --binary build/infinitum
 	$(PYTHON) -m parity.corpus --both-tokenizers
 	$(PYTHON) -m parity.edges --both-tokenizers
 	$(PYTHON) -m parity.http_contract --binary build/infinitum

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -159,7 +160,33 @@ func Load(path string) (Config, error) {
 // replay and offline database tools, never interpret these controls.
 type ServeSections struct {
 	Runtime map[string]string `yaml:"runtime"`
-	MCP     map[string]string `yaml:"mcp"`
+	MCP     mcpSection        `yaml:"mcp"`
+}
+
+type mcpSection map[string]string
+
+// Keep a single parser for tool names and bounds across all input sources.
+// YAML additionally permits a natural sequence under mcp.tools.
+func (section *mcpSection) UnmarshalYAML(node *yaml.Node) error {
+	var items map[string]yaml.Node
+	if err := node.Decode(&items); err != nil {
+		return err
+	}
+	*section = make(mcpSection)
+	for key, item := range items {
+		var value string
+		if key == "tools" && item.Kind == yaml.SequenceNode {
+			var tools []string
+			if err := item.Decode(&tools); err != nil {
+				return err
+			}
+			value = strings.Join(tools, ",")
+		} else if err := item.Decode(&value); err != nil {
+			return err
+		}
+		(*section)[key] = value
+	}
+	return nil
 }
 
 func LoadServe(path string) (Config, ServeSections, error) {
