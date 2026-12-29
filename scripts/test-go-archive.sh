@@ -17,8 +17,8 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
-name="infinitum-go-v$version-linux-$arch"
-(cd build/dist && sha256sum -c SHA256SUMS)
+name="infinitum-$version-linux-$arch"
+sh scripts/check-assets.sh "$version"
 tar -xzf "build/dist/$name.tar.gz" -C "$tmp"
 cd "$tmp/$name"
 test "$(./infinitum version)" = "$version"
@@ -29,10 +29,8 @@ grep -q '"infinitum_memory_search"' "$tmp/settings.json"
 test ! -e ./infinitum-go.db
 ./infinitum init --out "$tmp/trial.db"
 for pass in first restart; do
-    cfg=config.example.yaml
-    if [ "$pass" = restart ]; then cfg=config.go.example.yaml; fi
     env -i PATH="$PATH" ./infinitum serve --record-db "$tmp/trial.db" --admin-writes --listen 127.0.0.1:0 \
-        --config "$cfg" > "$tmp/$pass.log" 2>&1 &
+        --config config.go.example.yaml > "$tmp/$pass.log" 2>&1 &
     pid=$!
     for attempt in $(seq 1 100); do
         if grep -q 'listening on' "$tmp/$pass.log"; then break; fi
