@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -138,6 +139,7 @@ type SummaryMemory struct {
 // SummaryBatch holds a bounded snapshot. All reads finish and release SQLite
 // before the worker issues the model request.
 type SummaryBatch struct {
+	generation            uint64
 	local                 bool
 	Topic, Model, Current string
 	Count                 int
@@ -162,6 +164,7 @@ func (q *Queue) ClaimSummary(ctx context.Context, now time.Time, lease time.Dura
 		return nil, nil
 	}
 	var b SummaryBatch
+	b.generation = q.store.Generation()
 	c := &b.claim
 	stamp := ISOTime(now)
 	err = tx.QueryRowContext(ctx, claimSummary, stamp, stamp, ISOTime(now.Add(-lease))).Scan(&c.ID, &c.Payload, &c.Attempts, &c.locked, &b.bound)
@@ -254,6 +257,18 @@ func (q *Queue) FinishSummary(ctx context.Context, b *SummaryBatch, result Summa
 		if bound != b.bound {
 			stale = true
 			return fenceRows(ctx, tx, "UPDATE jobs SET status='pending',locked_at=NULL"+summaryFence, c.ID, c.locked)
+		}
+		// Manual changes invalidate the corpus without enrolling any summary
+		// work. Recheck the bounded inputs before publishing a late response.
+		if b.Valid() && q.store.Generation() != b.generation {
+			current := SummaryBatch{Topic: b.Topic}
+			if err := current.read(ctx, tx, q.summaries.cfg); err != nil {
+				return err
+			}
+			if current.Count != b.Count || current.Current != b.Current || !slices.Equal(current.Active, b.Active) || !slices.Equal(current.Changed, b.Changed) {
+				stale = true
+				return fenceRows(ctx, tx, "UPDATE jobs SET status='pending',locked_at=NULL,attempts=0"+summaryFence, c.ID, c.locked)
+			}
 		}
 		if reason != "" {
 			if retry.IsZero() {

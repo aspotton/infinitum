@@ -449,6 +449,10 @@ func newID(prefix string) (string, error) {
 }
 
 func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow, stamp string) (string, error) {
+	return createWithEvidence(ctx, tx, s, row, stamp, "user_assertion")
+}
+
+func createWithEvidence(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow, stamp, kind string) (string, error) {
 	if !jsonValid(row.Meta) {
 		return "", errors.New("invalid memory metadata")
 	}
@@ -473,7 +477,7 @@ func createMemoryTx(ctx context.Context, tx *sql.Tx, s *Snapshot, row MemoryRow,
 		row.Importance, row.Confidence, 1, stamp, stamp, row.Meta, row.From, row.Until, observed); err != nil {
 		return "", err
 	}
-	inserted, err := recordEvidence(ctx, tx, memoryID, row, stamp, row.Confidence)
+	inserted, err := recordObservation(ctx, tx, memoryID, row, stamp, row.Confidence, kind, 1)
 	if err != nil {
 		return "", err
 	}

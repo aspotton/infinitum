@@ -22,6 +22,12 @@ flowchart TD
 
 ### Go recording trial
 
+The Go runtime implements all application HTTP routes. [Local list handlers](../internal/proxy/pages.go) use stable SQLite keysets. Memory pages read their source links in the same transaction. Event pages release the connection before decompression. A generation number protects cached retrieval, embedding dimensions and session context.
+
+[Manual edits](../internal/store/admin.go) require `--admin-writes` on a recorder. Creation validates immutable sources before embedding. It commits memory, source links, one sessionless observation, FTS and any valid vector together. A fresh store records completion of the empty legacy session backfill before adding sourced manual evidence. Existing unassigned sourced evidence requires migration first. Archival preserves the evidence and vector, removes the FTS row and clears any affected active summary. A [summary worker](../internal/store/summary.go) rechecks its bounded inputs after concurrent corpus changes so a late answer cannot republish archived material. Manual edits never enroll new model jobs.
+
+The [writer switch procedure](GO_CUTOVER.md) uses separate stores and one writer at a time.
+
 The [Go importer](GO_PORT.md#existing-databases) opens a private destination with the embedded schema and attaches the source read-only. Validation, copying, evidence backfills, FTS reconstruction and verification share one transaction. Publication happens after the connection closes and the standalone file passes a reopen check. No queue recovery, topic renaming or model calls occur during import.
 
 The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database prepared by [`init`](GO_PORT.md#fresh-databases), `snapshot` or [`migrate`](GO_MIGRATION.md). It never creates a store during server startup. The foreground path records `requests`, `events` and `request_memories`. The recorder holds an exclusive SQLite connection for the trial. Each transaction ends before the next network call.

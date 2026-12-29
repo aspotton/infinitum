@@ -196,3 +196,26 @@ func TestSummaryTransactionRollback(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+func TestAdminArchiveInvalidatesPendingSummary(t *testing.T) {
+	cfg := config.Defaults().Learning.Summary
+	cfg.Min, cfg.Debounce = 1, 0
+	q := summaryStore(t, cfg)
+	a, err := q.store.OpenAdmin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := summaryEdit(t, q, "earlier", evoClock, nil)
+	summaryEnd(t, q, summaryTake(t, q, evoClock, 1), "contains earlier", evoClock, false)
+	summaryEdit(t, q, "newer", evoClock, nil)
+	batch := summaryTake(t, q, evoClock, 1)
+	if err = a.Archive(t.Context(), old.ID, evoClock); err != nil {
+		t.Fatal(err)
+	}
+	summaryEnd(t, q, batch, "contains earlier and newer", evoClock, true)
+	retry := summaryTake(t, q, evoClock, 1)
+	if retry.Current != "" || retry.Count != 1 || retry.Attempts() != 1 || len(retry.Active) != 1 || retry.Active[0].Content != "newer" {
+		t.Fatal(retry)
+	}
+	summaryEnd(t, q, retry, "only newer", evoClock, false)
+}

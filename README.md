@@ -13,7 +13,7 @@
 
 </div>
 
-Infinitum is a standalone Python 3 memory and context runtime for AI agents and LLM applications. It exposes an OpenAI-compatible API, maintains durable event-sourced memory, learns and consolidates useful long-term context, and injects only the most relevant memory into each request.
+Infinitum is a standalone memory and context runtime for AI agents and LLM applications. It exposes an OpenAI-compatible API, maintains durable event-sourced memory, learns and consolidates useful long-term context, and injects only the most relevant memory into each request.
 
 ## Why Infinitum exists
 
@@ -35,9 +35,19 @@ Full release history lives in [CHANGELOG.md](CHANGELOG.md).
 - **Python package:** `infinitum`
 - **CLI:** `infinitum`
 
-### Go development build
+### Go single binary
 
-See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), [upgrading an existing store](docs/GO_MIGRATION.md), [reviewing outstanding jobs](docs/GO_HANDOFF.md), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
+The Go runtime covers all 12 application routes, including chat, streaming, history and manual memory management. Build with Go 1.26 or newer. No Python installation is needed to run it. The Python runtime remains available for comparison and rollback.
+
+```sh
+make go-build
+./build/infinitum version
+./build/infinitum serve --source "$HOME/infinitum.db" --config "$HOME/infinitum.yaml"
+```
+
+That starts a read-only snapshot on `127.0.0.1:8789`. Use a trusted host. For a writable service follow the [installation, single-writer and rollback guide](docs/GO_CUTOVER.md). Manual writes require `--record-db FILE --admin-writes`. Background learning has separate controls. Run `make go-package-check` to produce checked Linux amd64 and arm64 archives under `build/dist`. Release automation publishes a [separate Go image](docs/DOCKER.md#go-image) alongside the Python image.
+
+See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), [upgrading an existing store](docs/GO_MIGRATION.md), [reviewing outstanding jobs](docs/GO_HANDOFF.md), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) tracks release and live validation.
 
 ## What it does
 

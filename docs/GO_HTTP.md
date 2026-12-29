@@ -1,6 +1,6 @@
 # Try the Go proxy alongside Python
 
-Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Evolution supports independent flags for [summary refresh](#refresh-topic-summaries), [maintenance](#run-maintenance) and [consolidation](#consolidate-topics). Administrative memory writes remain disabled. Choose exactly one database input.
+Keep Python running on its existing database. Point one test client at `http://127.0.0.1:8789/v1`. Go can read a private snapshot, record history, prepare jobs, [create new memories](#learn-new-memories) or [evolve existing memories](#evolve-existing-memories). Evolution supports independent flags for [summary refresh](#refresh-topic-summaries), [maintenance](#run-maintenance) and [consolidation](#consolidate-topics). Manual memory writes are [opt-in](#manage-memory). See the [writer switch guide](GO_CUTOVER.md) before promoting a trial. Choose exactly one database input.
 
 | Serve option | Database | Chat history |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ Keep Python running on its existing database. Point one test client at `http://1
 
 ## Start the trial
 
-From a checkout, run `make go-build` with Go 1.26 or newer. From the Linux archive, verify the checksums with `sha256sum -c SHA256SUMS` inside the extracted directory. Substitute `./linux-amd64/infinitum` on x86-64 or `./linux-arm64/infinitum` on ARM64 for the binary below. Only the binary is required at runtime.
+From a checkout, run `make go-build` with Go 1.26 or newer. For release archives, [verify the package](GO_CUTOVER.md#install) before extraction and substitute the extracted executable for `./build/infinitum` below.
 
 Use the **host paths** to your SQLite file and YAML. Export any variables the YAML references in the same shell. Check that `upstream.base_url` points directly at the trusted model gateway with its API prefix, typically ending in `/v1`. Pointing it at either Infinitum instance can cause duplicate injection, unexpected writes or a loop. Docker service names may need to be replaced with addresses the host can reach.
 
@@ -94,6 +94,33 @@ Press Ctrl+C to release the database. Check the persisted totals without printin
 ```
 
 These totals include the original backup. To return to Python, restore the client's original URL. Go trial records stay in the copy. No history or jobs are synchronized to the live database.
+
+## Manage memory
+
+`GET /memory`, `/topics`, `/events` and `/request-context` are available in all modes. Test on a private store. The following commands display potentially sensitive data.
+
+```sh
+url=http://127.0.0.1:8789
+curl -fsS -i "$url/memory?limit=2&status=active"
+curl -fsS "$url/topics?limit=2"
+curl -fsS "$url/events?limit=2"
+curl -fsS -H 'X-Infinitum-Cwd: /work/demo' "$url/request-context"
+```
+
+To test manual creation and archive, stop the recorder. Restart it with `--admin-writes` added to its existing `--record-db` command. The flag is independent of worker and learning options. In a second terminal run this against the disposable trial only.
+
+```sh
+set -e
+url=http://127.0.0.1:8789
+id=$(curl -fsS -H 'Content-Type: application/json' \
+  -d '{"topic":"test","content":"Bluejay staging uses Podman Quadlet."}' \
+  "$url/memory" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -fsS "$url/memory/$id"
+curl -fsS -X DELETE "$url/memory/$id"
+curl -fsS "$url/memory/$id"
+```
+
+Check for a `manual_admin` observation with a null session and then `status=archived` with evidence retained. Use [the API notes](API.md#go-management-routes) for validation, cursor and cache behavior. Omit `--admin-writes` on restart to disable these mutations.
 
 ## Prepare learning jobs
 

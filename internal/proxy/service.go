@@ -33,6 +33,7 @@ type object = map[string]json.RawMessage
 type fields = map[string]any
 
 type Server struct {
+	admin                                      *store.Admin
 	jobs                                       *jobs.Pool
 	jobSequence                                atomic.Uint64
 	skipOff, skipSubsession                    atomic.Uint64
@@ -119,6 +120,10 @@ func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timin
 	}
 	s.mux.HandleFunc("GET /health", s.health)
 	s.mux.HandleFunc("GET /status", s.health)
+	s.mux.HandleFunc("GET /memory", s.list)
+	s.mux.HandleFunc("GET /topics", s.list)
+	s.mux.HandleFunc("GET /events", s.list)
+	s.mux.HandleFunc("GET /request-context", s.requestContext)
 	s.mux.HandleFunc("GET /memory/{id}", s.memory)
 	s.mux.HandleFunc("POST /memory/search", s.search)
 	s.mux.HandleFunc("GET /v1/models", s.models)
@@ -172,7 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mode = "record"
 	}
 	w.Header().Set("X-Infinitum-Mode", mode)
-	if r.Method == "POST" || r.Method == "DELETE" || r.Method == "PATCH" || r.Method == "PUT" {
+	if s.admin == nil && (r.Method == "POST" || r.Method == "DELETE" || r.Method == "PATCH" || r.Method == "PUT") {
 		if r.URL.Path == "/memory" || strings.HasPrefix(r.URL.Path, "/memory/") && r.URL.Path != "/memory/search" {
 			problem(w, 405, "memory management is read-only")
 			return
@@ -218,13 +223,25 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	h := fields{"status": "ok", "version": s.version, "runtime": "go", "read_only": !s.db.Recording(), "recording_enabled": s.db.Recording(), "learning_enabled": s.learning, "fts_enabled": s.db.FTS,
 		"embeddings_enabled": s.cfg.Embeddings.Enabled, "tokenizer": s.tokenizer}
+	h["active_requests"] = s.active.Load()
+	h["memory_enabled"] = s.cfg.Memory.Enabled
+	h["admin_writes_enabled"] = s.admin != nil
 	if r.URL.Path == "/status" {
-		count, err := s.db.ActiveCount()
+		now := s.stamp()
+		stats, counts, skips, err := s.db.Statistics(r.Context(), now)
 		if err != nil {
 			problem(w, 500, "snapshot query failed")
 			return
 		}
-		h["active_memories"] = count
+		h["active_memories"] = stats.Total
+		h["store"] = stats
+		h["skips"] = fields{"episodic_total": skips}
+		week, err := s.db.ConsolidationWeek(r.Context(), now)
+		if err != nil {
+			problem(w, 500, "consolidation status unavailable")
+			return
+		}
+		h["consolidation_7d"] = week
 		if s.cfg.Embeddings.Enabled {
 			h["active_vectors_by_dimension"] = s.activeDimensions()
 		}
@@ -235,9 +252,11 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 				problem(w, 500, "job status unavailable")
 				return
 			}
-			h["jobs"] = stats
+			for k, v := range stats {
+				counts[k] = v
+			}
 		}
-		h["active_requests"] = s.active.Load()
+		h["jobs"] = counts
 		h["finished_requests"] = s.completed.Load()
 		h["full_scans"] = s.scans.Load()
 		h["retrieval_fallbacks"] = s.fallbacks.Load()
@@ -256,14 +275,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 					h["topic_summaries_enabled"] = s.cfg.Learning.Summary.Run
 					h["maintenance_enabled"] = s.cfg.Learning.Maintenance
 					h["consolidation_enabled"] = s.cfg.Learning.Consolidation.Run
-					if s.cfg.Learning.Consolidation.Run {
-						stats, err := s.db.ConsolidationWeek(r.Context(), s.stamp())
-						if err != nil {
-							problem(w, 500, "consolidation status unavailable")
-							return
-						}
-						h["consolidation_7d"] = stats
-					}
+
 				}
 				h["learning_skips"] = map[string]uint64{
 					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),
@@ -278,7 +290,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 func (s *Server) memory(w http.ResponseWriter, r *http.Request) {
 	m, err := s.db.Detail(r.PathValue("id"))
 	if errors.Is(err, sql.ErrNoRows) {
-		problem(w, 404, "memory not found")
+		writeJSON(w, 404, fields{"detail": "memory not found"})
 		return
 	}
 	if err != nil {

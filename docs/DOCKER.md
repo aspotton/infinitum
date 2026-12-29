@@ -4,11 +4,38 @@ Everything Infinitum persists lives in ordinary files you own on the host: one
 config file and one database directory. The container is disposable — remove it,
 re-run it, and the memory store is exactly where you left it.
 
-The release image runs Python. The [Go development binary](GO_HTTP.md#refresh-topic-summaries) runs separately on the host. Use the host path of the mounted SQLite file as the snapshot source and a separate trial path for `--record-db`. Never use the live mount as the Go recording destination.
+## Go image
+
+The [release workflow](../.github/workflows/release.yml) builds `ghcr.io/aspotton/infinitum-go` for linux/amd64 and linux/arm64. Use a version tag from a release that includes Go. The existing `ghcr.io/aspotton/infinitum` image continues to run Python. To try a checkout before publishing, run the following with Go, Buildx and a local Docker engine.
+
+```sh
+make go-image-context
+docker buildx build --load -f Go.Dockerfile -t infinitum-go:local build/go-image
+image=infinitum-go:local
+```
+
+The [image](../Go.Dockerfile) includes a static executable and CA certificates, runs as UID/GID 10001 and needs a writable data directory. On Linux with a conventional Docker daemon, use a new private directory owned by the host user and override the numeric UID/GID to match. This also lets the service read your private configuration. Keep each runtime on a separate mount. Adjust permissions for rootless Docker or SELinux as needed.
+
+```sh
+data="$HOME/infinitum-go-container"
+cfg="$HOME/infinitum.yaml"
+mkdir -p -m 700 "$data"
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$data:/data" "$image" init --out /data/infinitum.db
+docker run --rm --name infinitum-go --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:8789:8789 -v "$data:/data" \
+  -v "$cfg:/config/config.yaml:ro" "$image"
+```
+
+Initialize once. For an existing store, place a dedicated verified backup at `$data/infinitum.db` and skip initialization. Supply variables referenced by the YAML via `--env`. Use model endpoints reachable from inside the container. The default command records history. To enable additional features, replace the entire command after the image name, starting with `serve --listen 0.0.0.0:8789 --record-db /data/infinitum.db`. Add only the [flags you intend](GO_HTTP.md). Keep this unauthenticated service off untrusted networks, including shared container networks. The built-in `healthcheck` probes container loopback on 8789. Override the Docker health command if you change that internal port.
+
+Run `docker stop -t 15 infinitum-go` and repeat the serve command to check persistence. Test upgrade and rollback on separate copies using [the writer guide](GO_CUTOVER.md). For automated checks, `make go-image-check` requires Buildx and support for running both architectures. It initializes a disposable volume, checks the nonroot image, runs without networking, stops and starts twice and checks graceful termination.
+
+The sections below describe the Python image.
 
 ## 1. Image
 
-Release images are published automatically when a GitHub release is published:
+The release workflow publishes the following Python image tags when a GitHub release is published.
 
 - `ghcr.io/aspotton/infinitum:latest` — the default tag, always the newest release
 - Pin a version: the only other published formats are a full release tag `v<MAJOR>.<MINOR>.<PATCH>` (e.g. `v1.2.3`) and a build tag `sha-<commit>`

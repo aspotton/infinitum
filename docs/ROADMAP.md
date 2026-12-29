@@ -8,7 +8,7 @@ The phases are ordered so each one can be built and validated independently.
 
 ## Go runtime milestones
 
-The Go migration has a separate sequence from the product phases below. The [Python runtime](ARCHITECTURE.md#python-runtime) still owns the live database and release images. Completed Go milestones describe capabilities in the source tree that can be exercised on a dedicated trial copy. They do not indicate production cutover.
+The Go migration has a separate sequence from the product phases below. The [Python runtime](ARCHITECTURE.md#python-runtime) remains the comparison and rollback implementation. Python and Go use separate release images. Completed Go milestones describe capabilities in the source tree that can be exercised on a dedicated trial copy. They do not indicate production cutover.
 
 | Milestone | State | Scope and completion check |
 | --- | --- | --- |
@@ -22,29 +22,36 @@ The Go migration has a separate sequence from the product phases below. The [Pyt
 | 9a | Implemented | [Live consolidation eligibility](API.md#go-consolidation-diagnostics) and read-only threshold projections. Reproduce the [fragmentation investigation](#topic-fragmentation-and-consolidation) without a live model. |
 | 10a | Implemented | [Fresh Go databases](GO_PORT.md#fresh-databases). Verify schema parity, refusal to overwrite, and an evidence round trip through Python. |
 | 10b | Implemented | [Copy-only database migration](GO_MIGRATION.md). Check a committed SQLite view, import supported layouts, compare all application rows, backfill evidence and rebuild FTS. [Test](../parity/migration.py) rollback, interruption, rerun, backup and Python reopen. |
-| 10c | In progress | **Production transition.** [Queue review and limited topic handoff](GO_HANDOFF.md) are implemented. Backup and recovery are tested on fixtures. Complete the [remaining transition work](#production-transition) before moving a live writer. |
-
-Use [the trial guide](GO_HTTP.md) for local validation and [the cutover checklist](GO_PORT.md#before-switching-the-live-writer) before changing the live writer.
+| 10c | Implemented | [Queue review and handoff](GO_HANDOFF.md). Leave unselected work with its original owner. |
+| 10d | Implemented | [Go management routes](API.md#go-management-routes). All 12 application routes are present. Creation and archive require explicit permission. |
+| 10e | Rehearsal implemented | [Writer drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy). Python startup, post-switch writes and Go restart on private copies. Run on a representative stopped store before live use. |
+| 10f | Packaging implemented | [Linux archives](GO_CUTOVER.md#install), checksums, [container](DOCKER.md#go-image) and release workflow. Confirm both architecture jobs and exercise a published version before promotion. |
+| 11 | Operator validation pending | Real client traffic, single-writer cutover, monitored rollback window and separate Python retirement decision. |
 
 ### Production transition
 
-1. **Queue handoff implemented for untouched topic work.** [Drain the original owner](GO_HANDOFF.md#drain-the-original-queue) and check the stopped copy. A copied consolidation can block a topic indefinitely. Review `unresolved_jobs` and `unassigned_updates`. Transfer only eligible pending summaries and initial consolidations to a new file with an explicit model and confirmed plan. Preserve unenrolled chats, retries, running jobs, failures, unknown types and existing Go enrollment. [Run the handoff drill](../parity/handoff.py) with `--interrupt` on Linux. Verify one outcome per adopted job and no duplicate evidence after restart. If a chat cannot drain, investigate its original evidence and permissions in isolation. No automated chat adoption is authorized by a database import.
-2. **Next, close the read-only HTTP gaps.** Compare the [Python admin routes](../src/infinitum/routes/admin.py), [memory routes](../src/infinitum/routes/memory.py) and [OpenAI routes](../src/infinitum/routes/openai.py) with [the Go router](../internal/proxy/service.go). Follow the [route inventory](#go-http-coverage) below. Reuse the pinned Python fixtures and scripted loopback upstream. Keep administrative writes disabled during this step.
-3. **Rehearse a writer switch.** The automated comparison reopens a backup with the Python database layer. Repeat on a private realistic copy, run full runtime recovery with isolated endpoints, compare decoded event and vector digests, verify job outcomes and measure downtime. Prove how to preserve post-switch writes during rollback before changing a live deployment. Keep the Python release available throughout.
-4. **Package and release.** Validate the Linux amd64 and arm64 single binaries and container images with existing configuration, mounted data, permissions, signal handling and a clean restart. Test upgrading and reverting a release tag.
+1. **Check the store.** [Drain the owner](GO_HANDOFF.md#drain-the-original-queue), stop it and review the inventory. An observed trial had four failed interaction jobs and two failed refreshes, zero active jobs and no dirty changes. The six failed rows are history. Preserve them and compare later failures with that baseline. A clean inventory needs no adoption. It does not measure response quality.
+2. **Verify recovery.** Run [the private drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy). The earlier migration fixture has two memories without observations. Python startup backfills them. If the drill reports an unexpected observation count, inspect `migrate --check`, create a migrated copy and repeat. Never hide unexplained differences by resetting the baseline.
+3. **Exercise clients and packaging.** Run `make go-check PYTHON=.venv/bin/python3`, `go test -race ./...`, `make go-package-check` and `make go-image-check`. On the target host verify a pinned image or archive, mounted data, signals and restart. Compare chat, cancellation, private tools, provider output and latency with actual clients. The scripted tests use loopback model fixtures.
+4. **Switch one writer.** Follow [the cutover and rollback procedure](GO_CUTOVER.md#switch-and-roll-back). Back up the stopped store, verify it, route one client and check retrieval, learning, error counters and recovery before expanding traffic. Test the reverse switch using the latest data and a known Python version.
+5. **Retire Python separately.** After the rollback window and operational approval, change the default installation and release path. Retain the pinned Python source, fixtures and comparison harness as regression references. No automated step directs live traffic or removes an existing image.
+
+### Writer rehearsal evidence
+
+A synthetic trial exercised 109,559 events (512 compressed), 34,707 requests, 273,009 injection links, 1,961 active facts with 1,024-dimensional vectors and six historical failures. The [copy-only drill](../parity/cutover.py) passed and the original database file kept its checksum. This trial used a local scripted model, short synthetic content and a subset of the observed compression volume. Use representative private data to measure real recovery time and model quality.
+
+To repeat, stop the recorder, make sure the owner has drained all active work and run `.venv/bin/python3 -m parity.cutover --source /path/to/stopped.db --work-dir /path/to/private-dir`. For a negative control, repeat on a fixture with a pending job. Expect refusal before either service starts. Preserve any failure report and review the [recovery steps](GO_CUTOVER.md#rehearse-on-a-stopped-copy) before another attempt.
 
 ### Go HTTP coverage
 
-| Surface | Current Go coverage | Next comparison |
+| Surface | Behavior | Regression check |
 | --- | --- | --- |
-| `GET /health`, `GET /status` | Available with runtime-specific diagnostics | Preserve Go fields and distinguish whole-store totals from enrolled worker counts. |
-| `GET /v1/models`, `POST /v1/chat/completions` | Proxy available | Exercise real clients, streaming cancellation, private tools and request controls. |
-| `GET /memory/{id}`, `POST /memory/search` | Available | Compare evidence, missing IDs, temporal views and scan-cap diagnostics. |
-| `GET /request-context` | Missing | Resolve headers, derived project, parent session and subsession without a model call. |
-| `GET /events`, `GET /topics`, `GET /memory` | Missing | Compare filtered lists, compressed event decoding, ties, `X-Next-Cursor`, invalid cursors, rejected offsets and limit bounds on a standalone backup and a recorder. |
-| `POST /memory`, `DELETE /memory/{id}` | Explicitly refused | Separate opt-in milestone. Test manual evidence with a null session, embedding failure, archival, FTS and session cache invalidation. |
-
-For each read endpoint run the same requests on both runtimes via [the HTTP comparison](../parity/http_contract.py). Check status codes, bodies, pagination headers, zero upstream calls for local diagnostics and unchanged database rows. Keep the trial on a trusted interface. Request provenance does not isolate users or projects.
+| `GET /health`, `GET /status` | Whole-store counts alongside Go worker counters | Compare six historical failures with per-process failures in [admin parity](../parity/admin.py). |
+| `GET /v1/models`, `POST /v1/chat/completions` | Proxy, streaming and private tools | [HTTP comparisons](../parity/http_contract.py) and [Go tests](../internal/proxy/service_test.go) exercise headers, cancellation and request controls. |
+| `GET /memory/{id}`, `POST /memory/search` | Evidence, search and temporal views | Check a missing ID, manual provenance, scan diagnostics and session invalidation. |
+| `GET /request-context` | Local header resolution | Compare aliases, derived project, absent headers, parent session and subsession. |
+| `GET /events`, `GET /topics`, `GET /memory` | Cursor pagination on snapshots and recorders | Compare tied positions, Unicode, filtered history, compressed events, invalid input and unchanged rows. |
+| `POST /memory`, `DELETE /memory/{id}` | Explicit `--admin-writes` on recorders | Check null-session evidence, embedding failure, FTS, soft archive, [transaction rollback](../internal/store/admin_test.go) and [late summaries](../internal/store/summary_test.go). |
 
 ## Topic fragmentation and consolidation
 

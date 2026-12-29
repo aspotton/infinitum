@@ -24,6 +24,7 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	path := fs.String("snapshot", "", "existing standalone backup from infinitum snapshot")
 	record := fs.String("record-db", "", "append chat history to an existing dedicated trial database (learning off by default)")
+	admin := fs.Bool("admin-writes", false, "enable manual memory creation and archival on a trusted --record-db listener")
 	workers := fs.Int("job-workers", 0, "prepare learning jobs on --record-db (1-16 workers, default off, extraction requires a learning flag)")
 	source := fs.String("source", "", "take a temporary online backup from this live SQLite file")
 	settings := fs.String("config", os.Getenv("INFINITUM_CONFIG"), "Infinitum YAML settings")
@@ -48,6 +49,9 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 	}
 	if fs.NArg() != 0 || inputs != 1 {
 		return errors.New("serve requires exactly one of --source FILE, --snapshot FILE or --record-db FILE")
+	}
+	if *admin && *record == "" {
+		return errors.New("--admin-writes requires --record-db")
 	}
 	if *workers != 0 && *record == "" {
 		return errors.New("--job-workers requires --record-db")
@@ -182,6 +186,12 @@ func serve(ctx context.Context, args []string, log io.Writer) error {
 		return err
 	}
 	defer proxyServer.Close()
+	if *admin {
+		if err := proxyServer.EnableAdminWrites(); err != nil {
+			return err
+		}
+		mode += ", admin writes enabled"
+	}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err

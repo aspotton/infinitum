@@ -21,8 +21,10 @@ import (
 	"github.com/aspotton/infinitum/internal/store"
 )
 
-const usage = `Infinitum • Go snapshot tools and chat proxy
-  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
+const usage = `Infinitum • Go memory runtime
+  infinitum version
+  infinitum healthcheck [--port 8789]
+  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--admin-writes] [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
   infinitum init     --out NEW_FILE
   infinitum migrate  --source FILE (--check | --out NEW_FILE)
   infinitum handoff  --source FILE (--check | --out NEW_FILE --confirm PLAN_ID)
@@ -64,6 +66,21 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "--help", "-h", "help":
 		_, err := fmt.Fprintln(out, usage)
 		return err
+	case "version", "--version":
+		if len(args) != 1 {
+			return errors.New(usage)
+		}
+		_, err := fmt.Fprintln(out, version)
+		return err
+	case "healthcheck":
+		port := fs.Int("port", 8789, "local Go HTTP port")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *port < 1 || *port > 65535 {
+			return errors.New("expected a port between 1 and 65535")
+		}
+		return healthcheck(ctx, *port)
 	case "serve":
 		return serve(ctx, args[1:], os.Stderr)
 	case "init":
