@@ -199,6 +199,8 @@ Before packaging a release, verify at minimum:
 
 See [Go runtime milestones](docs/ROADMAP.md#go-runtime-milestones), the [implementation notes](docs/GO_PORT.md) and [trial guide](docs/GO_HTTP.md). The Go binary lives under `cmd/infinitum` and `internal/`. Keep the Python reference and pinned corpus intact. Run `make go-check PYTHON=.venv/bin/python3` and `go test -race ./...` for runtime changes.
 
+Preserve [Go startup precedence](docs/GO_STARTUP.md#how-settings-combine) and explicit database selection. Exercise [startup and MCP](parity/startup.py) with isolated environment variables. Keep MCP read-only, limited to active data on its own listener, and separate transport credentials from model keys. Changes to CLI options should update `serve --help`, [the Go starter](config.go.example.yaml), docs and archive tests.
+
 Learning and summary jobs must retain enrollment and claim checks. Keep model calls outside database transactions. Preserve dirty revisions on errors and invalidate session context when a summary changes. The [summary comparison](parity/summaries.py) includes a correction that commits during generation.
 
 [Go maintenance](docs/GO_PORT.md#memory-lifecycle-and-maintenance) requires explicit opt-in on a dedicated copy. Preserve source events and observations during archival, revalidate backfill inputs after network calls and keep checkpoints atomic with their writes. Run [the lifecycle comparison](parity/lifecycle.py) when changing these paths.

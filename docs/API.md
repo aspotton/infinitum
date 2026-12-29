@@ -52,6 +52,8 @@ For a whole-store inventory use [`handoff --check`](GO_HANDOFF.md#read-the-inven
 
 `/health` and `/status` include `runtime`, `recording_enabled`, `admin_writes_enabled` and `read_only`. Go reports durable `jobs.pending`, `jobs.running` and `jobs.failed` even with workers off. These totals include unenrolled jobs. Worker-specific counts such as `jobs.failures` describe this process. `store.active_total` matches `active_memories`. `skips.episodic_total` and `consolidation_7d` reflect stored history.
 
+Both endpoints report `mcp_enabled`. When enabled, `/status` also includes `mcp.tools`, `mcp.max_results`, `mcp.external` and `mcp.auth_required`. [MCP requests](GO_STARTUP.md#try-it-locally) go to a separate listener, by default `POST http://127.0.0.1:8790/mcp`. It exposes only the selected search and lookup tools. The API port and its permissions remain independent.
+
 #### Go summary diagnostics
 
 In [evolution mode](GO_HTTP.md#evolve-existing-memories), `GET /status` reports `topic_summaries_enabled`. When true, `jobs.summaries` contains the following fields. No topic names, prompt text or provider response bodies are exposed by these counters.

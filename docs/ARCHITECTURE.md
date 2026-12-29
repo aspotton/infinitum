@@ -22,6 +22,8 @@ flowchart TD
 
 ### Go recording trial
 
+[Startup](../cmd/infinitum/options.go) resolves flags, environment and YAML into one validated plan. The [server](../cmd/infinitum/serve.go) binds the API and any optional [MCP listener](GO_STARTUP.md#mcp-listener) before worker recovery. Both share a single database handle and cancellation context. [MCP](../internal/mcp/server.go) checks host, origin, optional bearer token and tool selection. Its [backend](../internal/proxy/mcp.go) reuses the live retrieval engine and reads active rows by ID. Chat, manual edits and job controls stay outside the MCP interface. MCP credentials never become provider credentials.
+
 The Go runtime implements all application HTTP routes. [Local list handlers](../internal/proxy/pages.go) use stable SQLite keysets. Memory pages read their source links in the same transaction. Event pages release the connection before decompression. A generation number protects cached retrieval, embedding dimensions and session context.
 
 [Manual edits](../internal/store/admin.go) require `--admin-writes` on a recorder. Creation validates immutable sources before embedding. It commits memory, source links, one sessionless observation, FTS and any valid vector together. A fresh store records completion of the empty legacy session backfill before adding sourced manual evidence. Existing unassigned sourced evidence requires migration first. Archival preserves the evidence and vector, removes the FTS row and clears any affected active summary. A [summary worker](../internal/store/summary.go) rechecks its bounded inputs after concurrent corpus changes so a late answer cannot republish archived material. Manual edits never enroll new model jobs.
