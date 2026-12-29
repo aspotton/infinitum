@@ -1,0 +1,144 @@
+# Go optimization work briefs
+
+Pick one ID from the [roadmap backlog](ROADMAP.md#go-optimization-backlog). Keep status and links to results there. Each brief starts with an observation from the Go trials or an existing test. The commands exercise current behavior. The proposed experiments and acceptance checks describe work to add.
+
+## Working agreement
+
+- Run commands from the repository root with Go 1.26 or later. The optional scale comparison uses the [development environment](GO_PORT.md#build-and-test) with its virtual environment activated. Normal service uses only the Go binary.
+- Start with synthetic data, a fixed clock and a scripted upstream. Add new cases alongside existing Go tests or in a separate evaluation fixture. Leave the [pinned reference](../parity/python-reference.json) unchanged.
+- For a local follow-up, use a private copy made with the [snapshot procedure](GO_PORT.md#try-a-store-safely). Stop an exclusive writer before copying. Keep raw prompts, IDs, tool arguments, embeddings and databases out of commits, CI logs and PRs. Report aggregates.
+- In the PR, include the ID, base commit, fixture or seed, command, sample size, baseline, proposed result, negative controls and decision. For timings, include the host, build, tokenizer, embedding setup and cold versus warm runs. Explain any intentional difference from the pinned behavior.
+- For runtime changes, follow the [contributor checks](../AGENTS.md#testing), including `make go-check PYTHON=.venv/bin/python3` and `go test -race ./...`. Keep the first PR small enough to review the evidence separately from any policy change.
+
+## OPT-1 Repeated private searches
+
+Two chats in one session each had eight injected memories. The first recorded two `infinitum_memory_search` events and the second recorded three. Those counts alone cannot tell us whether the requests were redundant. A model can issue several distinct calls in a single response.
+
+**Start here.** Trace `turn.follow` and `execute` in [tools.go](../internal/proxy/tools.go), the [JSON](../internal/proxy/chat.go) and [streaming](../internal/proxy/stream.go) paths, [toolEvents](../internal/proxy/record.go) and [timings](../internal/proxy/service.go). The four-round limit applies to private follow-ups. Standalone MCP calls use a separate listener.
+
+```sh
+go test -count=1 ./internal/proxy -run '^Test(PrivateToolsAndRejection|StreamPrivateThenMixed|ClientOwnedAndDisabled|ToolLoopCap|RecordPrivateToolAndRejection|RecordStreamToolEvidence)$'
+```
+
+**First PR.** Extend the [scripted tool tests](../internal/proxy/tools_test.go) for both JSON and SSE. Return two identical searches with distinct call IDs in one message, repeat one in a second round, then return an answer. Count three calls, two private rounds and three upstream requests including the initial one. Compare changed queries, changed limits, search followed by get, failed searches, a write between calls and separate requests in one session.
+
+**Decision.** Measure repeated effective arguments, actual search executions, time in local search and upstream requests separately. If duplicates cost enough, test reusing successful results within one turn only, keyed by effective arguments, view, request context and store generation. Preserve one ordered result per call ID and all recording, rejection, cancellation, mixed-tool filtering and loop-limit behavior. Reuse alone cannot eliminate a model round. Evaluate prompt changes separately against answer quality and useful drill-downs.
+
+## OPT-2 Topic reuse
+
+A trial found 1,334 singletons among 1,545 nonempty topics for 1,961 active memories. Nine topics were inside the interval and 202 were below the change floor of four. Lowering it to two projected 42 eligible topics. That projection says nothing about how many duplicates exist. The earlier Python sample had a similar singleton share.
+
+**Start here.** Follow [T1–T3 and the trial measurements](ROADMAP.md#topic-fragmentation-and-consolidation). Trace the [extraction prompt](../internal/learn/prompt.go), [parser](../internal/learn/parse.go), [canonicalTopic](../internal/learn/learn.go), [TopicSlugSimilarity](../internal/recall/text.go) and [eligibility sweep](../internal/store/consolidation_sweep.go).
+
+```sh
+go test -count=1 ./internal/learn -run '^TestTopicCanonicalization$'
+go test -count=1 ./internal/recall -run '^TestTopicSlugParity$'
+go test -count=1 ./internal/store -run '^TestConsolidationEligibility$'
+```
+
+**First PR.** Build a read-only T2 report with labeled cases based on [topic discipline](../benchmarks/scenarios/topic-discipline.yaml). Seed 40 frequent names and one rare name. Replay a paraphrase across sessions. Record separately whether the rare name appeared in nearby hits or the additional list, what the extractor proposed, and what the full apply-time list resolved. Repeat with unrelated one-offs, similar projects, numbered versions, dates and conflicting facts. Separate historical rows from new writes.
+
+**Decision.** Report reviewed pairs, missed reuse, false joins, uncertain pairs, retrieval precision and recall, and prompt tokens. If omissions explain misses, compare a relevance-ranked list at the same prompt budget. Require no new false joins on protected pairs. Preserve the numeric veto and deterministic representative order. Leave thresholds and historical names alone during diagnosis. A shared topic alone never authorizes a merge.
+
+## OPT-3 Conflicting facts
+
+### Reproduced learner decisions
+
+[The lexical test](../internal/recall/text_test.go) gives reversed routing instructions a high similarity score. A separate probe of `Learner.decide` on `7930699` went one step further. With default settings, all three conflicting pairs produced `store.Reinforce` via `lexical_equivalence` in both directions. The default lexical floor was 0.86. This isolated decision test supplied the hit directly. It did not exercise retrieval, write a row or measure how often this happens in live traffic.
+
+| Existing fact | Proposed fact | Lexical similarity |
+| --- | --- | ---: |
+| Forward Twilio calls to Mitel | Forward Mitel calls to Twilio | 0.951724 |
+| The only permitted TCP port for the Cedar monitoring service in production is 7412. | The only permitted TCP port for the Cedar monitoring service in production is 9635. | 0.899153 |
+| The release should use the stable configuration. | The release should not use the stable configuration. | 0.927714 |
+
+**Reproduce.** In a new case alongside [TestEvolutionDecisionGuards](../internal/learn/evolution_test.go), use `config.Defaults()`. Give `old` ID `a`, status `active`, topic `demo` and type `fact`. Give candidate `c` the same topic and type, `Hint: "new"` and no explicit correction. Set their content from one row above. Call `l.decide(c, []recall.Hit{{Memory: old}}, nil, requestContext{}, nil, nil)`. Inspect `change.Kind` and `change.Evidence["method"]`. Swap the two texts and repeat. An identical routing instruction scores 1.0 and should still reinforce.
+
+**Start here.** Trace [lexical similarity](../internal/recall/text.go), [search scoring](../internal/recall/search.go), [duplicate detection](../internal/learn/learn.go), [evolution decisions](../internal/learn/evolution.go), [clustering](../internal/recall/clusters.go) and [commit checks](../internal/store/evolution.go).
+
+```sh
+go test -count=1 ./internal/recall -run '^Test(Similarity|ClusterDeterminismAndGuards)$'
+go test -count=1 ./internal/learn -run '^Test(DuplicateGuards|EvolutionDecisionGuards)$'
+go test -count=1 ./internal/store -run '^Test(EvolutionAtomicReplacementAndLease|EvolutionConcurrentConfirmationsAndReplay)$'
+```
+
+**First PR.** Label equivalent paraphrases, reversed source and destination, negation, different dates or versions, incompatible ports (7412 and 9635), and an explicit correction of a shown fact. Use the same topic and type to exercise the similarity guards. Repeat with no vectors and with deliberately high cosine similarity. Record retrieval rank, duplicate rejection, proposed change and committed state separately. Include the same pair in both orders.
+
+**Decision.** Keep broad retrieval possible. Test a conservative conflict check before discarding a duplicate, reinforcing, refining or merging. A check limited to the lexical path could still allow a high semantic score to reinforce a conflict. Require zero false destructive decisions on the labeled negatives, retained positives and an intact observation chain. An explicit correction must still replace the intended target with history preserved. Replay must not inflate observations. Keep any change to ranking separate.
+
+## OPT-4 Retrieval candidates
+
+On 1,954 active memories the shortlist ceiling was 500. For “Praector”, 212 authority matches plus 390 new topic-length matches gave 602 unique IDs and `union-exceeds-ceiling`. For “How do we use Praector with Rakazo?”, an uncapped diagnostic counted 828 full-text matches, explaining `saturated-fts`. Both fell back before the vector step. Separately, all 1,939 compatible active vectors cleared the 0.08 floor for the short query.
+
+The cached scans still evaluated 1,954 candidates. Each query repeated its own ordered IDs in five of five runs, at warm medians of 11.81 and 24.84 ms respectively. Repeated results establish stability only. Use an independent exhaustive comparison to check for missing hits.
+
+**Start here.** Trace [Engine.shortlist](../internal/recall/search.go), [Shortlist and ActiveVectors](../internal/store/search.go), [warm filters](../internal/store/filters.go) and the [search probe](../parity/scan_bench.py). The ceiling is the larger of `memory.full_scan_threshold` and three times the effective candidate limit.
+
+```sh
+go test -count=1 ./internal/store -run '^TestWarmFiltersAgreeWithSQL$'
+go test -count=1 ./internal/proxy -run '^Test(ScanCacheDebug|ScanCacheConcurrentAffinity)$'
+```
+
+**First PR.** Seed more than 500 active rows with rare terms, common words, short topic names and important decisions. Include inactive and missing vectors. In a test harness, count matches and unique additions for full text, authority, content length, topic length and compatible vectors. Record the first fallback separately from later diagnostic counts. Compare cold, warm and post-write queries with and without embeddings. Force the reference run to scan every active row by setting the threshold to the fixture size, keeping the store below the row cap. Fix the clock, affinity, query vectors and other settings.
+
+**Decision.** Try one change at a time, such as a tighter safe length bound or skipping shortlist construction when saturation is certain. Report fallback rates by reason, scored rows, retrieval p50/p95 and embedding time separately. Require the same ordered top IDs and scores within existing tolerances, including selective, saturated and empty results. Keep the exhaustive fallback for uncertainty. Reject speedups that depend on silently dropping candidates or raising relevance thresholds.
+
+## OPT-5 Large stores
+
+The original five-round synthetic trial without embeddings gave these retrieval times. Treat them as a baseline for that host only. All three sizes forced a full scan, with `scan_cap_reached=false`.
+
+| Active rows | Cold ms | Warm median ms |
+| ---: | ---: | ---: |
+| 10,000 | 126.03 | 5.41 |
+| 25,000 | 316.86 | 12.63 |
+| 50,000 | 599.39 | 101.92 |
+
+**Start here.** [maxIndexedText](../internal/recall/cache.go) budgets 2 MiB of raw text for retained features. Overflow still gets scored. Actual heap usage can be higher. Separately, [scanLimit](../internal/store/search.go) bounds a full scan to 50,000 active rows in descending update time and ID order. One extra row detects truncation. Neither observation alone explains the jump in warm latency.
+
+```sh
+go test -count=1 ./internal/recall -run '^TestStaleIndexNeverServesOrPublishes$'
+go test -count=1 ./internal/proxy -run '^TestScanCapDebug$'
+```
+
+Run the [scale probe](../parity/scan_scale.py) and [boundary cases](../parity/edges.py) in the development environment.
+
+```sh
+make go-build
+python3 -m parity.scan_scale --binary build/infinitum --rounds 5
+python3 -m parity.edges --binary build/infinitum --both-tokenizers
+```
+
+**First PR.** Hold row count fixed and vary text length across the feature budget. Then hold text length fixed and test 49,999, 50,000, 50,001 and 100,000 rows. Put a unique hit last in scan order. Compare a broad query with a selective one before and after warming. Profile CPU, allocations, resident memory, prepared versus recomputed features, cold latency and warm p50/p95 over a longer run. Repeat with embeddings separately.
+
+**Decision.** Under current policy the broad search reaches the last row at 50,000. At 50,001 it reports truncation and can miss that hit. Selective search must still find it after a capped scan. Test a different feature budget only if profiles justify the memory cost. Preserve ordering, the cap signal and invalidation after writes. Evaluate any change to scan coverage in its own PR with explicit recall and resource measurements.
+
+## OPT-6 Cross-topic duplicates
+
+The [one-topic experiment](ROADMAP.md#evidence-and-limits) merged a duplicate pair and kept two contradictory ports active. It provides no evidence about pairs split across names. Start only if [OPT-2](#opt-2-topic-reuse) finds real duplicates across stable topics and [OPT-3](#opt-3-conflicting-facts) supplies negative controls.
+
+**Start here.** Read [T4](ROADMAP.md#t4-evaluate-cross-topic-consolidation--deferred), [topic page selection](../internal/store/consolidation_queue.go), [BuildClusters](../internal/recall/clusters.go), [proposal validation](../internal/learn/consolidation.go) and [CommitConsolidation](../internal/store/consolidation_commit.go).
+
+```sh
+go test -count=1 ./internal/recall -run '^TestClusterDeterminismAndGuards$'
+go test -count=1 ./internal/learn -run '^TestConsolidationProposals$'
+go test -count=1 ./internal/store -run '^TestConsolidation(AtomicEvidenceAndContinuation|StaleAndLostLease|NoOpConflictAndZeroCluster)$'
+```
+
+**First PR.** Produce a bounded, read-only report. Compare same-type lexical neighbors across names with nearest vectors of matching model and dimension. Include missing vectors, similar projects, conflicts and chains where A resembles B and B resembles C but A contradicts C. Score pairs independently. User and project context currently provide soft affinity only. Make no model calls, enqueue no jobs and write no rows.
+
+**Decision.** Report reviewed pairs, precision, missed duplicates and uncertain cases against OPT-2 labels. Require zero conflict pairs classified as safe duplicates on the protected set and verify the store is unchanged. Stop if the benefit is negligible. Any future write proposal needs separate review, opt-in, revalidation of both topics, atomic evidence retention, invalidation of both summaries and caches, rollback and recovery tests.
+
+## OPT-7 Retrieval outcomes
+
+[Retrieval feedback](ROADMAP.md#12-retrieval-feedback) starts with exposure. A `request_memories` link tells us what was injected. It cannot establish that a memory helped, caused an error or was used at all.
+
+**Start here.** Follow [request and tool recording](../internal/proxy/record.go), [SQLite writes](../internal/store/record.go), the [schema](../internal/store/schema.sql) and [recording comparison](../parity/record.py). For ordinary searches, the tool event records arguments and result length without returned IDs. Injected IDs can also outlive the exact wording shown to the model.
+
+```sh
+go test -count=1 ./internal/store -run '^TestRecordingTransactions$'
+go test -count=1 ./internal/proxy -run '^Test(RecordPrivateToolAndRejection|RecordStreamToolEvidence|RecordDisconnect)$'
+```
+
+**First PR.** Build a deterministic offline evaluator for adjacent completed turns in the same session. Seed a correction of an injected fact, a correction of an unrelated fact, a neutral follow-up, a request for an injected ID and a request for a different ID. Include stripped, rejected and failed calls, incomplete streams, concurrent turns, session changes and an edit between turns. Use known fixture results to evaluate actual hits. Record unknown when success, ordering or the original content cannot be established. Never infer a hit from response length.
+
+**Decision.** Report coverage, unknowns, precision and recall for each signal. Count at most one summary per turn pair, require identical results on replay and zero attribution across sessions or to the unrelated controls. Keep the first pass offline with no new production logging, schema changes, foreground work or ranking updates. If useful, propose a minimal idempotent background signal separately. Require a held-out quality comparison before using any signal in ranking.

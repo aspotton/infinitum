@@ -285,7 +285,7 @@ Context forwarding is configured in [docs/CONFIGURATION.md](docs/CONFIGURATION.m
 
 ## Current limitations
 
-V0.2.0 is deliberately not yet a multi-user production memory service.
+Infinitum currently assumes a single trusted memory store shared by its clients.
 
 - all memory is global;
 - request user/project/CWD context is provenance + ranking affinity only; there is still no user/project/org isolation;
@@ -298,7 +298,7 @@ V0.2.0 is deliberately not yet a multi-user production memory service.
 - raw request-message events may contain sensitive content and require appropriate storage controls;
 - no document ingestion or graph retrieval yet.
 
-See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the intended evolution and enough design detail to implement it without changing the core event/memory model. The research papers and systems techniques that shaped these design choices are recorded in [`docs/REFERENCES.md`](docs/REFERENCES.md).
+To contribute, pick a task in the [Go optimization backlog](docs/ROADMAP.md#go-optimization-backlog) and follow its linked test plan. The [roadmap](docs/ROADMAP.md#progress-at-a-glance) covers the longer-term design. The research papers and systems techniques that shaped these design choices are recorded in [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Design principles
 

@@ -28,7 +28,7 @@ Preserve these unless a deliberate architecture change is documented and tested:
 3. **Current state may supersede history without deleting history.** Supersession is a derived-state transition.
 4. **Reinforcement is stricter than retrieval.** Broad retrieval is acceptable; merging two memories requires type/topic compatibility plus credible lexical/semantic evidence.
 5. **Learning stays off the foreground response path.** A slow or failed learner must not block a successful user response.
-6. **Memory processing has three timescales:** every interaction, incremental topic maintenance, periodic deep consolidation (roadmap).
+6. **Memory processing has three timescales.** Learn from interactions, maintain topics incrementally and run opt-in consolidation within a topic. Cross-topic consolidation is still under investigation.
 7. **Context size is a ceiling, not a target.** Prefer value per token over filling the model window.
 8. **Provenance is mandatory.** A derived memory should remain traceable to source events.
 9. **Soft request context is not security.** Until scoped memory is implemented, never imply that `user_id` or `project_id` headers isolate data.
@@ -93,7 +93,9 @@ Topic summaries are incremental: dirty topic deltas are coalesced, then an exist
 
 An empty final response from a reasoning/local model must not create a retry storm. Topic summaries should degrade to a bounded deterministic active-memory representation; detailed memories remain authoritative. Vendor-specific background request knobs belong under `learning.extra_body`, never in foreground proxy requests.
 
-Background learning defers job start by default while foreground proxy requests are in flight via `learning.skip_when_upstream_busy` (default `true`); deferred work stays in the durable job queue (deferred, not dropped) and consumes no attempt count. Additionally, `learning.upstream_idle_grace_seconds` (default 5) keeps claims deferred until the upstream has been continuously idle for that long since the last foreground activity, with any new request restarting the window. The active-request counter lives in `runtime.py` and is instrumented only in `routes/openai.py` around proxied upstream calls; the learner's own upstream calls bypass it by design, so the worker cannot starve itself. Separately, `learning.skip_subsessions` (default `true`) suppresses only the `learn_interaction` enqueue for requests carrying the parent-session marker, with precedence explicit `X-Infinitum-Learning: off` > explicit `on` > sub-session skip > default learning, and events/retrieval untouched by the gate.
+The [Go proxy](internal/proxy/service.go) tracks active foreground requests and passes a busy check to the [worker pool](internal/jobs/worker.go). Background model calls bypass that counter. With `learning.skip_when_upstream_busy` enabled by default, work stays queued without consuming attempts during foreground requests. Each request restarts the idle window set by `learning.upstream_idle_grace_seconds` (default 5).
+
+By default, `learning.skip_subsessions` suppresses only the `learn_interaction` enqueue for requests carrying the parent-session marker. An explicit `X-Infinitum-Learning` value of `off` or `on` takes precedence over that skip. Retrieval and recording are unaffected.
 
 ## Code map
 
@@ -133,16 +135,18 @@ Keep the [Go management routes](docs/API.md#go-management-routes) covered by [cr
 
 ## Roadmap direction
 
-Read `docs/ROADMAP.md` before implementing larger features. The recommended next-release order is the evidence-ranked **Immediate next work (N1–N7)** section in `docs/ROADMAP.md` (topic canonicalization and FTS-first retrieval candidates are implemented; live embeddings/tools decision, evidence features in ranking, outcome signals v0, history/event drill-down tools, PROJECT-vs-GLOBAL hard eligibility remain); N2's `extra_predicate_sql` candidate seam is where N7's eligibility predicate drops in. Key future work includes:
+For Go optimizations, pick a ready ID in the [roadmap backlog](docs/ROADMAP.md#go-optimization-backlog) and read its [work brief](docs/OPTIMIZATIONS.md). Check dependencies and run the baseline before changing behavior. Use the ID in the PR, link reproducible findings from the roadmap row and update its state. The older N1–N7 proposals document the Python design. Implement new runtime work in Go.
 
-- Phase 1 is implemented except for 1.2 retrieval-outcome ingestion: the evaluation loop lives in `benchmarks/` (golden corpus, offline runner, precision/recall + token metrics, live replay) and periodic deep consolidation ships at topic-level depth (`consolidation.py`, opt-in via `learning.consolidation`); cross-topic and corpus-wide consolidation passes remain deferred;
-- hard user/project/session/agent memory scopes;
-- authenticated identity from a trusted LiteLLM edge;
-- organization/team memory and authoritative directives/goals;
-- document/source expansion and progressive retrieval tools;
-- PostgreSQL/pgvector and distributed operation;
-- Responses API support;
-- observability and admin/inspection tooling.
+For larger features, read the [product phases](docs/ROADMAP.md#progress-at-a-glance). Longer-term work includes the following.
+
+- retrieval feedback beyond offline evaluation and future expansion of [within-topic consolidation](docs/GO_PORT.md#topic-consolidation) to other topics or the full corpus
+- hard user/project/session/agent memory scopes
+- authenticated identity from a trusted LiteLLM edge
+- organization/team memory and authoritative directives/goals
+- document/source expansion and progressive retrieval tools
+- PostgreSQL/pgvector and distributed operation
+- Responses API support
+- observability and admin/inspection tooling
 
 Reference docs: `docs/ARCHITECTURE.md` (mechanisms), `docs/CONFIGURATION.md` (config keys), `docs/API.md` (HTTP surface and memory-tool contract), `docs/ROADMAP.md`, and `docs/REFERENCES.md`.
 
