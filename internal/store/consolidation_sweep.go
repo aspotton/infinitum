@@ -34,8 +34,9 @@ type ConsolidationEligibility struct {
 	} `json:"eligible_at_min_changed"`
 }
 
-// Group jobs before joining them to avoid multiplying changed counts. A
-// malformed payload cannot name a topic. Match the queue's ownership test
+// The two IN subqueries build membership indexes once per statement. A join
+// on a derived JSON expression can scan every job for every topic. Duplicate
+// jobs cannot multiply counts. Match the queue's ownership test
 // (enrollment exists), leaving payload and model validation to the claim.
 // One materialized set drives both selection and diagnostics, once per sweep.
 // No topic list crosses the SQLite boundary and /status never runs this query.
@@ -44,33 +45,33 @@ const dueTopic = `WITH counts AS (
            sum(m.created_at>coalesce(t.value,?) OR m.updated_at>coalesce(t.value,?)) AS changed
     FROM memories m LEFT JOIN meta t ON t.key=?||m.topic
     WHERE m.status='active' GROUP BY m.topic
-), busy AS (
-    SELECT CASE WHEN json_valid(j.payload_json) THEN CAST(json_extract(j.payload_json,'$.topic') AS TEXT) END AS target,
-           max(e.key IS NOT NULL) AS enrolled
+), busy AS MATERIALIZED (
+    SELECT CASE WHEN json_valid(j.payload_json) THEN json_extract(j.payload_json,'$.topic') END AS target,
+           e.key IS NOT NULL AS enrolled
     FROM jobs j LEFT JOIN meta e ON e.key=?||j.id
     WHERE j.job_type='consolidate_topic' AND j.status IN ('pending','running')
-    GROUP BY target
 ), classified AS MATERIALIZED (
-    SELECT topic,n,changed,enrolled,
+    SELECT topic,n,changed,
            CASE WHEN topic='' THEN 'unnamed'
                 WHEN checkpoint>? THEN 'interval'
                 WHEN n<2 THEN 'single'
-                WHEN changed<? THEN 'below'
-                WHEN enrolled=1 THEN 'queued'
-                WHEN enrolled=0 THEN 'blocked'
-                ELSE 'eligible' END AS reason
-    FROM counts LEFT JOIN busy ON topic=target
+                WHEN topic IN (SELECT target FROM busy WHERE enrolled) THEN 'queued'
+                WHEN topic IN (SELECT target FROM busy) THEN 'blocked'
+                ELSE 'available' END AS state,
+           changed>=? AS enough
+    FROM counts
 )
-SELECT coalesce((SELECT topic FROM classified WHERE reason='eligible' ORDER BY changed DESC,topic LIMIT 1),''),
+SELECT coalesce((SELECT topic FROM classified WHERE state='available' AND enough ORDER BY changed DESC,topic LIMIT 1),''),
        coalesce(sum(n),0),count(*) FILTER(WHERE topic<>''),count(*) FILTER(WHERE topic<>'' AND n=1),
-       coalesce(max(changed) FILTER(WHERE topic<>'' AND n>=2 AND reason<>'interval'),0),
-       count(*) FILTER(WHERE reason='interval'),count(*) FILTER(WHERE reason='single'),
-       count(*) FILTER(WHERE reason='below'),count(*) FILTER(WHERE reason='queued'),
-       count(*) FILTER(WHERE reason='blocked'),count(*) FILTER(WHERE reason='eligible'),
-       count(*) FILTER(WHERE reason IN ('below','eligible') AND enrolled IS NULL AND changed>=2),
-       count(*) FILTER(WHERE reason IN ('below','eligible') AND enrolled IS NULL AND changed>=4),
-       count(*) FILTER(WHERE reason IN ('below','eligible') AND enrolled IS NULL AND changed>=6),
-       count(*) FILTER(WHERE reason IN ('below','eligible') AND enrolled IS NULL AND changed>=8)
+       coalesce(max(changed) FILTER(WHERE topic<>'' AND n>=2 AND state<>'interval'),0),
+       count(*) FILTER(WHERE state='interval'),count(*) FILTER(WHERE state='single'),
+       count(*) FILTER(WHERE state IN ('queued','blocked','available') AND NOT enough),
+       count(*) FILTER(WHERE state='queued' AND enough),count(*) FILTER(WHERE state='blocked' AND enough),
+       count(*) FILTER(WHERE state='available' AND enough),
+       count(*) FILTER(WHERE state='available' AND changed>=2),
+       count(*) FILTER(WHERE state='available' AND changed>=4),
+       count(*) FILTER(WHERE state='available' AND changed>=6),
+       count(*) FILTER(WHERE state='available' AND changed>=8)
 FROM classified`
 
 // ScheduleConsolidation enqueues exactly one job if Eligible is positive.

@@ -76,3 +76,41 @@ func TestConsolidationSweepRollback(t *testing.T) {
 	}
 	lifecycleCount(t, q, "jobs", 0)
 }
+
+// Many unrelated jobs must not turn topic classification into a scan of every
+// job for each topic. All topics have two changes, so repeated sweeps at eight
+// project work without mutating the benchmark input.
+func BenchmarkConsolidationSweep(b *testing.B) {
+	ctx := b.Context()
+	path := b.TempDir() + "/topics.db"
+	if err := Initialize(ctx, path); err != nil {
+		b.Fatal(err)
+	}
+	db, err := OpenRecorder(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	cfg := consolidationConfig()
+	cfg.Learning.Consolidation.MinChanged = 8
+	q, _, _, err := db.OpenEvolution(ctx, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, err = db.db.ExecContext(ctx, `
+	    WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<49999)
+	    INSERT INTO memories(id,memory_type,topic,content,created_at,updated_at)
+	    SELECT 'm'||i,'fact','t'||(i/2),'sample','2026','2026' FROM ids;
+	    WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i<2999)
+	    INSERT INTO jobs(id,job_type,payload_json,created_at,run_after)
+	    SELECT 'j'||i,'consolidate_topic',json_object('topic','t'||i),'2026','2026' FROM ids;`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		report, err := q.ScheduleConsolidation(ctx, evoClock)
+		if err != nil || report.Eligible != 0 || report.BelowMinimum != 25000 || report.EligibleAt.Two != 22000 {
+			b.Fatal(report, err)
+		}
+	}
+}
