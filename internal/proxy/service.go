@@ -290,16 +290,12 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 func (s *Server) memory(w http.ResponseWriter, r *http.Request) {
 	m, err := s.db.Detail(r.PathValue("id"))
 	if errors.Is(err, sql.ErrNoRows) {
-		problem(w, 404, "memory not found")
+		writeJSON(w, 404, fields{"detail": "memory not found"})
 		return
 	}
 	if err != nil {
 		problem(w, 500, "snapshot query failed")
 		return
-	}
-	wireMemory(&m.Memory)
-	for i := range m.Observations {
-		m.Observations[i].Observed = wireTime(m.Observations[i].Observed)
 	}
 	writeJSON(w, 200, m)
 }
