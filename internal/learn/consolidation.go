@@ -129,6 +129,11 @@ func selectDecisions(plan *store.ConsolidationPlan, groups [][]store.Memory, ent
 		if d.Survivor == "" || (!d.Conflict && counts[i] != 1) {
 			continue
 		}
+		if !d.Conflict && groupConflict(groups[i], d.Content) {
+			// Preserve the original cluster and use the existing audited
+			// conflict path even if the model insisted on a merge.
+			d.Conflict, d.Content = true, ""
+		}
 		for _, m := range groups[i] {
 			d.Members = append(d.Members, m.ID)
 		}

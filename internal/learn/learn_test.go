@@ -857,7 +857,7 @@ func countTable(t *testing.T, f *fixture, table string) int {
 // with both jobs terminal. The positive control keeps genuinely distinct
 // same-topic facts creating both rows.
 func TestTrueOverlapCommitRevalidation(t *testing.T) {
-	const shared = "Juniper staging backups run nightly at 02:15 UTC."
+	const shared = "The automated Juniper staging database backups run every night at 02:15 UTC."
 	for _, tc := range []struct {
 		name          string
 		second        string
@@ -865,6 +865,7 @@ func TestTrueOverlapCommitRevalidation(t *testing.T) {
 		wantSecondFit bool
 	}{
 		{name: "identical fact both decide new", second: shared, wantMemories: 1},
+		{name: "overlapping schedule change", second: strings.Replace(shared, "02:15", "02:16", 1), wantMemories: 2, wantSecondFit: true},
 		{name: "distinct fact same topic", second: "Juniper staging backups verify checksums after each run.", wantMemories: 2, wantSecondFit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

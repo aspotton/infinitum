@@ -62,10 +62,13 @@ def trial(binary, tmp, mode, vectors, reverse):
         stats = submit("routing", PAIRS["routing"][0])
         if mode == "--learn-evolve":
             require(stats["reinforced"] == 1, "lost confirmation")
-            old = L.search(port, PORT.format(7412))[0]["memory"]
-            require(old["content"] == PORT.format(7412), "wrong correction target")
+            # Both can be retrieved. Resolve the target by its content, never its rank.
+            ports = {h["memory"]["content"]: h["memory"]["id"]
+                     for h in L.search(port, PORT.format(7412)) if h["memory"]["topic"] == "cedar"}
+            require(set(ports) == set(PAIRS["cedar"]), "missing alternate port")
+            target = ports[PORT.format(7412)]
             stats = submit("cedar", PORT.format(8070), operation_hint="supersede",
-                           explicit_correction=True, supersedes_memory_ids=[old["id"]])
+                           explicit_correction=True, supersedes_memory_ids=[target])
             require(stats["superseded"] == 1, "explicit correction blocked")
         else:
             require(stats["duplicate"] == 1, "repeat escaped duplicate guard")
@@ -82,7 +85,7 @@ def trial(binary, tmp, mode, vectors, reverse):
             expected.append((PORT.format(7412), "superseded", 1))
             require(db.execute("SELECT new.content FROM memories old JOIN memories new "
                                "ON old.superseded_by=new.id WHERE old.id=? AND old.valid_until IS NOT NULL",
-                               (old["id"],)).fetchall() == [(PORT.format(8070),)], "lost history")
+                               (target,)).fetchall() == [(PORT.format(8070),)], "lost history")
         require(sorted(records) == sorted(expected), "wrong committed content or counts")
         # Each observation must cite the assertion it supports, including the predecessor.
         evidence = db.execute(

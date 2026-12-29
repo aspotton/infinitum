@@ -91,7 +91,7 @@ func (l *Learner) evolutionResult(request, model string, items []any, topics []s
 func (l *Learner) pendingDuplicate(c candidate, pending []store.Change) (bool, bool) {
 	for _, change := range pending {
 		prior := change.Row
-		if prior.Type != c.Type {
+		if prior.Type != c.Type || factsConflict(prior.Content, c.Content) {
 			continue
 		}
 		similarity := recall.LexicalSimilarity(prior.Content, c.Content)
@@ -105,17 +105,25 @@ func (l *Learner) pendingDuplicate(c candidate, pending []store.Change) (bool, b
 	return false, false
 }
 
-// Match Python MemoryLearner._apply. A failed hint cannot edit its named
-// target. A valid distinct assertion can still create a side-by-side fact.
+// A failed hint cannot edit its named target. A valid distinct assertion
+// can still create a side-by-side fact.
 func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.Memory, rc requestContext, sources []string, session *string) (store.Change, bool) {
 	cfg := l.cfg.Memory
 	var named string
 	var confirmation *store.Memory
+	vetoedHint := false
 	if c.Reinforces != nil && c.Hint != "supersede" && !c.Explicit {
 		if m, ok := shown[*c.Reinforces]; ok && m.Status == "active" {
-			named = m.ID
-			c.Topic = m.Topic
 			confirmation = &m
+			if factsConflict(m.Content, c.Content) {
+				// Keep the stale-target check, but do not let this hint
+				// redirect the assertion to a conflicting memory's topic.
+				vetoedHint = true
+				c.Reinforces = nil
+			} else {
+				named = m.ID
+				c.Topic = m.Topic
+			}
 		} else {
 			c.Reinforces = nil // A guessed ID cannot be credited as a targeted match.
 		}
@@ -137,6 +145,12 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 			}
 			change.Targets = append(change.Targets, old)
 		}
+		// Never partially apply an implicit replacement or turn a vetoed
+		// group into a one-target refinement. Preserve the new assertion.
+		if !c.Explicit && len(change.Targets) > 0 && groupConflict(change.Targets, c.Content) {
+			change.Targets = nil
+			return change, false
+		}
 		// Duplicated or invented IDs cannot turn an in-place refinement
 		// into a replacement. Count only distinct, eligible predecessors.
 		if !c.Explicit && len(change.Targets) == 1 {
@@ -151,7 +165,7 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 		return change, false
 	}
 
-	var best *recall.Hit
+	var best, exact *recall.Hit
 	for i, h := range hits {
 		m := h.Memory
 		if m.Status != "active" || m.Type != c.Type || m.Topic != c.Topic {
@@ -160,9 +174,14 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 		if best == nil || m.ID == named {
 			best = &hits[i]
 		}
-		if m.ID == named {
-			break
+		if exact == nil && m.Content == c.Content {
+			exact = &hits[i]
 		}
+	}
+	// A veto must not redirect evidence to an unrelated lower-ranked
+	// semantic neighbor. A verbatim repeat can still confirm its own row.
+	if vetoedHint || (best != nil && factsConflict(best.Memory.Content, c.Content)) {
+		best = exact
 	}
 	if best != nil {
 		lex := recall.LexicalSimilarity(best.Memory.Content, c.Content)
@@ -183,7 +202,7 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 		cutoff := l.now().Add(-time.Duration(cfg.EpisodicDays * float64(24*time.Hour)))
 		for _, h := range hits {
 			if h.Memory.Type == "episodic" && h.Memory.Status == "active" && recent(h.Memory, cutoff) &&
-				recall.LexicalSimilarity(h.Memory.Content, c.Content) >= cfg.Dedup {
+				lexicalDuplicate(h.Memory.Content, c.Content, cfg.Dedup) {
 				return store.Change{}, true
 			}
 		}

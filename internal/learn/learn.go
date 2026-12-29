@@ -411,6 +411,12 @@ func (l *Learner) validateProvenance(ctx context.Context, p learnPayload, source
 	return proj, nil
 }
 
+// lexicalDuplicate is shared by pending, stored and commit-time checks.
+// Keep the conflict veto after the threshold on the transaction path.
+func lexicalDuplicate(a, b string, floor float64) bool {
+	return recall.LexicalSimilarity(a, b) >= floor && !factsConflict(a, b)
+}
+
 // CommitGuard is the commit-boundary arm of the duplicate guards: it re-runs
 // exactly the decide-time content rules - the same recent() and the same
 // lexical thresholds over ConflictingActive's loaded rows, so decide-time and
@@ -428,11 +434,11 @@ func (l *Learner) CommitGuard() store.CommitGuard {
 		}
 		for _, m := range active {
 			if m.Type == row.Type && m.Topic == row.Topic &&
-				recall.LexicalSimilarity(row.Content, m.Content) >= reinforce {
+				lexicalDuplicate(row.Content, m.Content, reinforce) {
 				return true, nil
 			}
 			if row.Type == "episodic" && m.Type == "episodic" && recent(m, cutoff) &&
-				recall.LexicalSimilarity(row.Content, m.Content) >= dedup {
+				lexicalDuplicate(row.Content, m.Content, dedup) {
 				return true, nil
 			}
 		}
@@ -468,7 +474,7 @@ func (l *Learner) search(ctx context.Context, rc requestContext, text string) ([
 func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidate, pending []store.MemoryRow) (bool, error) {
 	for _, prior := range pending {
 		if prior.Topic == c.Topic && prior.Type == c.Type &&
-			recall.LexicalSimilarity(c.Content, prior.Content) >= l.cfg.Memory.Reinforce {
+			lexicalDuplicate(c.Content, prior.Content, l.cfg.Memory.Reinforce) {
 			return true, nil
 		}
 	}
@@ -482,7 +488,7 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 	if c.Type == "episodic" {
 		for _, prior := range pending {
 			if prior.Type == "episodic" &&
-				recall.LexicalSimilarity(c.Content, prior.Content) >= l.cfg.Memory.Dedup {
+				lexicalDuplicate(c.Content, prior.Content, l.cfg.Memory.Dedup) {
 				l.episodicSkips.Add(1)
 				l.incrementMeta("episodic_skips_total")
 				return true, nil
@@ -493,16 +499,22 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 	if err != nil {
 		return false, err
 	}
-	// The compatible-match arm is type-agnostic in the reference: an exact
-	// type and topic neighbor above the equivalence thresholds makes a
-	// labeled-new candidate a duplicate, never a second row.
+	// After a conflicting match, accept only a verbatim repeat. A weaker
+	// semantic match must not suppress the new fact instead.
+	vetoed := false
 	for _, hit := range matches {
 		if hit.Memory.Topic != c.Topic || hit.Memory.Type != c.Type {
 			continue
 		}
+		if vetoed && c.Content != hit.Memory.Content {
+			continue
+		}
 		if recall.LexicalSimilarity(c.Content, hit.Memory.Content) >= l.cfg.Memory.Reinforce ||
 			hit.Semantic >= l.cfg.Memory.ReinforceSemantic {
-			return true, nil
+			if !factsConflict(c.Content, hit.Memory.Content) {
+				return true, nil
+			}
+			vetoed = true
 		}
 	}
 	// The episodic arm additionally skips a near-verbatim still-live twin
@@ -512,7 +524,7 @@ func (l *Learner) isDuplicate(ctx context.Context, rc requestContext, c candidat
 		cutoff := l.now().Add(-time.Duration(l.cfg.Memory.EpisodicDays * float64(24*time.Hour)))
 		for _, hit := range matches {
 			if hit.Memory.Type == "episodic" && recent(hit.Memory, cutoff) &&
-				recall.LexicalSimilarity(c.Content, hit.Memory.Content) >= l.cfg.Memory.Dedup {
+				lexicalDuplicate(c.Content, hit.Memory.Content, l.cfg.Memory.Dedup) {
 				l.episodicSkips.Add(1)
 				l.incrementMeta("episodic_skips_total")
 				return true, nil
