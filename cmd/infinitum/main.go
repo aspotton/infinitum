@@ -25,12 +25,16 @@ const usage = `Infinitum • Go snapshot tools and chat proxy
   infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
   infinitum init     --out NEW_FILE
   infinitum migrate  --source FILE (--check | --out NEW_FILE)
+  infinitum handoff  --source FILE (--check | --out NEW_FILE --confirm PLAN_ID)
+                     [--adopt-summaries] [--adopt-consolidation] [--model NAME]
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
 Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event).
 Use init for a fresh database, snapshot for a backup or migrate for an upgraded copy.
-These commands never overwrite an existing file. Migration never starts workers.
+Use handoff --check to review the queue. Only confirmed topic work on a new copy
+can change ownership. See docs/GO_HANDOFF.md. No offline command starts workers.
+These commands never overwrite an existing file.
 Only --record-db writes chat history. Use a dedicated trial file.
 Optional workers prepare pending jobs. Use --learn-new for creation only or
 --learn-evolve to also reinforce, refine and supersede existing memories.
@@ -71,6 +75,32 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return errors.New(usage)
 		}
 		return store.Initialize(ctx, *dst)
+	case "handoff":
+		src := fs.String("source", "", "stopped current-schema SQLite store")
+		dst := fs.String("out", "", "new private backup to receive approved jobs")
+		check := fs.Bool("check", false, "inventory jobs and preview a transfer")
+		confirm := fs.String("confirm", "", "reviewed plan ID from --check with the same options")
+		var p store.HandoffPolicy
+		fs.BoolVar(&p.Summaries, "adopt-summaries", false, "select eligible pending topic summaries")
+		fs.BoolVar(&p.Consolidation, "adopt-consolidation", false, "select eligible pending initial consolidations")
+		fs.StringVar(&p.Model, "model", "", "exact expected model, required for adoption")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 || *src == "" || *check == (*dst != "") || *check == (*confirm != "") {
+			return errors.New("handoff requires --source FILE and either --check or --out NEW_FILE --confirm PLAN_ID")
+		}
+		var report any
+		var err error
+		if *check {
+			report, err = store.CheckHandoff(ctx, *src, p)
+		} else {
+			report, err = store.Handoff(ctx, *src, *dst, p, *confirm)
+		}
+		if err != nil {
+			return sourceError(err)
+		}
+		return json.NewEncoder(out).Encode(report)
 	case "migrate":
 		src := fs.String("source", "", "Infinitum SQLite database to read")
 		dst := fs.String("out", "", "new upgraded database (never overwrites)")
@@ -89,14 +119,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			report, err = store.Migrate(ctx, *src, *dst)
 		}
 		if err != nil {
-			var sqliteErr interface{ Code() int }
-			if errors.As(err, &sqliteErr) {
-				switch sqliteErr.Code() & 0xff {
-				case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
-					return fmt.Errorf("database locked, stop the recording server cleanly before migration: %w", err)
-				}
-			}
-			return err
+			return sourceError(err)
 		}
 		return json.NewEncoder(out).Encode(report)
 	case "snapshot":
@@ -243,4 +266,15 @@ func dispatch(line []byte, db *store.Snapshot, engine *recall.Engine) (any, erro
 	default:
 		return nil, errors.New("unknown replay operation")
 	}
+}
+
+func sourceError(err error) error {
+	var sqliteErr interface{ Code() int }
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case 5, 6: // SQLITE_BUSY, SQLITE_LOCKED
+			return fmt.Errorf("database locked, stop the recording server cleanly before migration or handoff: %w", err)
+		}
+	}
+	return err
 }
