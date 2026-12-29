@@ -68,6 +68,7 @@ func TestMigrationPreflight(t *testing.T) {
 
 func TestMigrationRejectsUnknownOrBrokenStores(t *testing.T) {
 	for name, change := range map[string]string{
+		"null-key":  "INSERT INTO meta VALUES(NULL,'value')",
 		"unrelated": "CREATE TABLE other(n)",
 		"required":  "DROP TABLE requests",
 		"column":    "ALTER TABLE memories ADD COLUMN domain TEXT",
@@ -86,6 +87,13 @@ func TestMigrationRejectsUnknownOrBrokenStores(t *testing.T) {
 			path, _ := migrationSource(t, initialSchema+change)
 			if _, err := CheckMigration(t.Context(), path); err == nil {
 				t.Fatal("accepted invalid schema or data")
+			}
+			dest := filepath.Join(t.TempDir(), "target.db")
+			if _, err := Migrate(t.Context(), path, dest); err == nil {
+				t.Fatal("published invalid schema or data")
+			}
+			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatal("destination exists", err)
 			}
 		})
 	}

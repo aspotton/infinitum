@@ -120,6 +120,9 @@ func planLayout(ctx context.Context, tx *sql.Tx, p *MigrationPlan) ([]importTabl
 	}
 	_, p.SourceFTS = old["memories_fts"]
 	for name, obj := range current {
+		if obj.kind == "table" && name != "memories_fts" && !strings.HasPrefix(name, "memories_fts_") && !slices.Contains(migrationTables, name) {
+			return nil, fmt.Errorf("no migration defined for table %s", name)
+		}
 		_, present := old[name]
 		if strings.HasPrefix(name, "memories_fts_") && present != p.SourceFTS {
 			return nil, errors.New("incomplete FTS5 shadow tables")

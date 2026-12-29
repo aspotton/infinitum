@@ -96,6 +96,15 @@ func planMigration(ctx context.Context, tx *sql.Tx, source string) (MigrationPla
 		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM prior."+table.name).Scan(&count); err != nil {
 			return p, nil, err
 		}
+		// Every shipped table starts with a key. SQLite permits NULL even in
+		// a TEXT PRIMARY KEY unless NOT NULL is separately specified.
+		var missing bool
+		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM prior."+table.name+" WHERE "+table.columns[0]+" IS NULL)").Scan(&missing); err != nil {
+			return p, nil, err
+		}
+		if missing {
+			return p, nil, fmt.Errorf("null key in %s", table.name)
+		}
 		p.Rows[table.name] = count
 	}
 	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM prior.memories WHERE status='active'").Scan(&p.Active); err != nil {
