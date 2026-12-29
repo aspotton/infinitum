@@ -22,7 +22,7 @@ type HandoffPolicy struct {
 
 func (p HandoffPolicy) validate() error {
 	if p.Model != strings.TrimSpace(p.Model) || (p.Summaries || p.Consolidation) != (p.Model != "") {
-		return errors.New("supply --model only and always with an explicit topic adoption flag")
+		return errors.New("use --model NAME together with --adopt-summaries or --adopt-consolidation")
 	}
 	return nil
 }
@@ -47,6 +47,11 @@ type HandoffCounts struct {
 // Only fixed labels and aggregate counts leave the command. The digest is
 // a stale-plan guard, not a credential or proof of source authenticity.
 type HandoffPlan struct {
+	Interactions struct {
+		PrepareOnly int `json:"prepare_only"`
+		Create      int `json:"learn_new"`
+		Evolve      int `json:"learn_evolve"`
+	} `json:"go_interactions"`
 	ByType        map[string]*HandoffCounts `json:"by_type"`
 	Reasons       map[string]int            `json:"reasons"`
 	Running       int                       `json:"running"`
@@ -68,7 +73,7 @@ type handoffJob struct {
 
 type handoffTopic struct {
 	summary, consolidation int
-	updates, owned         int
+	updates, tagged        int
 	conflict               bool
 	active                 int
 }
@@ -159,7 +164,7 @@ func (j handoffJob) ownership() (owned, conflict bool) {
 	switch j.Kind {
 	case "go_prepare_interaction":
 		owned = (j.Status == "staged" || j.Status == "preparing") && (n == 0 || j.New.String == "1" || j.Evolve.String != "")
-		return owned, !owned
+		return owned && !j.Audit.Valid, !owned || j.Audit.Valid
 	case "learn_interaction":
 		var v struct {
 			Request string `json:"request_id"`
@@ -195,6 +200,23 @@ func (h *handoff) classify(j handoffJob, p HandoffPolicy, topics map[string]*han
 		return
 	} else if owned {
 		c.Go++
+		switch {
+		case j.New.Valid:
+			h.Interactions.Create++
+		case j.Evolve.Valid:
+			h.Interactions.Evolve++
+		case j.Kind == "go_prepare_interaction":
+			h.Interactions.PrepareOnly++
+		case j.Kind == summaryType:
+			// A matching delta tag alone cannot prove the worker still
+			// exists. Require one valid enrollment for the same topic.
+			var v summaryPayload
+			if json.Unmarshal([]byte(j.Raw), &v) == nil {
+				if t := topics[v.Topic]; t != nil && t.summary == 1 && !ambiguous[summaryType] {
+					h.Unassigned -= t.tagged
+				}
+			}
+		}
 		return
 	}
 	if j.Kind == "learn_interaction" {
@@ -216,7 +238,7 @@ func (h *handoff) classify(j handoffJob, p HandoffPolicy, topics map[string]*han
 		return
 	}
 	summary := j.Kind == summaryType
-	if summary && (t.updates == 0 || t.owned != 0 || t.conflict) {
+	if summary && (t.updates == 0 || t.tagged != 0 || t.conflict) {
 		review("missing_or_conflicting_updates")
 		return
 	}
@@ -224,12 +246,13 @@ func (h *handoff) classify(j handoffJob, p HandoffPolicy, topics map[string]*han
 		drain("insufficient_active_memories")
 		return
 	}
-	if (summary && p.Summaries || !summary && p.Consolidation) && model != p.Model {
+	selected := summary && p.Summaries || !summary && p.Consolidation
+	if selected && model != p.Model {
 		drain("model_mismatch")
 		return
 	}
 	c.Eligible++
-	if (summary && !p.Summaries) || (!summary && !p.Consolidation) {
+	if !selected {
 		h.Unresolved++
 		return
 	}
@@ -329,7 +352,9 @@ func (h *handoff) topicState(ctx context.Context, tx *sql.Tx, enc *json.Encoder)
 	ambiguous := map[string]bool{}
 	rows, err := tx.QueryContext(ctx, `SELECT job_type,
 		CASE WHEN json_valid(payload_json) AND typeof(payload_json)='text' THEN
-		 CASE WHEN json_type(payload_json,'$.topic')='text' THEN json_extract(payload_json,'$.topic') END END
+		 CASE WHEN json_type(payload_json,'$.topic')='text'
+		      AND (SELECT count(*) FROM json_each(payload_json) WHERE lower(key)='topic')=1
+		      THEN json_extract(payload_json,'$.topic') END END
 		FROM prior.jobs WHERE job_type IN ('refresh_topic_summary','consolidate_topic')
 		AND status IN ('pending','running')`)
 	if err != nil {
@@ -381,10 +406,9 @@ func (h *handoff) topicState(ctx context.Context, tx *sql.Tx, enc *json.Encoder)
 		if !valid || marker.Valid && marker.String != stamp {
 			t.conflict = true
 		}
-		if valid && marker.Valid && marker.String == stamp && t.summary == 1 {
-			t.owned++
-		} else {
-			h.Unassigned++
+		h.Unassigned++
+		if valid && marker.Valid && marker.String == stamp {
+			t.tagged++
 		}
 	}
 	if err = rows.Err(); err != nil {

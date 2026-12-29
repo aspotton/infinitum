@@ -122,3 +122,26 @@ func TestHandoffNeverAdoptsAmbiguousWork(t *testing.T) {
 		t.Fatal("unmigrated store accepted")
 	}
 }
+
+func TestHandoffReportsOrphanedUpdatesAndModes(t *testing.T) {
+	path, db := migrationSource(t, initialSchema+mixedHandoff)
+	handoffSQL(t, db, `INSERT INTO meta VALUES('go_summary_dirty|one','2025-01-02T00:00:00+00:00');
+	INSERT INTO jobs(id,job_type,payload_json,created_at,run_after)
+	VALUES('ev','learn_interaction','{"request_id":"req"}','old','old');
+	INSERT INTO meta VALUES('go_evolve_eligible|ev','req');`)
+	p, err := CheckHandoff(t.Context(), path, bothTopics)
+	if err != nil || p.Unassigned != 2 || p.ByType[summaryType].Selected != 0 || p.Interactions.PrepareOnly != 1 ||
+		p.Interactions.Create != 1 || p.Interactions.Evolve != 1 {
+		t.Fatal(p, err)
+	}
+	// SQLite and Python can disagree about duplicate JSON keys. A second
+	// pending owner with a hidden target must not unlock the first one.
+	handoffSQL(t, db, `DELETE FROM meta WHERE key='go_summary_dirty|one';
+	INSERT INTO jobs(id,job_type,payload_json,created_at,run_after)
+	VALUES('opaque','refresh_topic_summary','{"topic":"elsewhere","topic":"private","model":"worker"}',
+	'2025-01-01T00:00:00+00:00','2025-01-01T00:00:00+00:00')`)
+	p, err = CheckHandoff(t.Context(), path, bothTopics)
+	if err != nil || p.ByType[summaryType].Selected != 0 || p.Reasons["ambiguous_topic_owner"] != 1 {
+		t.Fatal(p, err)
+	}
+}
