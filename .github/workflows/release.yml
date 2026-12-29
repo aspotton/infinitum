@@ -55,3 +55,52 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  go-release:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install uv
+      - run: uv sync --frozen --extra dev --extra tokenizer
+      - run: make go-check PYTHON=.venv/bin/python3
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - run: make go-package-check go-image-check
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: go-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}-go
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
+            type=sha,prefix=sha-
+          flavor: latest=false
+      - uses: docker/build-push-action@v6
+        with:
+          context: build/go-image
+          file: Go.Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.go-meta.outputs.tags }}
+          labels: ${{ steps.go-meta.outputs.labels }}
+      - name: Attach verified Linux binaries and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" build/dist/infinitum-go-*.tar.gz build/dist/SHA256SUMS

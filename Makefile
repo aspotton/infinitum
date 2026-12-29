@@ -37,3 +37,19 @@ go-parity: go-build
 	$(PYTHON) -m parity.consolidation --binary build/infinitum
 
 go-check: go-test go-parity go-linux
+
+.PHONY: go-dist go-package-check go-image-context go-image-check
+
+go-dist: go-linux
+	sh scripts/package-go.sh "$(VERSION)"
+
+go-package-check: go-dist
+	sh scripts/test-go-archive.sh "$(VERSION)"
+
+go-image-context: go-linux
+	install -Dm755 build/linux-amd64/infinitum build/go-image/linux-amd64/infinitum
+	install -Dm755 build/linux-arm64/infinitum build/go-image/linux-arm64/infinitum
+
+go-image-check: go-image-context
+	sh scripts/test-go-image.sh amd64 "$(VERSION)"
+	sh scripts/test-go-image.sh arm64 "$(VERSION)"
