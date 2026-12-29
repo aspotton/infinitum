@@ -26,19 +26,9 @@ const (
         OR (j.status='running' AND j.locked_at<?)) ORDER BY j.run_after,j.rowid LIMIT 1)
         RETURNING id,payload_json,attempts,locked_at,(SELECT value FROM meta WHERE key='go_consolidation_job|'||jobs.id)`
 	consolidationFence = ` WHERE id=? AND job_type='consolidate_topic' AND status='running' AND locked_at=? AND attempts=? AND payload_json=? AND EXISTS(SELECT 1 FROM meta WHERE key=? AND value=?)`
-	// Rank by churn, not total size. Filter busy topics after grouping.
-	dueTopic = `WITH due AS (
-        SELECT m.topic, sum(m.created_at>coalesce(t.value,?) OR m.updated_at>coalesce(t.value,?)) AS changed
-        FROM memories m LEFT JOIN meta t ON t.key=?||m.topic
-        WHERE m.status='active' AND m.topic<>'' AND (t.key IS NULL OR t.value<=?)
-        GROUP BY m.topic HAVING changed>=? AND count(*)>=2)
-        SELECT topic FROM due WHERE topic NOT IN (
-            SELECT coalesce(CASE WHEN json_valid(j.payload_json) THEN json_extract(j.payload_json,'$.topic') END,'')
-            FROM jobs j WHERE j.job_type='consolidate_topic' AND j.status IN ('pending','running'))
-        ORDER BY changed DESC,topic LIMIT 1`
-	selectPage = memorySelect + `WHERE status='active' AND topic=? ORDER BY updated_at,id LIMIT ?`
-	churnCount = `SELECT count(*) FILTER(WHERE created_at>? OR updated_at>?), coalesce(max(updated_at),''),count(*) FROM memories WHERE status='active' AND topic=?`
-	auditSQL   = `INSERT INTO events(id,session_id,event_type,role,content,metadata_json,created_at,content_blob)
+	selectPage         = memorySelect + `WHERE status='active' AND topic=? ORDER BY updated_at,id LIMIT ?`
+	churnCount         = `SELECT count(*) FILTER(WHERE created_at>? OR updated_at>?), coalesce(max(updated_at),''),count(*) FROM memories WHERE status='active' AND topic=?`
+	auditSQL           = `INSERT INTO events(id,session_id,event_type,role,content,metadata_json,created_at,content_blob)
         VALUES(?,'consolidation',?,'system',?,?,?,?)`
 )
 
@@ -121,28 +111,6 @@ func enqueueConsolidation(ctx context.Context, tx *sql.Tx, p consolidationPayloa
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO meta(key,value) VALUES(?,?)", consolidationKey+id, string(raw))
 	return err
-}
-
-func (q *Queue) ScheduleConsolidation(ctx context.Context, now time.Time) (bool, error) {
-	c := q.consolidation
-	if c == nil {
-		return false, errors.New("consolidation disabled")
-	}
-	queued := false
-	err := q.learnFence(ctx, func(tx *sql.Tx) error {
-		var topic string
-		cutoff := now.Add(-time.Duration(c.cfg.Interval * float64(time.Second)))
-		err := tx.QueryRowContext(ctx, dueTopic, epoch, epoch, consolidationLast, ISOTime(cutoff), c.cfg.MinChanged).Scan(&topic)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		queued = true
-		return enqueueConsolidation(ctx, tx, consolidationPayload{Topic: topic, Model: c.model}, now)
-	}, nil)
-	return queued && err == nil, err
 }
 
 type ConsolidationBatch struct {
