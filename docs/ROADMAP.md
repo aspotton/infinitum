@@ -10,13 +10,13 @@ Use this table to pick and track the next optimization. Each ID links to a [work
 | --- | --- | --- | --- |
 | [OPT-1 Repeated private searches](OPTIMIZATIONS.md#opt-1-repeated-private-searches) | Ready | Separate duplicate searches from useful follow-ups and count upstream rounds. | — |
 | [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Ready | Identify missed reuse in the prompt and at apply time using T2. | — |
-| [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | Ready | Check whether the three incorrect reinforcement proposals reach a database commit. | [Decision probe](OPTIMIZATIONS.md#reproduced-learner-decisions) |
+| [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | Done | Guard automatic learning and consolidation. All 40 synthetic conflict cases retained both facts. | [SQLite results and checks](OPTIMIZATIONS.md#sqlite-results-and-regression-checks) |
 | [OPT-4 Retrieval candidates](OPTIMIZATIONS.md#opt-4-retrieval-candidates) | Ready | Explain each fallback and compare ordered hits with an exhaustive search. | — |
 | [OPT-5 Large stores](OPTIMIZATIONS.md#opt-5-large-stores) | Ready | Isolate the text cache budget from the full-scan row limit. | — |
-| [OPT-6 Cross-topic duplicates](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) | Waiting | Only if OPT-2 finds missed duplicates and OPT-3 supplies conflict tests, evaluate pairs offline. | — |
+| [OPT-6 Cross-topic duplicates](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) | Waiting | OPT-3 supplies the conflict tests. Evaluate pairs offline only if OPT-2 finds missed duplicates. | — |
 | [OPT-7 Retrieval outcomes](OPTIMIZATIONS.md#opt-7-retrieval-outcomes) | Ready | Measure correction and drill-down signals offline before considering ranking changes. | — |
 
-**Start with OPT-3.** The learner proposed reinforcement for opposite facts in isolation. Verify the end-to-end impact first. OPT-1 addresses chat latency and OPT-2 covers topic quality. The other ready investigations can proceed independently. Use the same search fixtures for OPT-4 and OPT-5.
+Start with **OPT-1** for chat latency or **OPT-2** for memory quality. OPT-2 can establish whether OPT-6 is worth pursuing. Use the same search fixtures for OPT-4 and OPT-5.
 
 1. Pick one ID. Change its state to **In progress** and put the branch or PR in the last column. Keep status here so the briefs and older design notes cannot drift out of sync.
 2. Record the command, baseline, result, controls and decision in the PR or a linked repository note. Remove private data. Link the evidence in the row.
