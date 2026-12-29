@@ -14,7 +14,7 @@ cd infinitum-go-v*-linux-arm64
 ./infinitum version
 ```
 
-The archive contains the binary, this guide and a starter YAML file. The commands below assume `bin=./build/infinitum` in a checkout or `bin=./infinitum` in the unpacked directory. Set `cfg` to your trusted YAML. Go takes its listener and SQLite filename from the command line. Export variables used by the YAML and ensure the model endpoints point directly at the intended providers. A proxy loop can duplicate requests and writes.
+The archive contains the binary, this guide, [startup instructions](GO_STARTUP.md) and both example YAML files. The commands below assume `bin=./build/infinitum` in a checkout or `bin=./infinitum` in the unpacked directory. Set `cfg` to your trusted YAML. Preview the effective listener and SQLite selection with `serve --check` using the same settings as the real run. Export variables used by the YAML and ensure the model endpoints point directly at the intended providers. A proxy loop can duplicate requests and writes.
 
 ## Start with a separate database
 
@@ -53,17 +53,16 @@ Only the first SQLite backup reads the source in the rehearsal. SQLite may creat
 
 ## Exercise the actual clients
 
-Use a disposable copy with approved model endpoints. Some maintenance and consolidation tasks can send existing memory text to the model and merge rows during idle periods. For a full trial, enable learning, topic summaries and consolidation in YAML with an explicit learning model. Omit optional flags for any features you want left off.
+Use a disposable copy with approved model endpoints. Some maintenance and consolidation tasks can send existing memory text to the model and merge rows during idle periods. For a full trial, enable learning, topic summaries and consolidation in YAML with an explicit learning model. The [full profile](GO_STARTUP.md#how-settings-combine) enables the corresponding jobs. Use `--consolidate=false` to pause merges or `--maintenance=false` to pause maintenance. Add `--mcp` only for a trusted client that needs direct memory tools.
 
 ```sh
 bin=./build/infinitum
 trial="$HOME/infinitum-go-trial"
 "$bin" serve --record-db "$trial/lifecycle.db" --config "$HOME/infinitum.yaml" \
-  --job-workers 1 --learn-evolve --topic-summaries --maintenance --consolidate \
-  --admin-writes --timings
+  --profile full --timings
 ```
 
-`--admin-writes` allows manual create and archive independently of learning. Leave it off if your clients only need chat, search and diagnostics. From a second terminal, use the following checks.
+Adding `--admin-writes` allows manual create and archive independently of learning. Leave it off if your clients only need chat, search and diagnostics. From a second terminal, use the following checks.
 
 ```sh
 ./build/infinitum healthcheck

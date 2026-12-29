@@ -24,6 +24,12 @@ CHAT = "/v1/chat/completions"
 SENTINEL = b"data: [DONE]\n\n"
 
 
+def fixture_environment():
+    # Operator startup settings must never expose the trial or its model calls.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("INFINITUM_")}
+    return dict(env, NO_PROXY=HOST, no_proxy=HOST)
+
+
 def check(condition, msg):
     if not condition:
         raise AssertionError(msg)
@@ -146,7 +152,7 @@ def service(command, tmp, snapshot=None, *, serve_args=(), record_db=None, learn
             }
         document.update(extra_config or {})
         cfg.write_bytes(encode(document))
-        env = dict(os.environ, NO_PROXY=HOST, no_proxy=HOST)
+        env = fixture_environment()
         thread = threading.Thread(target=mock.serve_forever, daemon=True)
         thread.start()
         logfile = logs.open("wb") if logs is not None else None

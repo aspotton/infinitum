@@ -8,6 +8,8 @@ Keep Python running on its existing database. Point one test client at `http://1
 | `--snapshot FILE` | Opens an existing standalone backup | Read-only |
 | `--record-db FILE` | Opens a [newly initialized store](#start-empty) or a dedicated writable copy | Appends requests, events and injection links |
 
+The step-by-step examples use the default `manual` profile with no Go runtime overrides. To save your usual arguments, use the [startup settings](GO_STARTUP.md) and add `--check` before the first run. For a full recorder use `--profile full`. Optional [MCP access](GO_STARTUP.md#mcp-listener) works with all three database inputs and stays read-only. When an option is set in YAML or the environment, omit it from the command only if you want to inherit that setting. To override it use `--flag=false`.
+
 ## Start the trial
 
 From a checkout, run `make go-build` with Go 1.26 or newer. For release archives, [verify the package](GO_CUTOVER.md#install) before extraction and substitute the extracted executable for `./build/infinitum` below.

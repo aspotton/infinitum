@@ -33,6 +33,7 @@ type object = map[string]json.RawMessage
 type fields = map[string]any
 
 type Server struct {
+	mcpStatus                                  fields
 	admin                                      *store.Admin
 	jobs                                       *jobs.Pool
 	jobSequence                                atomic.Uint64
@@ -68,25 +69,33 @@ func validate(base string, seconds float64) error {
 	return nil
 }
 
+// ValidateSettings checks provider settings without opening a database.
+func ValidateSettings(cfg config.Config) error {
+	if err := validate(cfg.Upstream.BaseURL, cfg.Upstream.Timeout); err != nil {
+		return fmt.Errorf("upstream: %w", err)
+	}
+	if cfg.Embeddings.Enabled {
+		if err := validate(cfg.Embeddings.BaseURL, cfg.Embeddings.Timeout); err != nil {
+			return fmt.Errorf("embeddings: %w", err)
+		}
+		if cfg.Embeddings.MaxInput < 0 || cfg.Embeddings.Model == "" {
+			return errors.New("invalid embedding model or input limit")
+		}
+	}
+	if cfg.Memory.StreamReasoning != "live" && cfg.Memory.StreamReasoning != "buffered" {
+		return errors.New("invalid stream_reasoning")
+	}
+	return nil
+}
+
 // New builds the chat proxy. A non-zero now pins the retrieval clock
 // and response timestamps. Deterministic IDs require a pinned clock.
 func New(db *store.Snapshot, cfg config.Config, tokenizer, version string, timings bool, now time.Time, testIDs bool) (*Server, error) {
 	if testIDs && now.IsZero() {
 		return nil, errors.New("test IDs require a non-zero frozen clock")
 	}
-	if err := validate(cfg.Upstream.BaseURL, cfg.Upstream.Timeout); err != nil {
-		return nil, fmt.Errorf("upstream: %w", err)
-	}
-	if cfg.Embeddings.Enabled {
-		if err := validate(cfg.Embeddings.BaseURL, cfg.Embeddings.Timeout); err != nil {
-			return nil, fmt.Errorf("embeddings: %w", err)
-		}
-		if cfg.Embeddings.MaxInput < 0 || cfg.Embeddings.Model == "" {
-			return nil, errors.New("invalid embedding model or input limit")
-		}
-	}
-	if cfg.Memory.StreamReasoning != "live" && cfg.Memory.StreamReasoning != "buffered" {
-		return nil, errors.New("invalid stream_reasoning")
+	if err := ValidateSettings(cfg); err != nil {
+		return nil, err
 	}
 	clock := now
 	if clock.IsZero() {
@@ -226,6 +235,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	h["active_requests"] = s.active.Load()
 	h["memory_enabled"] = s.cfg.Memory.Enabled
 	h["admin_writes_enabled"] = s.admin != nil
+	h["mcp_enabled"] = s.mcpStatus != nil
+	if s.mcpStatus != nil && r.URL.Path == "/status" {
+		h["mcp"] = s.mcpStatus
+	}
 	if r.URL.Path == "/status" {
 		now := s.stamp()
 		stats, counts, skips, err := s.db.Statistics(r.Context(), now)
@@ -275,7 +288,6 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 					h["topic_summaries_enabled"] = s.cfg.Learning.Summary.Run
 					h["maintenance_enabled"] = s.cfg.Learning.Maintenance
 					h["consolidation_enabled"] = s.cfg.Learning.Consolidation.Run
-
 				}
 				h["learning_skips"] = map[string]uint64{
 					"learning_off": s.skipOff.Load(), "subsession_suppressed": s.skipSubsession.Load(),
@@ -354,6 +366,12 @@ type turn struct {
 }
 
 func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
+	t := s.begin(r)
+	w.Header().Set("X-Infinitum-Request-Id", t.id)
+	return t
+}
+
+func (s *Server) begin(r *http.Request) *turn {
 	s.active.Add(1)
 	user, derived := resolve(r.Header, s.cfg.Affinity)
 	debug := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Infinitum-Debug")))
@@ -375,7 +393,6 @@ func (s *Server) start(w http.ResponseWriter, r *http.Request) *turn {
 			s.fallbacks.Add(1)
 		}
 	})
-	w.Header().Set("X-Infinitum-Request-Id", t.id)
 	return t
 }
 

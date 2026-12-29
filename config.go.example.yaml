@@ -1,0 +1,34 @@
+# Standalone Go example. Run in a private directory.
+#   ./infinitum init --out ./infinitum-go.db      # once for a new empty store
+#   ./infinitum serve --config config.go.example.yaml --check
+#   ./infinitum serve --config config.go.example.yaml
+# Existing users can add just runtime and mcp to their trusted YAML.
+runtime:
+  record_db: ./infinitum-go.db   # or use source or snapshot for read-only access
+  listen: 127.0.0.1:8789
+  profile: manual                # full enables evolution, maintenance and configured topic jobs
+  tokenizer: fallback
+  timings: true
+  admin_writes: false
+
+mcp:
+  enabled: false                 # --mcp enables the separate read-only listener
+  listen: 127.0.0.1:8790
+  path: /mcp
+  tools: [search, get]           # use [search] to hide and disable lookup by ID
+  max_results: 10
+  allow_external: false
+  # token_file: /run/secrets/infinitum-mcp   # or supply INFINITUM_MCP_TOKEN
+
+upstream:
+  base_url: ${UPSTREAM_BASE_URL:-http://localhost:4000/v1}
+  api_key: ${UPSTREAM_API_KEY:-}
+
+learning:
+  enabled: true                  # manual profile still requires explicit worker and learning options
+  model: ${LEARNING_MODEL:-}     # set explicitly before enabling consolidation
+  topic_summaries: true
+  consolidation: false
+
+memory:
+  tools_enabled: true            # private tools inside proxied chats, independent of MCP

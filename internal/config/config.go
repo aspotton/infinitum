@@ -1,11 +1,12 @@
-// Package config reads retrieval and proxy settings. The snapshot and listener
-// are explicit CLI options, independent of the Python deployment.
+// Package config reads retrieval and proxy settings. Go server controls are
+// separate from the Python listener and database settings.
 package config
 
 import (
 	"errors"
 	"os"
 	"regexp"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -22,9 +23,9 @@ type Upstream struct {
 // nil until YAML names it, so the reference's tool_choice default survives.
 type Learning struct {
 	Consolidation   Consolidation  `yaml:",inline"`
-	Maintenance     bool           `yaml:"-"` // Explicit trial flag, never enabled by a Python config.
+	Maintenance     bool           `yaml:"-"` // Explicit Go runtime setting.
 	Summary         Summaries      `yaml:",inline"`
-	Evolve          bool           `yaml:"-"` // Only an explicit serve flag permits updates.
+	Evolve          bool           `yaml:"-"` // Set by the Go startup plan.
 	Enabled         bool           `yaml:"enabled"`
 	SkipSubsessions bool           `yaml:"skip_subsessions"`
 	SkipBusy        bool           `yaml:"skip_when_upstream_busy"`
@@ -152,6 +153,49 @@ func expand(n *yaml.Node) {
 }
 
 func Load(path string) (Config, error) {
+	return load(path, nil)
+}
+
+// ServeSections contains only process settings. Other commands, including
+// replay and offline database tools, never interpret these controls.
+type ServeSections struct {
+	Runtime map[string]string `yaml:"runtime"`
+	MCP     mcpSection        `yaml:"mcp"`
+}
+
+type mcpSection map[string]string
+
+// Keep a single parser for tool names and bounds across all input sources.
+// YAML additionally permits a natural sequence under mcp.tools.
+func (section *mcpSection) UnmarshalYAML(node *yaml.Node) error {
+	var items map[string]yaml.Node
+	if err := node.Decode(&items); err != nil {
+		return err
+	}
+	*section = make(mcpSection)
+	for key, item := range items {
+		var value string
+		if key == "tools" && item.Kind == yaml.SequenceNode {
+			var tools []string
+			if err := item.Decode(&tools); err != nil {
+				return err
+			}
+			value = strings.Join(tools, ",")
+		} else if err := item.Decode(&value); err != nil {
+			return err
+		}
+		(*section)[key] = value
+	}
+	return nil
+}
+
+func LoadServe(path string) (Config, ServeSections, error) {
+	var sections ServeSections
+	cfg, err := load(path, &sections)
+	return cfg, sections, err
+}
+
+func load(path string, sections *ServeSections) (Config, error) {
 	cfg := Defaults()
 	if path == "" {
 		return cfg, nil
@@ -166,6 +210,11 @@ func Load(path string) (Config, error) {
 	}
 	if len(doc.Content) > 0 {
 		expand(&doc)
+		if sections != nil {
+			if err = doc.Decode(sections); err != nil {
+				return Config{}, errors.New("invalid runtime or mcp settings (expected scalar values)")
+			}
+		}
 		if err = doc.Decode(&cfg); err != nil {
 			return Config{}, errors.New("invalid retrieval or context setting")
 		}

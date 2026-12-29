@@ -254,3 +254,8 @@ func (s *Snapshot) eachVector(visit func(string, string, []byte, []float32)) err
 	}
 	return rows.Err()
 }
+
+// ActiveMemory loads one current row without walking its evidence history.
+func (s *Snapshot) ActiveMemory(ctx context.Context, id string) (Memory, error) {
+	return scanMemory(s.db.QueryRowContext(ctx, memorySelect+"WHERE id=? AND status='active'", id))
+}

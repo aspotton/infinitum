@@ -26,6 +26,7 @@ The Go migration has a separate sequence from the product phases below. The [Pyt
 | 10d | Implemented | [Go management routes](API.md#go-management-routes). All 12 application routes are present. Creation and archive require explicit permission. |
 | 10e | Rehearsal implemented | [Writer drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy). Python startup, post-switch writes and Go restart on private copies. Run on a representative stopped store before live use. |
 | 10f | Packaging implemented | [Linux archives](GO_CUTOVER.md#install), checksums, [container](DOCKER.md#go-image) and release workflow. Confirm both architecture jobs and exercise a published version before promotion. |
+| 10g | Implemented, opt-in | [Startup profiles, environment and YAML](GO_STARTUP.md), configuration preview and independent read-only MCP access. Check the [startup fixture](../parity/startup.py) before testing a real client. |
 | 11 | Operator validation pending | Real client traffic, single-writer cutover, monitored rollback window and separate Python retirement decision. |
 
 ### Production transition
@@ -35,6 +36,12 @@ The Go migration has a separate sequence from the product phases below. The [Pyt
 3. **Exercise clients and packaging.** Run `make go-check PYTHON=.venv/bin/python3`, `go test -race ./...`, `make go-package-check` and `make go-image-check`. On the target host verify a pinned image or archive, mounted data, signals and restart. Compare chat, cancellation, private tools, provider output and latency with actual clients. The scripted tests use loopback model fixtures.
 4. **Switch one writer.** Follow [the cutover and rollback procedure](GO_CUTOVER.md#switch-and-roll-back). Back up the stopped store, verify it, route one client and check retrieval, learning, error counters and recovery before expanding traffic. Test the reverse switch using the latest data and a known Python version.
 5. **Retire Python separately.** After the rollback window and operational approval, change the default installation and release path. Retain the pinned Python source, fixtures and comparison harness as regression references. No automated step directs live traffic or removes an existing image.
+
+### MCP client validation
+
+A proxied chat can use private memory functions without a client MCP connection. A direct client needs a separate [Streamable HTTP connection](GO_STARTUP.md#mcp-listener). Both can expose tools with similar names. On a private copy, compare `serve --check` with `/status`, connect the real agent, list tools and retrieve one known active fact. Restrict the server to `search` and verify that lookup disappears and direct calls fail. Exercise a restart and a bad token. Verify no new chat events from standalone tool calls.
+
+If the client discovers duplicate names, check whether it prefixes MCP names and try `--memory-tools=false`. If it fails to connect, inspect its transport, URL, network namespace and authorization header before changing access. A client that requires a persistent GET event stream will need another transport option. Keep external access opt-in. Record the tested client version and results before claiming interoperability.
 
 ### Writer rehearsal evidence
 

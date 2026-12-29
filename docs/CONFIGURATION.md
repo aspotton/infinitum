@@ -4,9 +4,11 @@ Every configuration surface, grouped by area. Every key and its factory default 
 
 ## Go command line
 
-The [standalone Go runtime](GO_CUTOVER.md) reads `--config FILE` or `INFINITUM_CONFIG`. It uses `--listen` (default `127.0.0.1:8789`) and one explicit database argument. YAML `server` settings and `memory.database_path` apply to Python. Go `--source` and `--snapshot` are read-only. `--record-db` requires an existing dedicated database. Manual creation and archival need `--admin-writes`, which is off by default and has no YAML equivalent. Only enable it on a trusted listener.
+The [Go startup guide](GO_STARTUP.md) covers all `serve` flags and environment variables. See [config.go.example.yaml](../config.go.example.yaml) for a standalone file. Select the file with `--config FILE` or `INFINITUM_CONFIG`. Explicit flags override environment variables, then the Go `runtime` and `mcp` sections, then profile defaults. Check the settings with `serve --check`.
 
-Recording, administrative writes and background learning are separate choices. For [full learning](GO_HTTP.md#evolve-existing-memories) use `--job-workers 1 --learn-evolve` with optional `--topic-summaries --maintenance --consolidate` and the corresponding enabled YAML settings. `--tokenizer fallback` is the default. Keep options consistent on restart to resume enrolled jobs.
+The API defaults to `127.0.0.1:8789`. Select one database explicitly. `--source` and `--snapshot` are read-only. `--record-db` requires an existing dedicated database. The Python `server` and `memory.database_path` settings do not select these for Go. Enable HTTP create and archive only on a trusted recorder with `--admin-writes` or its configuration equivalent.
+
+The worker instructions below describe the `manual` profile. `--profile full` sets evolution, one worker, maintenance and the configured topic jobs as defaults. Keep startup settings consistent on restart. The optional [MCP listener](GO_STARTUP.md#mcp-listener) has separate authentication and read-only tools even on an admin-enabled recorder. The defaults table below covers the shared Python configuration.
 
 ## Defaults at a glance
 

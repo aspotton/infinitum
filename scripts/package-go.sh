@@ -11,7 +11,7 @@ for arch in amd64 arm64; do
     name="infinitum-go-v$version-linux-$arch"
     mkdir "$stage/$name"
     install -m755 "build/linux-$arch/infinitum" "$stage/$name/infinitum"
-    install -m644 config.example.yaml docs/GO_CUTOVER.md "$stage/$name/"
+    install -m644 config.example.yaml config.go.example.yaml docs/GO_CUTOVER.md docs/GO_STARTUP.md "$stage/$name/"
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$stage" -cf "$stage/$name.tar" "$name"
     gzip -n -c "$stage/$name.tar" > "$out/$name.tar.gz"
 done

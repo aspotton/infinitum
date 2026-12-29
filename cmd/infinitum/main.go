@@ -24,7 +24,9 @@ import (
 const usage = `Infinitum • Go memory runtime
   infinitum version
   infinitum healthcheck [--port 8789]
-  infinitum serve (--source FILE | --snapshot FILE | --record-db FILE [--admin-writes] [--job-workers N [--learn-new | --learn-evolve [--topic-summaries] [--maintenance] [--consolidate]]]) [--config YAML] [--listen 127.0.0.1:8789] [--timings] [--now RFC3339] [--test-ids]
+  infinitum serve [--config FILE] [--record-db FILE | --source FILE | --snapshot FILE]
+                  [--profile manual|full] [--mcp] [--check] [--timings]
+  infinitum serve --help
   infinitum init     --out NEW_FILE
   infinitum migrate  --source FILE (--check | --out NEW_FILE)
   infinitum handoff  --source FILE (--check | --out NEW_FILE --confirm PLAN_ID)
@@ -37,15 +39,10 @@ Use init for a fresh database, snapshot for a backup or migrate for an upgraded 
 Use handoff --check to review the queue. Only confirmed topic work on a new copy
 can change ownership. See docs/GO_HANDOFF.md. No offline command starts workers.
 These commands never overwrite an existing file.
-Only --record-db writes chat history. Use a dedicated trial file.
-Optional workers prepare pending jobs. Use --learn-new for creation only or
---learn-evolve to also reinforce, refine and supersede existing memories.
-Each mode learns only from its own enrolled chats and requires --record-db,
-positive --job-workers and YAML learning.enabled. Add --topic-summaries to
---learn-evolve for incremental topic refresh. Add --maintenance to track
-access, archive episodes and maintain the trial copy. Add --consolidate
-to process changed topics with learning.consolidation and an explicit
-learning.model. See docs/GO_HTTP.md.`
+Use a dedicated --record-db for writes. The manual profile enables features
+individually. The full profile starts evolution, maintenance and configured
+topic processing. Admin writes require separate opt-in.
+See docs/GO_HTTP.md.`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -82,7 +79,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		return healthcheck(ctx, *port)
 	case "serve":
-		return serve(ctx, args[1:], os.Stderr)
+		return serveCommand(ctx, args[1:], os.Stderr, out)
 	case "init":
 		dst := fs.String("out", "", "new empty SQLite trial database")
 		if err := fs.Parse(args[1:]); err != nil {

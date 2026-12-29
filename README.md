@@ -47,6 +47,8 @@ make go-build
 
 That starts a read-only snapshot on `127.0.0.1:8789`. Use a trusted host. For a writable service follow the [installation, single-writer and rollback guide](docs/GO_CUTOVER.md). Manual writes require `--record-db FILE --admin-writes`. Background learning has separate controls. Run `make go-package-check` to produce checked Linux amd64 and arm64 archives under `build/dist`. Release automation publishes a [separate Go image](docs/DOCKER.md#go-image) alongside the Python image.
 
+For a dedicated recorder, `--profile full` starts evolution, maintenance and configured topic jobs. Add `--mcp` to offer read-only memory search and lookup to a Streamable HTTP client at `http://127.0.0.1:8790/mcp`. Configure both once in [Go YAML](config.go.example.yaml), use environment variables, or pass flags. Preview the result with `./build/infinitum serve --config config.go.example.yaml --profile full --mcp --check`. See [Go startup and MCP](docs/GO_STARTUP.md) for precedence, authentication and tool selection.
+
 See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), [upgrading an existing store](docs/GO_MIGRATION.md), [reviewing outstanding jobs](docs/GO_HANDOFF.md), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) tracks release and live validation.
 
 ## What it does

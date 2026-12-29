@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Run is CLI-only. Importing a Python config never authorizes merges.
+// The Go runtime must opt in to merging independently of the Python setting.
 type Consolidation struct {
 	Run        bool    `yaml:"-"`
 	Enabled    bool    `yaml:"consolidation"`

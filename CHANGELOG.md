@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added [Go startup profiles and configuration checks](docs/GO_STARTUP.md). Explicit flags override environment variables and YAML. Existing manual startup remains the default. Linux archives now include a Go example and startup guide.
+- Added an optional [read-only MCP server](docs/GO_STARTUP.md#mcp-listener) with independent listener, bearer token, tool selection and result limits. The [two-listener test](parity/startup.py) exercises both protocols, credential separation and restart.
+
 - Added [Go history and management routes](docs/API.md#go-management-routes), shared pagination cursors, whole-store statistics and `--admin-writes` for manual creation and archival. Writes keep evidence, FTS and retrieval caches consistent.
 - Added [a full Python rollback drill](docs/GO_CUTOVER.md#rehearse-on-a-stopped-copy) and direct [HTTP comparisons](parity/admin.py) covering compressed events, admin evidence, job totals, session reuse and restart.
 - Added `version`, `healthcheck`, Linux amd64 and arm64 release archives with SHA256SUMS and a [separate Go container](docs/DOCKER.md#go-image). Existing Python release tags remain available.

@@ -130,7 +130,7 @@ func TestRetriesAndCeiling(t *testing.T) {
 
 func TestWorkerSettings(t *testing.T) {
 	cfg := config.Defaults().Learning
-	if validate(cfg, 1) != nil || validate(cfg, -1) == nil || validate(cfg, 17) == nil {
+	if ValidateSettings(cfg, 1) != nil || ValidateSettings(cfg, -1) == nil || ValidateSettings(cfg, 17) == nil {
 		t.Fatal("worker bounds")
 	}
 	for _, change := range []func(*config.Learning){
@@ -142,7 +142,7 @@ func TestWorkerSettings(t *testing.T) {
 	} {
 		bad := cfg
 		change(&bad)
-		if validate(bad, 2) == nil {
+		if ValidateSettings(bad, 2) == nil {
 			t.Fatal("accepted", bad)
 		}
 	}
