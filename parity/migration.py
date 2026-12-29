@@ -2,10 +2,13 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import lzma
+import signal
 import sqlite3
 import subprocess
+import time
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -154,14 +157,68 @@ def compare(binary, tmp, legacy):
     print("PASS identical second pass, Go retrieval and exclusive lock, SQLite backup and Python reopen")
 
 
+def interrupt(binary, tmp):
+    """Optional Linux process drill. Wait for actual writes to the private WAL."""
+    src, out = tmp / "source.db", tmp / "retry.db"
+    subprocess.run([binary, "init", "--out", src], check=True, timeout=20)
+    with closing(sqlite3.connect(src)) as c, c:
+        c.executescript("""
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<109559)
+        INSERT INTO events(id,session_id,event_type,content,created_at)
+            SELECT i,'s','message.user',hex(zeroblob(260)), '2026-01-01T00:00:00+00:00' FROM n;
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1961)
+        INSERT INTO memories(id,memory_type,content,created_at,updated_at)
+            SELECT i,'fact','example '||i,'2026','2026' FROM n;
+        INSERT INTO memory_sources SELECT id,id FROM memories;
+        """)
+
+    def digest():
+        with src.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").digest()
+
+    before = digest()
+    cmd = [binary, "migrate", "--source", src, "--out", out]
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                deadline = time.monotonic() + 60
+                while child.poll() is None and time.monotonic() < deadline:
+                    if any(p.stat().st_size > 3_000_000 for p in tmp.glob(".infinitum-db-*/snapshot.db-wal")):
+                        child.send_signal(sig)
+                        break
+                    time.sleep(0.003)
+                else:
+                    raise RuntimeError("missed the private WAL write window")
+                stdout, stderr = child.communicate(timeout=60)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        require(child.returncode and not stdout and not out.exists(), f"{sig.name} published a result")
+        require(digest() == before, "interruption changed the source")
+        if sig == signal.SIGTERM:
+            require(b"canceled" in stderr and not list(tmp.glob(".infinitum-db-*")), "unclean SIGTERM")
+        else:
+            require(child.returncode == -signal.SIGKILL, "expected forced termination")
+        print("PASS", sig.name, "during import left original intact and no published file")
+    retry = json.loads(subprocess.check_output(cmd, timeout=180))
+    require(retry["verified_source_rows"] == 109559 + 1961 * 2 and digest() == before, "retry copy failed")
+    require(retry["observations_added"] == retry["sessions_attributed"] == retry["fts5_rows"] == 1961,
+            "retry lost evidence")
+    print("PASS retry verified 113481 original rows and rebuilt 1961 observations")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/infinitum"))
+    parser.add_argument("--interrupt", action="store_true", help="also kill two Linux test imports mid-copy")
     args = parser.parse_args()
     verify()
     for legacy in (True, False):
         with TemporaryDirectory(prefix="infinitum-migration-") as tmp:
             compare(args.binary.resolve(), Path(tmp), legacy)
+    if args.interrupt:
+        with TemporaryDirectory(prefix="infinitum-interrupt-") as tmp:
+            interrupt(args.binary.resolve(), Path(tmp))
 
 
 if __name__ == "__main__":
