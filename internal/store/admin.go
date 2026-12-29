@@ -18,6 +18,13 @@ func (s *Snapshot) OpenAdmin() (*Admin, error) {
 	if err := checkLearner(s.db, s.FTS); err != nil {
 		return nil, err
 	}
+	var n int
+	if err := s.db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND lower(tbl_name)='topics'").Scan(&n); err != nil {
+		return nil, err
+	}
+	if n != 0 {
+		return nil, errors.New("unexpected triggers on topics")
+	}
 	return &Admin{s}, nil
 }
 
@@ -102,16 +109,20 @@ func (a *Admin) Archive(ctx context.Context, id string, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, "UPDATE memories SET status='archived',updated_at=? WHERE id=?", ISOTime(now), id)
-	if err != nil {
+	var topic, status string
+	if err = tx.QueryRowContext(ctx, "SELECT topic,status FROM memories WHERE id=?", id).Scan(&topic, &status); err != nil {
 		return err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
+	stamp := ISOTime(now)
+	if _, err = tx.ExecContext(ctx, "UPDATE memories SET status='archived',updated_at=? WHERE id=?", stamp, id); err != nil {
 		return err
 	}
-	if n == 0 {
-		return sql.ErrNoRows
+	// An existing compiled summary can repeat a fact after archival. Clear it
+	// in the same transaction without granting permission to enqueue model work.
+	if status == "active" {
+		if _, err = tx.ExecContext(ctx, clearSummary, stamp, topic, topic); err != nil {
+			return err
+		}
 	}
 	if s.FTS {
 		if _, err = tx.ExecContext(ctx, deleteFTSMemory, id); err != nil {
