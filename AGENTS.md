@@ -85,7 +85,7 @@ Runtime-only headers must be stripped before normal upstream forwarding. Headroo
 
 ## Database compatibility
 
-The default database filename is `infinitum.db`. There is no legacy-database auto-detection; when an older SQLite database is pointed at via an explicit `memory.database_path`, it is opened and its schema migrates in place. The event-compression migration is additive: it adds the `events.content_blob` column and a `meta` table (compression cursor/done flag), then compresses large rows in background batches; event content stays byte-exact bit-for-bit on every read, and sub-threshold rows keep their original storage format untouched.
+The default database filename is `infinitum.db`. There is no legacy-database auto-detection; when given an explicit `memory.database_path`, Python opens an older SQLite database and migrates its schema in place. The event-compression migration is additive: it adds the `events.content_blob` column and a `meta` table (compression cursor/done flag), then compresses large rows in background batches; event content stays byte-exact bit-for-bit on every read, and sub-threshold rows keep their original storage format untouched.
 
 Schema changes must be additive/migratable and must preserve immutable events and existing memory IDs unless a documented migration absolutely requires otherwise.
 
@@ -206,6 +206,8 @@ Learning and summary jobs must retain enrollment and claim checks. Keep model ca
 [Topic consolidation](docs/GO_PORT.md#topic-consolidation) accepts at most one proposal response per page. Preserve the claim, page and checkpoint checks, retain predecessor evidence, and compare against [the offline consolidation suite](parity/consolidation.py).
 
 Keep [eligibility diagnostics](docs/API.md#eligibility-snapshot) and selection in the same sweep. Publish aggregates only after commit and keep scans out of status requests. See [the topic investigation](docs/ROADMAP.md#topic-fragmentation-and-consolidation) before changing grouping rules. When editing [the fresh Go schema](internal/store/schema.sql), run [the initialization comparison](parity/initialize.py). Keep creation explicit and preserve existing files.
+
+For [existing Go stores](docs/GO_MIGRATION.md), keep migration explicit and copy-only. Review the [accepted layouts](internal/store/migration_schema.go) and update [the comparison with Python](parity/migration.py) on schema changes. Never infer job ownership from successful import. On Linux use `.venv/bin/python3 -m parity.migration --binary build/infinitum --interrupt` to exercise mid-copy termination and retry.
 
 ## Roadmap direction
 

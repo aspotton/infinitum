@@ -22,7 +22,9 @@ flowchart TD
 
 ### Go recording trial
 
-The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database prepared by [`init`](GO_PORT.md#fresh-databases) or `snapshot`. It never creates a store during server startup. The foreground path records `requests`, `events` and `request_memories`. The recorder holds an exclusive SQLite connection for the trial. Each transaction ends before the next network call.
+The [Go importer](GO_PORT.md#existing-databases) opens a private destination with the embedded schema and attaches the source read-only. Validation, copying, evidence backfills, FTS reconstruction and verification share one transaction. Publication happens after the connection closes and the standalone file passes a reopen check. No queue recovery, topic renaming or model calls occur during import.
+
+The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schema database prepared by [`init`](GO_PORT.md#fresh-databases), `snapshot` or [`migrate`](GO_MIGRATION.md). It never creates a store during server startup. The foreground path records `requests`, `events` and `request_memories`. The recorder holds an exclusive SQLite connection for the trial. Each transaction ends before the next network call.
 
 1. Validate and compile the request. Keep the caller's original messages separate from the injected prompt. A generated session ID supplies provenance only.
 2. Commit the request, `request.received`, `message.user` and all selected links together. Each link retains the one-based rank, retrieval score and rendered token cost. Session cache hits reuse the same selection. Memory-off requests retain the transcript without links.

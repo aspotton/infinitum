@@ -37,7 +37,7 @@ Full release history lives in [CHANGELOG.md](CHANGELOG.md).
 
 ### Go development build
 
-See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
+See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), [upgrading an existing store](docs/GO_MIGRATION.md), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) distinguishes the trial from the Python release.
 
 ## What it does
 
@@ -307,7 +307,7 @@ Infinitum exposes an OpenAI-compatible surface (`POST /v1/chat/completions`, `GE
 
 ## Persistence
 
-The current global-memory prototype intentionally uses one SQLite database so the complete system can run with no external infrastructure, and existing databases are migrated in place. SQLite WAL mode is enabled, FTS5 is used when available, and embedding vectors are stored as float32 blobs and searched in-process. Table list and ER detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#storage-model).
+The current global-memory prototype intentionally uses one SQLite database so the complete system can run with no external infrastructure, and Python upgrades existing databases in place. The Go trial creates a separate file for an upgrade. SQLite WAL mode is enabled, FTS5 is used when available, and embedding vectors are stored as float32 blobs and searched in-process. Table list and ER detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#storage-model).
 
 ## Headroom and LiteLLM
 

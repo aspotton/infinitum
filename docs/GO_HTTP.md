@@ -28,7 +28,7 @@ For scripted comparisons only, `--now 2026-12-24T18:00:00Z` freezes retrieval ti
 
 ## Start empty
 
-To start a **new empty** Go trial without installing Python, use a new path in a private directory. For existing history, skip this section and use [a copy](#record-chat-history). If you already have a trial, reuse its `--record-db` path directly.
+To start a **new empty** Go trial without installing Python, use a new path in a private directory. For existing history, use [a current copy](#record-chat-history) or [upgrade a legacy file](#upgrade-an-existing-database). If you already have a trial, reuse its `--record-db` path directly.
 
 ```sh
 trial="$HOME/infinitum-go-trial"
@@ -45,6 +45,10 @@ Start the trial after a successful initialization. Use the same command for rest
 ./build/infinitum serve --record-db "$HOME/infinitum-go-trial/empty.db" \
   --config "$HOME/infinitum.yaml" --timings
 ```
+
+## Upgrade an existing database
+
+For older layouts or a recovery rehearsal, follow the [migration and rollback guide](GO_MIGRATION.md). Stop any recorder holding the source first. Use `migrate --source FILE --check` for a compatibility and queue report. With `--out NEW_FILE` in place of `--check`, the importer builds a verified copy suitable for `--snapshot` or `--record-db`. Leave the original file available for rollback. Already using a current trial? You can restart it directly.
 
 ## Record chat history
 
