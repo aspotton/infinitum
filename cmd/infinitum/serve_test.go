@@ -51,8 +51,8 @@ func TestTrialUsesPrivateSnapshot(t *testing.T) {
 	_, err = db.Exec(`
     PRAGMA journal_mode=WAL;
     PRAGMA wal_autocheckpoint=0;
-    CREATE TABLE memories(valid_until TEXT,status TEXT);
-    CREATE TABLE events(content_blob BLOB);
+    CREATE TABLE memories(valid_until TEXT,status TEXT,memory_type TEXT DEFAULT 'fact',topic TEXT,created_at TEXT);
+    CREATE TABLE events(content_blob BLOB,session_id TEXT,event_type TEXT,metadata_json TEXT,created_at TEXT);
     CREATE TABLE memory_observations(session_id TEXT);
     INSERT INTO memories(status) VALUES ('active');`)
 	if err != nil {
