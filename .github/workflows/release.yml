@@ -1,106 +1,134 @@
-name: release
+name: Release
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump when no exact version is supplied
+        type: choice
+        options: [patch, minor, major]
+        required: true
+        default: patch
+      version:
+        description: Exact X.Y.Z without v (optional, overrides bump)
+        type: string
+        required: false
+        default: ''
+
 permissions:
   contents: read
-  packages: write
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -e ".[dev]"
-      - name: Version matches release tag
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python - <<'PY'
-          import os, sys
-          import infinitum
-          tag = os.environ["RELEASE_TAG"].removeprefix("v")
-          if infinitum.__version__ != tag:
-              sys.exit(f"version mismatch: package {infinitum.__version__} != tag {tag}")
-          PY
-      - run: python -m pytest -q
-  images:
-    needs: test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern=v{{version}}
-            type=raw,value=latest
-            type=sha,prefix=sha-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+concurrency:
+  group: infinitum-release
+  cancel-in-progress: false
 
-  go-release:
-    needs: test
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require a main dispatch
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Check version, pending notes and remote state before building
+        env:
+          BUMP: ${{ inputs.bump }}
+          EXACT: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current=$(sed -n 's/^const version = "\(.*\)"/\1/p' cmd/infinitum/version.go)
+          # A prior automated release may have pushed the tag but stopped
+          # before publication. Do not cover it up with a second bump.
+          if grep -Fq "## [$current] - " CHANGELOG.md; then
+            test "$(gh release view "v$current" --json isDraft --jq .isDraft)" = false || {
+              echo "::error::Recover the previous release before dispatching again. See docs/RELEASING.md."
+              exit 1
+            }
+          fi
+          target=$(go run ./internal/release prepare --bump="$BUMP" --version="$EXACT")
+          bash scripts/release-refs.sh check "$target" "$GITHUB_SHA"
+          echo "### Requested v$current → v$target" >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    needs: guard
+    uses: ./.github/workflows/ci.yml
+    with:
+      bump: ${{ inputs.bump }}
+      version: ${{ inputs.version }}
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
       packages: write
+    env:
+      TARGET: ${{ needs.verify.outputs.version }}
+      DATE: ${{ needs.verify.outputs.date }}
+      TREE: ${{ needs.verify.outputs.tree }}
+      MANIFEST: ${{ needs.verify.outputs.checksum }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: actions/setup-python@v5
+          cache: false
+      - uses: actions/download-artifact@v4
         with:
-          python-version: "3.12"
-      - run: python -m pip install uv
-      - run: uv sync --frozen --extra dev --extra tokenizer
-      - run: make go-check PYTHON=.venv/bin/python3
-      - uses: docker/setup-qemu-action@v3
+          name: packages-${{ github.run_id }}
+          path: build/dist
+      - name: Verify tested assets and reproduce source and notes
+        run: |
+          set -euo pipefail
+          echo "$MANIFEST  build/dist/SHA256SUMS.txt" | sha256sum --strict -c -
+          sh scripts/check-assets.sh "$TARGET"
+          test "$(go run ./internal/release prepare --version="$TARGET" --date="$DATE")" = "$TARGET"
+          go run ./internal/release notes --version="$TARGET" > "$RUNNER_TEMP/notes.md"
+          for arch in amd64 arm64; do
+            name="infinitum-$TARGET-linux-$arch"
+            tar -xzf "build/dist/$name.tar.gz" "$name/infinitum"
+            install -Dm755 "$name/infinitum" "build/go-image/linux-$arch/infinitum"
+          done
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-go" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@v3
-      - run: make go-package-check go-image-check
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: go-meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}-go
-          tags: |
-            type=semver,pattern=v{{version}}
-            type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
-            type=sha,prefix=sha-
-          flavor: latest=false
-      - uses: docker/build-push-action@v6
+          password: ${{ github.token }}
+      - name: Push the tested commit and annotated tag together
+        id: push
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          bash scripts/release-refs.sh push "$TARGET" "$GITHUB_SHA" "$TREE"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Publish the six archives and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url=$(gh release create "v$TARGET" --verify-tag --title "v$TARGET" \
+            --notes-file "$RUNNER_TEMP/notes.md" build/dist/*.tar.gz build/dist/*.zip build/dist/SHA256SUMS.txt)
+          echo "### Published [v$TARGET]($url)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the same Linux binaries to GHCR
+        uses: docker/build-push-action@v6
         with:
           context: build/go-image
-          file: Go.Dockerfile
+          file: Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.go-meta.outputs.tags }}
-          labels: ${{ steps.go-meta.outputs.labels }}
-      - name: Attach verified Linux binaries and checksums
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" build/dist/infinitum-go-*.tar.gz build/dist/SHA256SUMS
+          tags: |
+            ${{ env.IMAGE }}:v${{ env.TARGET }}
+            ${{ env.IMAGE }}:sha-${{ steps.push.outputs.sha }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.push.outputs.sha }}
+            org.opencontainers.image.version=${{ env.TARGET }}

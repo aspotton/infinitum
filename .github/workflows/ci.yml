@@ -1,39 +1,158 @@
-name: tests
+name: CI
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      bump:
+        type: string
+        required: true
+      version:
+        type: string
+        default: ''
+    outputs:
+      version:
+        value: ${{ jobs.build.outputs.version }}
+      date:
+        value: ${{ jobs.build.outputs.date }}
+      tree:
+        value: ${{ jobs.build.outputs.tree }}
+      checksum:
+        value: ${{ jobs.build.outputs.checksum }}
+
 permissions:
   contents: read
+
 jobs:
   test:
+    name: Python reference
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: pip install -e ".[dev]"
-      - run: python -m pytest -q
-  go-comparison:
+          python-version: '3.12'
+      - run: python -m pip install uv
+      - run: uv sync --frozen --extra dev --extra tokenizer
+      - run: .venv/bin/python -m pytest -q
+
+  build:
+    name: Go checks and packages
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      date: ${{ steps.plan.outputs.date }}
+      tree: ${{ steps.plan.outputs.tree }}
+      checksum: ${{ steps.assets.outputs.checksum }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+      - name: Prepare the exact source tree to test
+        id: plan
+        env:
+          BUMP: ${{ inputs.bump }}
+          EXACT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          date=$(date -u +%F)
+          if [[ -n "$BUMP" ]]; then
+            version=$(go run ./internal/release prepare --bump="$BUMP" --version="$EXACT" --date="$date")
+            git add cmd/infinitum/version.go CHANGELOG.md README.md docs/ARCHITECTURE.md
+            echo "### Testing release v$version" >> "$GITHUB_STEP_SUMMARY"
+          else
+            version=$(sed -n 's/^const version = "\(.*\)"/\1/p' cmd/infinitum/version.go)
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "date=$date" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: '3.12'
       - run: python -m pip install uv
       - run: uv sync --frozen --extra dev --extra tokenizer
       - run: make go-check PYTHON=.venv/bin/python3
-      - name: Rehearse a writer switch on a fresh private database
+      - name: Test writer recovery on a private database
         run: |
           build/infinitum init --out "$RUNNER_TEMP/drill.db"
           .venv/bin/python3 -m parity.cutover --source "$RUNNER_TEMP/drill.db"
       - run: go test -race ./...
+      - run: bash scripts/test-release.sh
+      - run: make go-package-check
+      - name: Record the tested checksums
+        id: assets
+        run: |
+          git diff --exit-code
+          echo "checksum=$(sha256sum build/dist/SHA256SUMS.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ github.run_id }}
+          path: build/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - run: make go-package-check go-image-check
+      - run: make go-image-check
+
+  native:
+    name: Smoke test ${{ matrix.target }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux amd64 also exercises HTTP writes and restart in go-package-check.
+          - {runner: ubuntu-24.04-arm, target: linux-arm64}
+          - {runner: macos-15-intel, target: darwin-amd64}
+          - {runner: macos-latest, target: darwin-arm64}
+          - {runner: windows-latest, target: windows-amd64}
+          - {runner: windows-11-arm, target: windows-arm64}
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-${{ github.run_id }}
+      - name: Check the Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="infinitum-$VERSION-$TARGET"
+          tar -xzf "$name.tar.gz"
+          cd "$name"
+          test "$(./infinitum version)" = "$VERSION"
+          ./infinitum serve --config config.go.example.yaml --profile full --mcp --check
+          ./infinitum init --out "trial #1.db"
+          ./infinitum snapshot --source "trial #1.db" --out backup.db
+          ./infinitum inspect --snapshot backup.db
+      - name: Check the Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "infinitum-$env:VERSION-$env:TARGET"
+          Expand-Archive -LiteralPath "$name.zip" -DestinationPath .
+          Set-Location $name
+          if ((.\infinitum.exe version) -ne $env:VERSION) { throw 'Incorrect version' }
+          .\infinitum.exe serve --config config.go.example.yaml --profile full --mcp --check
+          if ($LASTEXITCODE) { throw 'Config check failed' }
+          .\infinitum.exe init --out 'trial #1.db'
+          if ($LASTEXITCODE) { throw 'Initialization failed' }
+          .\infinitum.exe snapshot --source 'trial #1.db' --out backup.db
+          if ($LASTEXITCODE) { throw 'Snapshot failed' }
+          .\infinitum.exe inspect --snapshot backup.db
