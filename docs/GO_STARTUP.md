@@ -1,13 +1,13 @@
 # Go startup and MCP
 
-Use `infinitum serve --help` to see the options in your binary. The two listeners share one database. The OpenAI API defaults to `http://127.0.0.1:8789/v1`. The optional read-only MCP server defaults to `http://127.0.0.1:8790/mcp`. A client that only needs chat and automatic memory injection can keep its existing OpenAI URL.
+From the [unpacked release](GO_CUTOVER.md#install), use `./infinitum serve --help` to see the options in your binary. The two listeners share one database. The OpenAI API defaults to `http://127.0.0.1:8789/v1`. The optional read-only MCP server defaults to `http://127.0.0.1:8790/mcp`. A client that only needs chat and automatic memory injection can keep its existing OpenAI URL.
 
 ## Start a full trial
 
-Use your existing YAML and a **dedicated, current-schema** Go copy. Stop any process that already owns that copy before serving. From a checkout run `make go-build`. In a Linux archive use `bin=./infinitum` instead.
+Use your existing YAML and a **dedicated, current-schema** Go copy. Stop any process that already owns that copy before serving. Examples use the executable in the unpacked directory. On Windows use `.\infinitum.exe` and PowerShell paths.
 
 ```sh
-bin=./build/infinitum
+bin=./infinitum
 set -- --config "$HOME/infinitum.yaml" \
   --record-db "$HOME/infinitum-go-trial/lifecycle.db" \
   --profile full --timings --mcp
@@ -38,8 +38,8 @@ mcp:
 
 ```sh
 export INFINITUM_CONFIG="$HOME/infinitum.yaml"
-./build/infinitum serve --check
-./build/infinitum serve
+./infinitum serve --check
+./infinitum serve
 ```
 
 For a one-off change, `serve --mcp=false` disables the MCP listener. To offer search alone, use `serve --mcp-tools search --mcp-max-results 5`. Restart for changes, including key rotation.
@@ -53,7 +53,7 @@ export INFINITUM_RECORD_DB="$HOME/infinitum-go-trial/lifecycle.db"
 export INFINITUM_TIMINGS=true
 export INFINITUM_MCP_ENABLED=true
 export INFINITUM_MCP_TOOLS=search,get
-./build/infinitum serve --check
+./infinitum serve --check
 ```
 
 ## How settings combine
@@ -72,7 +72,7 @@ The learning mode flags form a second group. A higher-priority choice of `--lear
 | `manual` (default) | Serve a snapshot or record chats. Workers, evolution, maintenance and topic jobs stay off. Use the individual switches below for finer control. |
 | `full` | On a recorder, start one worker with evolution, maintenance and topic summaries when `learning.topic_summaries` permits them. Consolidate only with `learning.consolidation: true` and an explicit learning model. Learning requires `learning.enabled`. Selecting create-only learning skips the evolution features. |
 
-Both profiles leave administrative writes and MCP off unless explicitly enabled. Go ignores the Python listener and `memory.database_path` for selecting its own ports and database. `--check`, `--test-ids` and `--now` are CLI-only. The last two are for scripted comparisons.
+Both profiles leave administrative writes and MCP off unless explicitly enabled. Use `runtime.listen` and a `runtime` database input. Legacy `server` and `memory.database_path` keys do not select the port or store. `--check`, `--test-ids` and `--now` are CLI-only. The last two are for scripted comparisons.
 
 ## Option reference
 

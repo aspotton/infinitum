@@ -2,12 +2,12 @@
 
 ## Request path
 
-### Python runtime
+### Go runtime
 
 ```mermaid
 flowchart TD
-    A[Client request + optional user/project/CWD headers] --> X[Resolve RequestContext]
-    X --> B[Persist request + event provenance]
+    A[Client request and optional affinity headers] --> X[Resolve RequestContext]
+    X --> B[Record request if writable]
     B --> C[Build retrieval query from recent turn]
     C --> D[Hybrid memory retrieval + soft context affinity]
     D --> E[Topic-summary retrieval]
@@ -16,11 +16,11 @@ flowchart TD
     G --> H[Inject infinitum_memory block]
     H --> I[Forward to OpenAI-compatible upstream]
     I --> J[Stream or return response]
-    J --> K[Persist assistant event]
-    K --> L[Queue durable learning job]
+    J --> K[Record response if writable]
+    K --> L[Queue eligible work when enabled]
 ```
 
-### Go recording trial
+### Recording and worker ownership
 
 [Startup](../cmd/infinitum/options.go) resolves flags, environment and YAML into one validated plan. The [server](../cmd/infinitum/serve.go) binds the API and any optional [MCP listener](GO_STARTUP.md#mcp-listener) before worker recovery. Both share a single database handle and cancellation context. [MCP](../internal/mcp/server.go) checks host, origin, optional bearer token and tool selection. Its [backend](../internal/proxy/mcp.go) reuses the live retrieval engine and reads active rows by ID. Chat, manual edits and job controls stay outside the MCP interface. MCP credentials never become provider credentials.
 
@@ -36,10 +36,10 @@ The [Go recorder](GO_HTTP.md#record-chat-history) uses a dedicated current-schem
 
 1. Validate and compile the request. Keep the caller's original messages separate from the injected prompt. A generated session ID supplies provenance only.
 2. Commit the request, `request.received`, `message.user` and all selected links together. Each link retains the one-based rank, retrieval score and rendered token cost. Session cache hits reuse the same selection. Memory-off requests retain the transcript without links.
-3. Persist private `memory.tool_call` events between rounds. Keep mixed-call evidence before filtering the client response. Strip memory echoes from derived text and preserve the original input array. Event content longer than 2,048 characters uses the same XZ format as Python.
+3. Persist private `memory.tool_call` events between rounds. Keep mixed-call evidence before filtering the client response. Strip memory echoes from derived text and preserve the original input array. Event content longer than 2,048 characters uses the shared XZ storage format.
 4. Commit `message.assistant` before sending the final JSON or stream terminator. Partial streams are marked incomplete. A failed upstream HTTP request can leave the initial transaction without an assistant reply. Each received chat has its own ID, including client retries.
 
-With no workers this completes recording. With `--job-workers`, the terminal transaction also stages references for eligible turns. [Create-only learning](GO_HTTP.md#learn-new-memories) adds new memories and evidence. [Evolution](GO_HTTP.md#evolve-existing-memories) can update or replace existing memories, including the associated indexes and topic invalidation. Evolution supports independent options for [summary refresh](GO_HTTP.md#refresh-topic-summaries), [maintenance](GO_HTTP.md#run-maintenance) and [consolidation](GO_HTTP.md#consolidate-topics). Python owns the live store.
+With no workers this completes recording. With `--job-workers`, the terminal transaction also stages references for eligible turns. [Create-only learning](GO_HTTP.md#learn-new-memories) adds new memories and evidence. [Evolution](GO_HTTP.md#evolve-existing-memories) can update or replace existing memories, including the associated indexes and topic invalidation. Evolution supports independent options for [summary refresh](GO_HTTP.md#refresh-topic-summaries), [maintenance](GO_HTTP.md#run-maintenance) and [consolidation](GO_HTTP.md#consolidate-topics). A single recorder owns each writable store.
 
 [Queue handoff](GO_HANDOFF.md) is an offline operation on a new backup. It checks job ownership independently of worker startup and migration. Explicitly selected topic jobs retain their IDs and schedules. Enrollment, dirty revisions and audit records commit in one transaction. Existing claim and completion checks still apply at execution time. Chat learning enrollment remains tied to the original interaction.
 
@@ -58,7 +58,7 @@ Temporal handling is view-scoped on the same path. `as_of` stays a pre-scoring e
 
 Retrieval does not read the whole store per request once a store grows. When the active-memory count exceeds `memory.full_scan_threshold` (default `500`) and `memory.minimum_relevance_score` sits at or above `0.08`, only a candidate shortlist is scored. Its arms are derived from the scorer's own gate arithmetic, so the shortlist is a superset of everything the full scan could pass the `0.08` relevance gate: an FTS5 text-match arm over all query terms (content and topic columns), a semantic-membership arm of rows whose cosine reaches the floor (model- and dimension-filtered; embedding reads are served through a watermark-guarded cache in both modes), a 4x non-whitespace length window over content plus the same window over topic — the derivation is that a zero-token-intersection gate clear requires SequenceMatcher ratio >= 0.4, which forces the longer normalized text to sit within 4x the shorter one, and each window's >8192-character OR-clause also admits the long rows the scorer's phrase cap cannot fully read — and a high-authority arm for goal/decision memories at importance >= 0.85. Below the threshold, below the floor, or whenever the shortlist degenerates (over the ceiling, an arm unavailable or erroring, or the union exceeding `max(full_scan_threshold, 3 * candidate_limit)`), retrieval runs the byte-identical full scan and logs a fallback WARNING at most once per (reason, watermark). Scoring, gates, weights, temporal handling, affinity-after-gate ordering, and tie-breaks are the same code on both paths, and the N7 scoped-eligibility filter will AND into candidate construction as a SQL predicate, never a post-ranking filter.
 
-One honest limitation: the fast path is not unconditionally sublinear. On stores where the semantic-membership arm saturates the ceiling — for example an embedding model whose cosines between unrelated memories routinely sit above the floor — the union degenerates and the loud fallback runs (on slug-heavy topic stores above the ceiling, the topic-window arm can degenerate independently), until the retrieval-gate decision this surfaced lands. The wins that hold in both modes anyway are the batched sources loader, which removes the per-row sources N+1, and the bounded, watermark-guarded embedding reads. Sublinear candidate narrowing materializes on lexical-dominant stores. A full scan scores up to 50,000 active rows. Both runtimes probe one extra row. Debug searches on `/memory/search` include `X-Infinitum-Scan-Cap-Reached: true` only if the probe finds another row. Python batches context-affinity lookups in groups of 500 IDs to keep the queries within SQLite parameter limits. Progressive retrieval beyond this window remains [roadmap work](./ROADMAP.md).
+One honest limitation: the fast path is not unconditionally sublinear. On stores where the semantic-membership arm saturates the ceiling — for example an embedding model whose cosines between unrelated memories routinely sit above the floor — the union degenerates and the loud fallback runs (on slug-heavy topic stores above the ceiling, the topic-window arm can degenerate independently), until the retrieval-gate decision this surfaced lands. The wins that hold in both modes anyway are the batched sources loader, which removes the per-row sources N+1, and the bounded, watermark-guarded embedding reads. Sublinear candidate narrowing materializes on lexical-dominant stores. A full scan scores up to 50,000 active rows. Both runtimes probe one extra row. Debug searches on `/memory/search` include `X-Infinitum-Scan-Cap-Reached: true` only if the probe finds another row.  Progressive retrieval beyond this window remains [roadmap work](./ROADMAP.md).
 
 ## Server-side memory tool loop
 
@@ -151,7 +151,7 @@ erDiagram
 
 Event content longer than 2048 characters is stored transparently lzma-compressed (preset 1) in a `content_blob` BLOB column on `events`, behind a one-byte codec header, with the plain `content` column left empty for those rows. Reads reconstruct byte-identical content, so `GET /events` output is unchanged before, during, and after migration. The behavior is unconditional; there are no config keys. At this threshold most `message.*` rows compress too, not only the large `request.received` audit records (the originating issue's claim that the threshold keeps `message.*` untouched was wrong for its own size averages; harmless either way because the codec is lossless). Rows written below the threshold stay bit-identical to the pre-compression storage format.
 
-On boot, a background maintenance task migrates pre-existing rows in bounded batches (at most 200 rows or 8 MB of raw content each, so the write lock is never held long enough to stall serving; idempotent and resumable via a cursor in the `meta` table), and separately sweeps finished background jobs older than 7 days out of the `jobs` table. Compression alone does not shrink the database file, so a manual `VACUUM` is recommended once, after the first boot on a large store, to reclaim the freed space; automatic VACUUM is intentionally not performed.
+With maintenance enabled, a background task migrates pre-existing rows in bounded batches (at most 200 rows or 8 MB of raw content each, so the write lock is never held long enough to stall serving; idempotent and resumable via a cursor in the `meta` table), and separately sweeps finished background jobs older than 7 days out of the `jobs` table. Compression alone does not shrink the database file, so a manual `VACUUM` is recommended once, after the first boot on a large store, to reclaim the freed space; automatic VACUUM is intentionally not performed.
 
 Two failure semantics are deliberate. A corrupt or foreign `content_blob` fails loud: decoding raises `ValueError` and `GET /events` returns a 500, rather than serving silently truncated audit data. And once compression has run on a store, do not downgrade to a pre-compression build: old builds read compressed rows as empty `content`. The data is intact in `content_blob`, and re-upgrading restores it.
 
@@ -289,7 +289,7 @@ Episodic memory (session-continuity records) is the one type with a bounded life
 
 #### Go lifecycle worker
 
-The [Go trial](GO_PORT.md#memory-lifecycle-and-maintenance) records fresh access times with injection links. Session reuse preserves the original timestamps. The first evolution worker performs bounded retirement and rotates between startup cleanup, event compression and vector backfill. It checks foreground activity between steps. The other workers continue to handle enrolled jobs. Network requests and compression run outside SQLite write transactions.
+The [Go service](GO_PORT.md#memory-lifecycle-and-maintenance) records fresh access times with injection links. Session reuse preserves the original timestamps. The first evolution worker performs bounded retirement and rotates between startup cleanup, event compression and vector backfill. It checks foreground activity between steps. The other workers continue to handle enrolled jobs. Network requests and compression run outside SQLite write transactions.
 
 Archival and vector changes advance the corpus version, invalidating cached sessions, scans and vector coverage. Access updates preserve ranking caches. Final search hits refresh access timestamps before they reach the client or the learner. Archival preserves source events and observations, clears obsolete summary text and records each changed topic. The summary flag controls enrollment for refresh. See [maintenance diagnostics](API.md#go-maintenance-diagnostics).
 
@@ -342,7 +342,7 @@ Background memory extraction and topic summarization are deliberately separate f
 For extraction, normal assistant content remains preferred. When it is empty, Infinitum may recover tool/function arguments only when they already match the expected memory schema (`{"memories": [...]}` or one candidate-shaped object). Arbitrary tool calls are ignored. This preserves the deterministic mutation boundary: a tool-call transport does not gain any more authority than ordinary extraction JSON.
 
 For topic summaries, Infinitum records non-content diagnostics, then creates a bounded deterministic summary from current active canonical memories. Detailed memories remain authoritative, so this fallback is safe and can later be replaced by the next successful incremental LLM summary. For interaction extraction, empty final content is logged and produces no candidates; the immutable interaction events remain available for future replay/consolidation tooling.
-Because failed summary jobs leave `topic_updates` untouched, startup recovery scans dirty topics and recreates a pending summary job when no pending/running owner exists and the learning model can be recovered from configuration or prior job payload. This lets an upgrade recover topics that previously exhausted their retry count.
+A failed summary job leaves dirty topic evidence. Inspect the [enrolled queues](API.md#go-summary-diagnostics) and [ownership](GO_HANDOFF.md) before retrying. Startup recovery respects Go enrollment and does not take over another writer’s work.
 
 `learning.extra_body` allows deployment-specific background controls such as `tool_choice: none` and disabling thinking on compatible servers exposing such controls. These extensions apply only to learning calls; Infinitum still fixes the learning model/messages, forces non-streaming mode, and enforces configured token caps.
 
@@ -350,7 +350,7 @@ Because failed summary jobs leave `topic_updates` untouched, startup recovery sc
 
 When the learning model shares an upstream with the answering model, background extraction can steal throughput from user-facing requests. `learning.skip_when_upstream_busy` (default true) adds a best-effort gate between the two (set it false to disable).
 
-The mechanism is a small in-process counter (`ActiveRequestCounter` in `runtime.py`) incremented only around foreground upstream calls in the Chat Completions proxy route; retrieval and compilation time are never counted. The non-streaming path increments around the request and completion-recording block, and the streaming path hands the byte iterator to a counted wrapper so the decrement runs on normal exhaustion, client disconnect, and error paths alike. The current value is exposed as `active_requests` on `/health`.
+The Go [proxy](../internal/proxy/service.go) tracks foreground activity for the [worker pool](../internal/jobs/worker.go). Background claims can wait for the configured grace period after foreground work. No cross-process scheduling is implied.
 
 When the flag is on, `LearningWorker` checks the counter before `claim_job()`. If any foreground request is in flight, the worker claims nothing, sleeps for one `poll_interval_seconds` in a stop-interruptible way, and tries again on the next poll. Deferred jobs are skipped, never failed: no attempt count is consumed and the durable queue keeps the work until the proxy goes idle. With `learning.upstream_idle_grace_seconds` (default 5) above zero, deferral extends until the counter has been idle for that long, because the counter also stamps a `last_busy` monotonic timestamp on every effective increment/decrement and any new foreground request restarts that window; setting it to 0 disables the grace period.
 

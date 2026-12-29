@@ -1,18 +1,18 @@
 # Configuration
 
-Every configuration surface, grouped by area. Every key and its factory default is collected in the [reference table below](#defaults-at-a-glance); the annotated starter example lives in [`../config.example.yaml`](../config.example.yaml).
+Use the [Go starter file](../config.go.example.yaml) with `./infinitum serve --config config.yaml --check`. The [startup reference](GO_STARTUP.md#option-reference) covers process settings, including MCP. This guide covers providers, memory and retrieval tuning.
 
 ## Go command line
 
 The [Go startup guide](GO_STARTUP.md) covers all `serve` flags and environment variables. See [config.go.example.yaml](../config.go.example.yaml) for a standalone file. Select the file with `--config FILE` or `INFINITUM_CONFIG`. Explicit flags override environment variables, then the Go `runtime` and `mcp` sections, then profile defaults. Check the settings with `serve --check`.
 
-The API defaults to `127.0.0.1:8789`. Select one database explicitly. `--source` and `--snapshot` are read-only. `--record-db` requires an existing dedicated database. The Python `server` and `memory.database_path` settings do not select these for Go. Enable HTTP create and archive only on a trusted recorder with `--admin-writes` or its configuration equivalent.
+The API defaults to `127.0.0.1:8789`. Select one database explicitly. `--source` and `--snapshot` are read-only. `--record-db` requires an existing dedicated database. Set the database and port under `runtime`. Enable HTTP create and archive only on a trusted recorder with `--admin-writes` or its configuration equivalent.
 
-The worker instructions below describe the `manual` profile. `--profile full` sets evolution, one worker, maintenance and the configured topic jobs as defaults. Keep startup settings consistent on restart. The optional [MCP listener](GO_STARTUP.md#mcp-listener) has separate authentication and read-only tools even on an admin-enabled recorder. The defaults table below covers the shared Python configuration.
+The worker instructions below describe the `manual` profile. `--profile full` sets evolution, one worker, maintenance and the configured topic jobs as defaults. Keep startup settings consistent on restart. The optional [MCP listener](GO_STARTUP.md#mcp-listener) has separate authentication and read-only tools even on an admin-enabled recorder. The defaults table below covers selected model and memory settings.
 
 ## Defaults at a glance
 
-A working setup needs only the two `upstream:` keys below; every other setting ships with a tuned default. The full surface:
+The runtime uses these defaults unless configured otherwise.
 
 | key | default | what it does |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ A working setup needs only the two `upstream:` keys below; every other setting s
 | `upstream.api_key` | `""` (empty) | key for the upstream; unnecessary when `passthrough_authorization` forwards the inbound key |
 | `upstream.passthrough_authorization` | `true` | forward the inbound `Authorization` header to the upstream |
 | `memory.enabled` | `true` | master memory toggle |
-| `memory.database_path` | `./infinitum.db` | SQLite database location |
+| `runtime.record_db` | unset | Existing writable SQLite file. Choose exactly one of `record_db`, `source` and `snapshot`. |
 | `memory.minimum_relevance_score` | `0.08` | eligibility gate: at least one genuine relevance signal |
 | `memory.minimum_retrieval_score` | `0.25` | precision floor for retrieval and injection |
 | `memory.inject_max_memories` | `8` | maximum memories injected into one request |
@@ -30,7 +30,7 @@ A working setup needs only the two `upstream:` keys below; every other setting s
 | `memory.episodic_retention_days` | `30` | how long unreinforced episodic memories stay active (`0` disables retirement) |
 | `embeddings.enabled` | `false` | opt-in semantic retrieval |
 | `embeddings.max_input_chars` | `4096` | caps embedded input characters (`0` disables; semantic/vector input only) |
-| `learning.enabled` | `true` | asynchronous learning worker |
+| `learning.enabled` | `true` | permits learning when the profile or worker flags enable it |
 | `learning.skip_subsessions` | `true` | do not learn from parent-session-marked sub-sessions |
 | `learning.timeout_seconds` | `600` | background learning request timeout |
 | `learning.max_tokens` | `1024` | extraction/summary generation cap |
@@ -52,7 +52,7 @@ A working setup needs only the two `upstream:` keys below; every other setting s
 
 ## Go topic summary settings
 
-The [Go trial](GO_HTTP.md#refresh-topic-summaries) reads the same `learning` keys listed above. To enable refresh, start `serve` with `--record-db` on a dedicated copy, positive `--job-workers`, `--learn-evolve` and `--topic-summaries`. YAML alone leaves Go refresh off. Merge any settings into the existing `learning` mapping.
+The [Go worker](GO_HTTP.md#refresh-topic-summaries) reads the same `learning` keys listed above. To enable refresh, start `serve` with `--record-db` on a dedicated copy, positive `--job-workers`, `--learn-evolve` and `--topic-summaries`. YAML alone leaves Go refresh off. Merge any settings into the existing `learning` mapping.
 
 ```yaml
 learning:
@@ -89,7 +89,7 @@ Compression and completed-job cleanup use fixed bounds. See the [lifecycle rules
 
 The [eligibility snapshot](API.md#eligibility-snapshot) uses the configured values and estimates the effect of four alternate thresholds. It requires no extra flag. Compare projected counts before testing changes on a separate copy. Neither the threshold nor the interval changes which rows can merge inside a cluster.
 
-The [Go consolidation trial](GO_HTTP.md#consolidate-topics) uses the [periodic settings](#periodic-consolidation-controls) and requires `--consolidate --learn-evolve` on an existing `--record-db` with positive `--job-workers`. Enable both `memory.enabled` and `learning.enabled`. Startup rejects a missing `learning.model` or disabled `learning.consolidation` when explicitly requested. An old Python YAML alone cannot start it.
+The [consolidation worker](GO_HTTP.md#consolidate-topics) uses the [periodic settings](#periodic-consolidation-controls) and requires `--consolidate --learn-evolve` on an existing `--record-db` with positive `--job-workers`. Enable both `memory.enabled` and `learning.enabled`. Startup rejects a missing `learning.model` or disabled `learning.consolidation` when explicitly requested. The full profile honors the configured consolidation gate.
 
 | Learning key | Default | Go trial limits |
 | --- | --- | --- |
@@ -102,17 +102,23 @@ The worker uses the learning model, endpoint, key, extra body, timeout, idle gat
 
 ## Minimal config
 
+Save as `config.yaml` in a private working directory. The default profile records chats without background learning.
+
 ```yaml
+runtime:
+  record_db: ./infinitum.db
 upstream:
   base_url: http://localhost:4000/v1
   api_key: ${UPSTREAM_API_KEY:-}
 ```
 
-These two keys are the whole minimal setup; everything else takes the tuned defaults above. `upstream.passthrough_authorization` already defaults to `true`, so the inbound `Authorization` header is forwarded to the upstream without being listed. Background learning cannot reuse a per-request key after the request ends, so either configure a service key under `learning.api_key` or set `upstream.api_key` when the learning endpoint requires authentication.
+```sh
+./infinitum init --out ./infinitum.db  # only once for an empty store
+./infinitum serve --config config.yaml --check
+./infinitum serve --config config.yaml
+```
 
-The annotated example in [`../config.example.yaml`](../config.example.yaml) writes `database_path` as `${INFINITUM_DATABASE_PATH:-./infinitum.db}`, so container users can pin the database location via environment variable without editing the file (see [DOCKER.md](DOCKER.md)).
-
-Python storage maintenance (transparent lzma compression of event content over 2048 characters into `events.content_blob`, plus the 7-day sweep of finished background jobs) is unconditional startup behavior with no configuration keys. There is nothing to enable or tune here; see [ARCHITECTURE.md](ARCHITECTURE.md#event-content-compression) for the semantics.
+For an existing store, skip initialization and follow [the upgrade checklist](GO_CUTOVER.md#rehearse-on-a-stopped-copy). Use `--profile full` to enable learning and maintenance. The inbound Authorization header can authenticate foreground requests. Background model calls need a configured service key when the endpoint requires authentication.
 
 ## Request-context and OpenCode headers
 
@@ -151,7 +157,7 @@ A typical OpenCode provider configuration can send the local user and launch dir
   "provider": {
     "infinitum": {
       "options": {
-        "baseURL": "http://infinitum:8788/v1",
+        "baseURL": "http://infinitum:8789/v1",
         "headers": {
           "x-infinitum-user-id": "{env:USER}",
           "x-infinitum-cwd": "{env:PWD}"
@@ -338,14 +344,14 @@ client with per-model provider options:
     // Learning-enabled entry for interactive sessions.
     "infinitum": {
       "npm": "@ai-sdk/openai-compatible",
-      "options": { "baseURL": "http://localhost:8788/v1" },
+      "options": { "baseURL": "http://localhost:8789/v1" },
       "models": { "your-model": {} }
     },
     // Same baseURL, learning pinned off, for synthetic traffic.
     "infinitum-no-learn": {
       "npm": "@ai-sdk/openai-compatible",
       "options": {
-        "baseURL": "http://localhost:8788/v1",
+        "baseURL": "http://localhost:8789/v1",
         "headers": { "x-infinitum-learning": "off" }
       },
       "models": { "your-model": {} }
@@ -380,12 +386,7 @@ header itself on synthetic calls; some OpenCode builds also expose an
 undocumented plugin hook keyed on agent name that can attach headers, if your
 version has it.
 
-Any OpenAI SDK client can do the same in two lines:
-
-```python
-from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8788/v1", default_headers={"X-Infinitum-Learning": "off"})
-```
+A client can also supply the header per request. For example, add `-H 'X-Infinitum-Learning: off'` to a chat request to skip learning for that turn.
 
 ## Incremental topic-summary controls
 
@@ -415,10 +416,11 @@ Dirty state is cleared only after a usable model summary or the deterministic ac
 
 ## Periodic consolidation controls
 
-In Python, periodic deep consolidation is the third timescale: a slow sweep over stale, changed topics that clusters near-duplicates, canonicalizes them, and records conflicts. It is opt-in and requires `learning.enabled`, because the learner worker hosts the sweep.
+Periodic consolidation groups near-duplicates and records conflicts. It requires evolution, an explicit learning model and `learning.consolidation: true`. Use `--profile full` or explicitly add `--consolidate` with the [manual flags](GO_HTTP.md#consolidate-topics).
 
 ```yaml
 learning:
+  model: your-learning-model
   consolidation: true
   consolidation_interval_seconds: 604800
   consolidation_min_changed_memories: 8
@@ -504,12 +506,15 @@ memory:
 The primary maintainer runs a local Qwen model on an NVIDIA DGX Spark, with Infinitum pointing directly at it. This is the working configuration for that single-machine setup:
 
 ```yaml
+runtime:
+  profile: full
+  record_db: /home/example/infinitum.db
+  listen: 127.0.0.1:8789
 upstream:
   base_url: http://127.0.0.1:8889/v1
   passthrough_authorization: true
 
 memory:
-  database_path: /home/example/infinitum.db
   minimum_retrieval_score: 0.30
   minimum_relevance_score: 0.08
   inject_max_memories: 6
@@ -540,4 +545,4 @@ learning:
       enable_thinking: false
 ```
 
-Your paths, ports, and tuning will differ; every key is documented in the sections above and in [`../config.example.yaml`](../config.example.yaml).
+Adjust provider endpoints and the database path before using this example. Use `serve --check` to review the resolved settings.

@@ -8,7 +8,7 @@ The phases are ordered so each one can be built and validated independently.
 
 ## Go runtime milestones
 
-The Go migration has a separate sequence from the product phases below. The [Python runtime](ARCHITECTURE.md#python-runtime) remains the comparison and rollback implementation. Python and Go use separate release images. Completed Go milestones describe capabilities in the source tree that can be exercised on a dedicated trial copy. They do not indicate production cutover.
+Go is the release runtime. The [binary and configuration guide](GO_STARTUP.md) and [manual release action](RELEASING.md) define the installation and publishing paths. The pinned legacy suite remains a development reference. The table separates implemented code from field validation.
 
 | Milestone | State | Scope and completion check |
 | --- | --- | --- |
@@ -25,17 +25,18 @@ The Go migration has a separate sequence from the product phases below. The [Pyt
 | 10c | Implemented | [Queue review and handoff](GO_HANDOFF.md). Leave unselected work with its original owner. |
 | 10d | Implemented | [Go management routes](API.md#go-management-routes). All 12 application routes are present. Creation and archive require explicit permission. |
 | 10e | Rehearsal implemented | [Writer drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy). Python startup, post-switch writes and Go restart on private copies. Run on a representative stopped store before live use. |
-| 10f | Packaging implemented | [Linux archives](GO_CUTOVER.md#install), checksums, [container](DOCKER.md#go-image) and release workflow. Confirm both architecture jobs and exercise a published version before promotion. |
+| 10f | Packaging implemented | [Linux, macOS and Windows archives](GO_CUTOVER.md#install), checksums, [container](DOCKER.md#go-image) and release workflow. Exercise published assets on each supported platform. |
 | 10g | Implemented, opt-in | [Startup profiles, environment and YAML](GO_STARTUP.md), configuration preview and independent read-only MCP access. Check the [startup fixture](../parity/startup.py) before testing a real client. |
-| 11 | Operator validation pending | Real client traffic, single-writer cutover, monitored rollback window and separate Python retirement decision. |
+| 10h | Implemented | [Manual release](RELEASING.md) with bump or exact version, dated notes, six native archive checks, SHA-256 manifest, atomic ref push and the Go-only image. Verify the first hosted dispatch and published checksums. |
+| 11 | Operator validation pending | Real clients, monitored single-writer switch, rollback rehearsal and an upgrade from a published tag. |
 
 ### Production transition
 
 1. **Check the store.** [Drain the owner](GO_HANDOFF.md#drain-the-original-queue), stop it and review the inventory. An observed trial had four failed interaction jobs and two failed refreshes, zero active jobs and no dirty changes. The six failed rows are history. Preserve them and compare later failures with that baseline. A clean inventory needs no adoption. It does not measure response quality.
 2. **Verify recovery.** Run [the private drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy). The earlier migration fixture has two memories without observations. Python startup backfills them. If the drill reports an unexpected observation count, inspect `migrate --check`, create a migrated copy and repeat. Never hide unexplained differences by resetting the baseline.
-3. **Exercise clients and packaging.** Run `make go-check PYTHON=.venv/bin/python3`, `go test -race ./...`, `make go-package-check` and `make go-image-check`. On the target host verify a pinned image or archive, mounted data, signals and restart. Compare chat, cancellation, private tools, provider output and latency with actual clients. The scripted tests use loopback model fixtures.
+3. **Exercise clients and packaging.** Check the [release run](RELEASING.md), download a matching archive and manifest, and run the [native smoke and client checks](GO_CUTOVER.md#exercise-the-actual-clients). Compare cold and warm retrieval, cancellation and restart behavior.
 4. **Switch one writer.** Follow [the cutover and rollback procedure](GO_CUTOVER.md#switch-and-roll-back). Back up the stopped store, verify it, route one client and check retrieval, learning, error counters and recovery before expanding traffic. Test the reverse switch using the latest data and a known Python version.
-5. **Retire Python separately.** After the rollback window and operational approval, change the default installation and release path. Retain the pinned Python source, fixtures and comparison harness as regression references. No automated step directs live traffic or removes an existing image.
+5. **Maintain the comparison baseline.** Retain the frozen reference, fixtures and cross-runtime tests for regressions. Keep the prior executable and database available for the rollback window.
 
 ### MCP client validation
 
@@ -47,7 +48,7 @@ If the client discovers duplicate names, check whether it prefixes MCP names and
 
 A synthetic trial exercised 109,559 events (512 compressed), 34,707 requests, 273,009 injection links, 1,961 active facts with 1,024-dimensional vectors and six historical failures. The [copy-only drill](../parity/cutover.py) passed and the original database file kept its checksum. This trial used a local scripted model, short synthetic content and a subset of the observed compression volume. Use representative private data to measure real recovery time and model quality.
 
-To repeat, stop the recorder, make sure the owner has drained all active work and run `.venv/bin/python3 -m parity.cutover --source /path/to/stopped.db --work-dir /path/to/private-dir`. For a negative control, repeat on a fixture with a pending job. Expect refusal before either service starts. Preserve any failure report and review the [recovery steps](GO_CUTOVER.md#rehearse-on-a-stopped-copy) before another attempt.
+To repeat on a new release, [rehearse an upgrade](GO_CUTOVER.md#rehearse-on-a-stopped-copy) on a stopped store. Contributors can repeat the full cross-runtime rehearsal with [the development checks](GO_PORT.md#management-and-release-checks).
 
 ### Go HTTP coverage
 
@@ -127,7 +128,7 @@ Review candidate precision and missed duplicates against T2. Require zero destru
 
 ## Progress at a glance
 
-The checklist tracks the Python product phases. Go progress is tracked [separately](#go-runtime-milestones). A checked box means the item is shipped; unchecked headings with checked sub-items are partially complete. Details and caveats live in each section below.
+This historical feature checklist records the original product phases. See the [Go milestones](#go-runtime-milestones) for current release status. A checked box means the item is shipped; unchecked headings with checked sub-items are partially complete. Details and caveats live in each section below.
 
 The recommended execution order for product work is the evidence-ranked **Immediate next work** section below (N1–N7), which supersedes any implicit ordering in the phase list.
 
@@ -283,7 +284,7 @@ Consumption stays offline: `benchmarks/` and the eval skill read these events; n
 
 - The roadmap progress header carries an evidence date (v0.6.0, 2026-10-09), not a maintained version stamp; AGENTS.md no longer duplicates the version number at all — `__version__` in `src/infinitum/__init__.py` is the only source, per the AGENTS.md versioning rules.
 - Memory-block footer literal is coupled across three sites (`compiler.py` ×2, `routes/openai.py`) with no test tying them — extract one shared constant.
-- Rebuild the dev `.venv` when it next breaks (`uv venv && uv pip install -e '.[dev]'`); the corpus gate is the canary that this matters.
+- Keep the pinned corpus checks separate from end-user installation.
 - Thin coverage: `upstream.py` (2 tests), retrieval-limit behavior (2 tests), `tokenizer.py` (none).
 - Optional: a single `GET /status` diagnostics endpoint consolidating health + queue/topic/store stats for operator visibility (a previously approved plan for it never landed).
 

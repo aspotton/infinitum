@@ -24,9 +24,7 @@ store looks wrong, report it; do not fix it.
 
 ## Locate the store
 
-Default: `./infinitum.db` in the repository root. If the `INFINITUM_CONFIG`
-environment variable is set, read `memory.database_path` from that YAML/JSON
-config file and use it instead.
+Use the service's `infinitum serve --check` arguments to identify its effective `runtime.record_db`. Respect flags and environment overrides. The default HTTP address is `127.0.0.1:8789`. Use HTTP for an active recorder. Only inspect an offline snapshot or a stopped store directly.
 
 First check size:
 

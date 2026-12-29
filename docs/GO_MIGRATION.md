@@ -1,6 +1,6 @@
 # Upgrade an existing Infinitum database with Go
 
-Use `migrate` to test an upgrade on a **new, private file**. It also accepts current stores, so you can rehearse recovery without finding an old database. Keep the original file and its writer configuration for rollback. Server startup never upgrades a store. These commands need no YAML, model, Python or running server.
+Use `migrate` to test an upgrade on a **new, private file**. It also accepts current stores, so you can rehearse recovery without finding an old database. Keep the original file and its writer configuration for rollback. Server startup never upgrades a store. These commands need no YAML, model or running server.
 
 | Task | Command |
 | --- | --- |
@@ -10,15 +10,16 @@ Use `migrate` to test an upgrade on a **new, private file**. It also accepts cur
 | Copy a supported store to the current schema | `migrate --source FILE --out NEW_FILE` |
 | Decode the events and check the vectors of a standalone copy | `inspect --snapshot FILE` |
 
+Commands use `./infinitum` from the [unpacked archive](GO_CUTOVER.md#install).
+
 ## Rehearse on a stopped trial
 
-Stop the **Go recorder** with Ctrl+C and wait for it to exit. It holds an exclusive lock. Python can continue serving its own separate database. Use local storage that supports hard links. Allow space for a complete copy, its temporary WAL and any extra backups. Protect the directory like the original.
+Stop the **Go recorder** with Ctrl+C and wait for it to exit. It holds an exclusive lock. Use local storage that supports hard links. Allow space for a complete copy, its temporary WAL and any extra backups. Protect the directory like the original.
 
 From the checkout, run the following in one shell. Substitute your existing trial path if different. If the source is missing, find the correct host path before continuing.
 
 ```sh
-make go-build
-bin=./build/infinitum
+bin=./infinitum
 trial="$HOME/infinitum-go-trial"
 src="$trial/lifecycle.db"
 "$bin" migrate --source "$src" --check
@@ -54,13 +55,13 @@ After `inspect`, check [job ownership](GO_HANDOFF.md) on the stopped copy. `migr
 After checking the output, try retrieval first. Use this just for the test client.
 
 ```sh
-"$bin" serve --snapshot "$out" --config "$HOME/infinitum.yaml" --timings
+"$bin" serve --snapshot "$out" --profile manual --config "$HOME/infinitum.yaml" --timings
 ```
 
 In another shell, check status and a known query.
 
 ```sh
-curl -fsS http://127.0.0.1:8789/status | python3 -m json.tool
+curl -fsS http://127.0.0.1:8789/status
 curl -fsS http://127.0.0.1:8789/memory/search \
   -H 'Content-Type: application/json' -d '{"query":"Praector","limit":5}'
 ```
@@ -72,21 +73,10 @@ Check the active count, embedding groups, FTS and search results. The service ma
 "$bin" serve --record-db "$work/record.db" --config "$HOME/infinitum.yaml" --timings
 ```
 
-To roll back this trial, stop the test writer and resume the original command with its original file and client URL. Retain the trial for comparison. Writes made after the split stay on their own copy. Never run both writers on one database or assume that a Python restart will preserve queued work unchanged. A real cutover needs a separate plan for jobs and any writes made during the rollback window.
+To roll back this trial, stop the test writer and resume the original command with its original file and client URL. Retain the trial for comparison. Writes made after the split stay on their own copy. Never run both writers on one database or assume that restarting an older writer will preserve queued work unchanged. A real cutover needs a separate plan for jobs and any writes made during the rollback window.
 
 ## Failure handling
 
-A locked database usually means the recorder is still running. Unknown tables, indexes, triggers, views, altered constraints, incomplete ledgers, unsupported version markers and broken references stop migration. Preserve the input, identify its creating version and reproduce the layout on a synthetic fixture. Extend [the supported schema checks](../internal/store/migration_schema.go) and compare against Python before accepting another layout. Do not remove evidence or change version markers to force acceptance.
+A locked database usually means the recorder is still running. Unknown tables, indexes, triggers, views, altered constraints, incomplete ledgers, unsupported version markers and broken references stop migration. Preserve the input, identify its creating version and reproduce the layout on a synthetic fixture. Extend [the supported schema checks](../internal/store/migration_schema.go) and compare against the reference schema before accepting another layout. Do not remove evidence or change version markers to force acceptance.
 
 The destination directory must exist. The output and its sidecars must be absent. Choose a different filename if one already exists. Names ending in `-journal`, `-shm` or `-wal` are reserved. The final link publishes only a closed and reopened file. A failure before that link leaves the destination absent. After an interruption, check whether publication already happened before retrying. A forced kill can leave a private `.infinitum-db-*` directory beside the destination. Treat it as sensitive and incomplete. Confirm the owning process has stopped and identify its directory before discarding it. Never promote scratch files.
-
-## Repeatable tests
-
-Run from a [prepared checkout](GO_PORT.md#build-and-test). The standard [migration comparison](../parity/migration.py) is included in `make go-check`. Add `--interrupt` on Linux for the larger process test. It uses synthetic data, temporary files and two disposable child processes.
-
-```sh
-make go-build
-.venv/bin/python3 -m parity.migration --binary build/infinitum --interrupt
-```
-
-The default comparison upgrades two fixtures independently through Python and Go, compares every application table and the active FTS rows, repeats the upgrade, tests retrieval and locking, makes a SQLite backup, then reopens it with Python's database and session backfill code. It leaves full Python runtime recovery disabled so workers cannot consume the jobs being checked. The extra drill interrupts two imports after writes reach the private WAL, checks that the source digest is unchanged and retries against the same destination. See also the [implementation notes](GO_PORT.md#existing-databases).

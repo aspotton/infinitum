@@ -70,7 +70,7 @@ func parseServe(args []string, log io.Writer) (*serveOptions, error) {
   infinitum serve --source live.db --timings --mcp --mcp-tools search,get
 
 Flags override INFINITUM_* variables, then runtime YAML, then profile defaults.
-Set a boolean explicitly with --flag=false. See docs/GO_STARTUP.md.`)
+Set a boolean explicitly with --flag=false. See GO_STARTUP.md in the release package.`)
 		fs.PrintDefaults()
 	}
 	file := fs.String("config", os.Getenv("INFINITUM_CONFIG"), "YAML file (INFINITUM_CONFIG)")

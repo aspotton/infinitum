@@ -33,7 +33,7 @@ from .corpus import (
     ranking_violations,
 )
 
-DEFAULT_BASE_URL = "http://127.0.0.1:8788"
+DEFAULT_BASE_URL = "http://127.0.0.1:8789"
 _REPLAY_MODEL = "infinitum-replay"
 _SCENARIOS_DIR = Path(__file__).parent / "scenarios"
 _CONTENT_SNIPPET = 60
