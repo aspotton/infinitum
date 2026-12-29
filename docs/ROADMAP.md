@@ -10,7 +10,7 @@ Use this table to pick and track the next optimization. Each ID links to a [work
 | --- | --- | --- | --- |
 | [OPT-1 Repeated private searches](OPTIMIZATIONS.md#opt-1-repeated-private-searches) | Ready | Separate duplicate searches from useful follow-ups and count upstream rounds. | — |
 | [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Ready | Identify missed reuse in the prompt and at apply time using T2. | — |
-| [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | Ready | Check whether the three incorrect reinforcement proposals reach a database commit. | [Decision probe](OPTIMIZATIONS.md#reproduced-learner-decisions) |
+| [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | In progress | Check whether the three incorrect reinforcement proposals reach a database commit. | `fix/opt-3-conflicting-facts` · [Decision probe](OPTIMIZATIONS.md#reproduced-learner-decisions) |
 | [OPT-4 Retrieval candidates](OPTIMIZATIONS.md#opt-4-retrieval-candidates) | Ready | Explain each fallback and compare ordered hits with an exhaustive search. | — |
 | [OPT-5 Large stores](OPTIMIZATIONS.md#opt-5-large-stores) | Ready | Isolate the text cache budget from the full-scan row limit. | — |
 | [OPT-6 Cross-topic duplicates](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) | Waiting | Only if OPT-2 finds missed duplicates and OPT-3 supplies conflict tests, evaluate pairs offline. | — |
