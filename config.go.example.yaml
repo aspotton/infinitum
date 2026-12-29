@@ -32,3 +32,8 @@ learning:
 
 memory:
   tools_enabled: true            # private tools inside proxied chats, independent of MCP
+  # The offline topic-audit command can read the same settings with --config.
+  # topic_canonicalization_prompt_topics: 40
+  # topic_canonical_floor: 0.85
+  # reinforce_similarity: 0.86
+  # reinforce_semantic_similarity: 0.90

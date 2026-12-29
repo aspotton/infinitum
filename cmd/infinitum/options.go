@@ -69,6 +69,7 @@ func parseServe(args []string, log io.Writer) (*serveOptions, error) {
   infinitum serve --record-db trial.db --config config.yaml --profile full
   infinitum serve --source live.db --timings --mcp --mcp-tools search,get
 
+For offline topic diagnostics, use infinitum topic-audit --help.
 Flags override INFINITUM_* variables, then runtime YAML, then profile defaults.
 Set a boolean explicitly with --flag=false. See GO_STARTUP.md in the release package.`)
 		fs.PrintDefaults()

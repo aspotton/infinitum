@@ -28,6 +28,9 @@ grep -q '"evolution_enabled":true' "$tmp/settings.json"
 grep -q '"infinitum_memory_search"' "$tmp/settings.json"
 test ! -e ./infinitum-go.db
 ./infinitum init --out "$tmp/trial.db"
+./infinitum topic-audit --snapshot "$tmp/trial.db" --config config.go.example.yaml > "$tmp/audit.json"
+grep -q '"active_memories": 0' "$tmp/audit.json"
+grep -q '"candidates": 0' "$tmp/audit.json"
 for pass in first restart; do
     env -i PATH="$PATH" ./infinitum serve --record-db "$tmp/trial.db" --admin-writes --listen 127.0.0.1:0 \
         --config config.go.example.yaml > "$tmp/$pass.log" 2>&1 &
