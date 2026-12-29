@@ -27,29 +27,50 @@ Current release: **v0.7.0**.
 
 Full release history lives in [CHANGELOG.md](CHANGELOG.md).
 
-## Repository
+## Install
 
-- **Repository name:** `infinitum`
-- **Short description:** Persistent memory and context runtime for AI agents and LLMs with an OpenAI-compatible API.
-- **Python distribution:** `infinitum`
-- **Python package:** `infinitum`
-- **CLI:** `infinitum`
+Download the archive for your machine and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/aspotton/infinitum/releases). Choose a tag that includes the Go packages. [Verify and extract](docs/GO_CUTOVER.md#install) the files before running them.
 
-### Go single binary
+| Platform | x64 | ARM64 |
+| --- | --- | --- |
+| Linux | `linux-amd64.tar.gz` | `linux-arm64.tar.gz` |
+| macOS | `darwin-amd64.tar.gz` | `darwin-arm64.tar.gz` |
+| Windows | `windows-amd64.zip` | `windows-arm64.zip` |
 
-The Go runtime covers all 12 application routes, including chat, streaming, history and manual memory management. Build with Go 1.26 or newer. No Python installation is needed to run it. The Python runtime remains available for comparison and rollback.
+Each archive starts with `infinitum-X.Y.Z-` and includes a single executable, configuration example and operating guides. DGX Spark uses Linux ARM64. Apple silicon uses macOS ARM64.
+
+## Quick start
+
+From the extracted directory, run this once for a **new** deployment. On Windows follow the [PowerShell instructions](docs/GO_CUTOVER.md#windows-powershell). For existing data, use the [upgrade guide](docs/GO_MIGRATION.md).
 
 ```sh
-make go-build
-./build/infinitum version
-./build/infinitum serve --source "$HOME/infinitum.db" --config "$HOME/infinitum.yaml"
+umask 077
+mkdir -p "$HOME/infinitum"
+cp -n config.go.example.yaml "$HOME/infinitum/config.yaml"
+./infinitum init --out "$HOME/infinitum/infinitum.db"
 ```
 
-That starts a read-only snapshot on `127.0.0.1:8789`. Use a trusted host. For a writable service follow the [installation, single-writer and rollback guide](docs/GO_CUTOVER.md). Manual writes require `--record-db FILE --admin-writes`. Background learning has separate controls. Run `make go-package-check` to produce checked Linux amd64 and arm64 archives under `build/dist`. Release automation publishes a [separate Go image](docs/DOCKER.md#go-image) alongside the Python image.
+In the copied file, set `upstream.base_url` to your model server and edit the existing `runtime` section. This example enables recording, learning and maintenance on a private local database.
 
-For a dedicated recorder, `--profile full` starts evolution, maintenance and configured topic jobs. Add `--mcp` to offer read-only memory search and lookup to a Streamable HTTP client at `http://127.0.0.1:8790/mcp`. Configure both once in [Go YAML](config.go.example.yaml), use environment variables, or pass flags. Preview the result with `./build/infinitum serve --config config.go.example.yaml --profile full --mcp --check`. See [Go startup and MCP](docs/GO_STARTUP.md) for precedence, authentication and tool selection.
+```yaml
+runtime:
+  record_db: ${HOME}/infinitum/infinitum.db
+  listen: 127.0.0.1:8789
+  profile: full
+```
 
-See the [Go trial guide](docs/GO_HTTP.md) for building the binary, [starting empty](docs/GO_HTTP.md#start-empty), [upgrading an existing store](docs/GO_MIGRATION.md), [reviewing outstanding jobs](docs/GO_HANDOFF.md), running against a private copy, [checking eligibility](docs/GO_HTTP.md#explain-an-idle-sweep) and testing [topic summaries](docs/GO_HTTP.md#refresh-topic-summaries), [memory maintenance](docs/GO_HTTP.md#run-maintenance) or [topic consolidation](docs/GO_HTTP.md#consolidate-topics). The [Go roadmap](docs/ROADMAP.md#go-runtime-milestones) tracks release and live validation.
+```sh
+export INFINITUM_CONFIG="$HOME/infinitum/config.yaml"
+./infinitum serve --check
+./infinitum serve
+```
+
+Point your OpenAI-compatible client at `http://127.0.0.1:8789/v1`. Visit `http://127.0.0.1:8789/status` to check the active features. The HTTP API is unauthenticated and memory is global. Keep it private.
+
+- [Startup flags and environment variables](docs/GO_STARTUP.md) override [YAML](docs/CONFIGURATION.md). The default `manual` profile records without starting background jobs.
+- Add `--mcp` for [read-only memory tools](docs/GO_STARTUP.md#mcp-listener) over Streamable HTTP on `http://127.0.0.1:8790/mcp`. Add `--admin-writes` only for manual HTTP create and archive on trusted recorders.
+- [Operation and troubleshooting](docs/GO_HTTP.md), [upgrade and rollback](docs/GO_CUTOVER.md), [queue review](docs/GO_HANDOFF.md) and the [Go container](docs/DOCKER.md) cover deployment.
+- [Release automation](docs/RELEASING.md) explains the manual version selector, changelog and package checks.
 
 ## What it does
 
@@ -70,20 +91,12 @@ flowchart LR
     W --> M
 ```
 
-A client changes only its `base_url`:
+For a first chat, replace `your-model` with a model returned by `GET /v1/models`. Supply your upstream authorization header when required.
 
-```python
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="http://localhost:8788/v1",
-    api_key="your-upstream-key",
-)
-
-response = client.chat.completions.create(
-    model="your-model",
-    messages=[{"role": "user", "content": "What database did we decide to use?"}],
-)
+```sh
+curl -fsS http://127.0.0.1:8789/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"your-model","messages":[{"role":"user","content":"What database did we decide to use?"}]}'
 ```
 
 Infinitum retrieves useful memories, injects a bounded memory block, forwards the request, returns the upstream response, stores the raw interaction as events, then learns asynchronously.
@@ -240,78 +253,9 @@ explicit correction / supersede ----------> never reinforce
 
 See the [reinforcement settings](docs/CONFIGURATION.md#reinforcement-tuning-knobs) and [evidence ledger](docs/ARCHITECTURE.md#storage-model) for how the runtime tracks observations and sources.
 
-## A sample setup that works for me
-
-The primary maintainer runs a local Qwen model on an NVIDIA DGX Spark, with Infinitum pointing directly at it. The full working YAML lives in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#sample-setup-that-works-for-me).
-
-## Install
-
-Python 3.12 or newer is required.
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-cp config.example.yaml config.yaml
-```
-
-Optional exact token counting:
-
-```bash
-pip install -e '.[tokenizer]'
-```
-
-Start the service:
-
-```bash
-infinitum serve --config config.yaml
-```
-
-or:
-
-```bash
-INFINITUM_CONFIG=config.yaml uvicorn infinitum.app:app --host 0.0.0.0 --port 8788
-```
-
-Verify it's up:
-
-```bash
-curl -sS localhost:8788/health    # health check: version and active_requests
-curl -sS localhost:8788/v1/models # the OpenAI-compatible surface answers
-```
-
-### Run with Docker
-
-```bash
-docker run -d --name infinitum --restart unless-stopped \
-  --user $(id -u):$(id -g) \
-  -p 8788:8788 \
-  --add-host=host.docker.internal:host-gateway \
-  -v ~/infinitum/config.yaml:/config/config.yaml:ro \
-  -v ~/infinitum/db:/db \
-  -e UPSTREAM_API_KEY=replace-me \
-  ghcr.io/aspotton/infinitum:latest
-```
-
-Setup, verification, and upgrade/backup details: [docs/DOCKER.md](docs/DOCKER.md). To pin a specific version, replace `latest` with a full release tag (`v<MAJOR>.<MINOR>.<PATCH>`, e.g. `v1.2.3`).
-
 ## Configuration
 
-A minimal setup:
-
-```yaml
-upstream:
-  base_url: http://localhost:4000/v1
-  api_key: ${UPSTREAM_API_KEY:-}
-```
-
-Everything else has a tuned default baked into the program; the full key-by-key reference is in [docs/CONFIGURATION.md#defaults-at-a-glance](docs/CONFIGURATION.md#defaults-at-a-glance). `passthrough_authorization` is already `true` by default, so the inbound `Authorization` header is forwarded to the upstream; the background-learning key caveat is documented in [docs/CONFIGURATION.md](docs/CONFIGURATION.md#minimal-config).
-
-Further reference material in [docs/CONFIGURATION.md](docs/CONFIGURATION.md):
-
-- [Request-context and OpenCode headers](docs/CONFIGURATION.md#request-context-and-opencode-headers): canonical `X-Infinitum-*` headers, plus the OpenCode/Headroom/LiteLLM integration aliases.
-- [Embeddings](docs/CONFIGURATION.md#embeddings) are optional and configured there.
-- Learning controls: a separate extraction model, timeouts, [deferral while the upstream is busy](docs/CONFIGURATION.md#deferring-learning-while-the-upstream-is-busy), and incremental [topic summaries](docs/CONFIGURATION.md#incremental-topic-summary-controls).
+See the [starter YAML](config.go.example.yaml), [configuration reference](docs/CONFIGURATION.md) and [sample local setup](docs/CONFIGURATION.md#sample-setup-that-works-for-me). The bundled `fallback` and `cl100k_base` tokenizers require no external files.
 
 ## Endpoints and request controls
 
@@ -319,7 +263,7 @@ Infinitum exposes an OpenAI-compatible surface (`POST /v1/chat/completions`, `GE
 
 ## Persistence
 
-The current global-memory prototype intentionally uses one SQLite database so the complete system can run with no external infrastructure, and Python upgrades existing databases in place. The Go trial creates a separate file for an upgrade. SQLite WAL mode is enabled, FTS5 is used when available, and embedding vectors are stored as float32 blobs and searched in-process. Table list and ER detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#storage-model).
+A dedicated SQLite store retains events, requests, memories, evidence, embeddings and queued work. Run one writer per file. Back up with `infinitum snapshot`, review existing layouts with `infinitum migrate --check` and explicitly select the database at startup. [Storage and recovery](docs/GO_CUTOVER.md#rehearse-on-a-stopped-copy) cover that sequence.
 
 ## Headroom and LiteLLM
 

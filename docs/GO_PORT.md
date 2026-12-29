@@ -1,6 +1,6 @@
-# Infinitum Go port • recording, learning and offline comparisons
+# Developer guide to Go and the frozen comparison suite
 
-Keep Python as the existing writer until you have verified the [switch and rollback](GO_CUTOVER.md). The optional [Go recorder](GO_HTTP.md#record-chat-history) appends foreground history to a dedicated copy. Its [opt-in job workers](GO_HTTP.md#prepare-learning-jobs) prepare Python-compatible learning inputs without changing the memory corpus. A further [flag](GO_HTTP.md#learn-new-memories), `serve --learn-new`, lets the same worker extract and create genuinely new memories from chats enrolled while it was active, still without reinforcement, refinement, supersession, topic summaries or consolidation. The separate [evolution mode](#memory-evolution) adds updates and corrections. Separate flags enable [topic summaries](#incremental-topic-summaries), [memory maintenance](#memory-lifecycle-and-maintenance) and [topic consolidation](#topic-consolidation). Go has [separate release artifacts](DOCKER.md#go-image). The Go binary can copy a live SQLite database, inspect the resulting standalone backup, retrieve evidence and memories, compile a context block, and prepare the first chat request. The [side-by-side trial](GO_HTTP.md) uses `serve` to forward live requests from a test client and retrieve from a private snapshot. Only `serve` contacts model endpoints. Use a separate filename for the comparison binary if the Python CLI is on your PATH.
+Run the [Go release](GO_CUTOVER.md#install) for normal service. This guide is for contributors testing the Go implementation against the pinned legacy reference. The extra development dependencies below are confined to comparisons. Keep both writers on separate copies.
 
 [Process settings](GO_STARTUP.md) apply only to `serve`. [Option tests](../cmd/infinitum/options_test.go) cover precedence, profiles and database isolation. Run `.venv/bin/python3 -m parity.startup --binary build/infinitum` for the [two-listener test](../parity/startup.py). It checks conflict handling, bearer authentication, live search with scripted embeddings, lookup after archival, graceful restart and snapshot immutability. This runs in `make go-check` alongside the Python comparisons.
 
@@ -16,7 +16,7 @@ uv sync --frozen --extra dev --extra tokenizer
 make go-check PYTHON=.venv/bin/python3
 ```
 
-`make go-linux` cross-compiles single-file binaries for `build/linux-amd64/infinitum` and `build/linux-arm64/infinitum` with CGO disabled. The binaries include SQLite, XZ and the optional cl100k_base vocabulary. No Python installation is needed to run them. Dependency installation and the Python tokenizer's first vocabulary load may need network access. All model traffic in the test suite is scripted locally.
+`make build-all` cross-compiles standalone executables for Linux, macOS and Windows on AMD64 and ARM64. [Versioning and publication](RELEASING.md) use the Go constant in `cmd/infinitum/version.go`. The frozen comparison package keeps its original version.
 
 ## Management and release checks
 
@@ -24,7 +24,7 @@ All 12 HTTP application routes are registered across the runtime modes. [Read en
 
 The [management comparison](../parity/admin.py) starts Python, compares both Go modes against the same history, checks manual mutations and returns a post-write copy through Python startup and another Go restart. Run [the separate local drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy) for a representative database. Use trusted hardware with enough disk for disposable copies.
 
-`make go-package-check` produces checksummed Linux archives and starts the extracted native binary twice. `make go-image-check` uses Docker Buildx and ARM emulation to exercise two container architectures. The [release workflow](../.github/workflows/release.yml) uploads the archives on a published release after version and test checks. It keeps the pinned Python reference and image available for rollback.
+`make go-package-check` builds the six archives and checksums and exercises the extracted Linux binary twice. `make go-image-check` adds Buildx and QEMU checks. The [reusable CI workflow](../.github/workflows/ci.yml) tests the packaged binaries on the other five native targets.
 
 ## Fresh databases
 
@@ -69,10 +69,10 @@ cat > "$work/input.jsonl" <<'JSON'
 {"op":"search","query":"Which database do reports use?","limit":10,"temporal_view":"current"}
 {"op":"compile","messages":[{"role":"user","content":"Which database do reports use?"}],"session_id":"trial"}
 JSON
-build/infinitum replay --snapshot "$work/check.db" --config config.example.yaml \
+build/infinitum replay --snapshot "$work/check.db" --config config.go.example.yaml \
   --now 2026-12-24T18:00:00Z < "$work/input.jsonl"
 .venv/bin/python3 -m parity.compare --binary build/infinitum --snapshot "$work/check.db" \
-  --input "$work/input.jsonl" --config config.example.yaml --now 2026-12-24T18:00:00Z
+  --input "$work/input.jsonl" --config config.go.example.yaml --now 2026-12-24T18:00:00Z
 ```
 
 Only use `inspect` and `replay` on a stationary, complete backup. They explicitly reject WAL, SHM and rollback-journal sidecars. A bare copy of a live main file can already be missing data, which sidecar checks cannot detect. Never replace a live database with a comparison copy. Store snapshots, inputs and replay output privately. They may contain the full interaction history, source IDs, embeddings and provider fields.
@@ -98,6 +98,8 @@ One JSON object per input line produces one JSON result. Any bad operation, miss
 `parity.compare` covers the first four operations. Run `.venv/bin/python3 -m parity.http_contract --binary build/infinitum` to compare `prepare` and both HTTP servers. The harness launches Python on loopback, seeds a disposable database and takes a backup for Go. It checks responses, reasoning, mixed-tool filtering and exact upstream request JSON against scripted endpoints. Python must retain its learning behavior for complete and incomplete streams. Go must leave the backup unchanged and create no sidecars.
 
 ## Reference material and tests
+
+The [pre-release development log](https://github.com/aspotton/infinitum/blob/325958d/CHANGELOG.md#unreleased) preserves the implementation and regression details of the migration. The public changelog summarizes what operators need to know.
 
 The [manifest](../parity/python-reference.json) pins [the Python comparison baseline at 0fc2b9c](https://github.com/aspotton/infinitum/commit/0fc2b9c8fb1888cd81e209e19eda9b021c17f69f). It fingerprints the runtime, configuration, test suite, scenario corpus, dependency lock and research bibliography. A mismatch stops comparison so a reference update can be reviewed independently. The optional [benchmark callback](../benchmarks/runner.py) copies state after seeding, after drained turns and after consolidation.
 
@@ -212,6 +214,6 @@ Use the [step-by-step cutover guide](GO_CUTOVER.md) to retain new writes during 
 1. Compare a representative private backup and recorded query vectors locally. Measure warm and cold latency separately from embedding and model time. The synthetic suite does not establish production speed or complete compatibility.
 2. Exercise HTTP controls, streaming, cancellation and the private tool loop with real clients and models. Retain the [memory-tool tests](../tests/test_memory_tools.py) and independent HTTP checks. Preserve client fields, hide internal calls, and skip learning on incomplete streams.
 3. Rehearse [migration and recovery](GO_MIGRATION.md) on a stopped copy. Validate consolidation quality on a private backup and rehearse [queue handoff](GO_HANDOFF.md) and [Python job recovery](../tests/test_job_recovery.py) on separate writable test copies. Test creation, evolution, summary refresh, maintenance and consolidation independently. Keep events immutable, preserve identifiers and deduplicate replayed evidence. Compare database changes after each turn and rehearse Python reopening a Go-written copy.
-4. Only after these checks, stop the Python writer for one trial instance, take a fresh backup and run a single Go writer. Keep the Python implementation available through the rollback trial. Retire the old runtime separately.
+4. Stop the previous writer and test the new release on a fresh copy. Preserve the original and the backup. The pinned reference is retained for development comparisons.
 
 Known limits on this branch include the 50,000-row full-scan cap, the direction-insensitive high score on the reversed call-routing example, and float rounding differences across hardware. The tool surfaces scan-cap and fallback diagnostics. Replay input is bounded at 16 MiB per line and decompressed event text at 64 MiB. The tool expects current-schema databases, common ISO dates and timestamps, and ordinary JSON chat payloads. Go can [create a fresh database](#fresh-databases). Use [copy-only migration](#existing-databases) for supported older schemas. Python owns in-place upgrades. Go limits historical changes to the selected trial operations.

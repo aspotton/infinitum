@@ -16,12 +16,12 @@ cleanup() {
     docker image rm "$image" >/dev/null || true
 }
 trap cleanup EXIT
-docker buildx build --load --platform "$platform" -t "$image" -f Go.Dockerfile build/go-image
+docker buildx build --load --platform "$platform" -t "$image" -f Dockerfile build/go-image
 test "$(docker run --platform "$platform" --rm --network none "$image" version)" = "$version"
 test "$(docker image inspect --format '{{.Config.User}}' "$image")" = "10001:10001"
 docker run --platform "$platform" --rm --network none -v "$volume:/data" "$image" init --out /data/infinitum.db
 container=$(docker create --platform "$platform" --network none -v "$volume:/data" \
-    -v "$PWD/config.example.yaml:/config/config.yaml:ro" "$image")
+    -v "$PWD/config.go.example.yaml:/config/config.yaml:ro" "$image")
 for pass in first restart; do
     docker start "$container"
     for attempt in $(seq 1 30); do

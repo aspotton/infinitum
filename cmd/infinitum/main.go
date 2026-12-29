@@ -42,7 +42,7 @@ These commands never overwrite an existing file.
 Use a dedicated --record-db for writes. The manual profile enables features
 individually. The full profile starts evolution, maintenance and configured
 topic processing. Admin writes require separate opt-in.
-See docs/GO_HTTP.md.`
+See GO_STARTUP.md and GO_CUTOVER.md in the release package.`
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -81,7 +81,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	case "serve":
 		return serveCommand(ctx, args[1:], os.Stderr, out)
 	case "init":
-		dst := fs.String("out", "", "new empty SQLite trial database")
+		dst := fs.String("out", "", "new empty SQLite database")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}

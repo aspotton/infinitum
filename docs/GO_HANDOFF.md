@@ -1,19 +1,21 @@
 # Review queued work before switching writers
 
-Use `handoff --check` to see which jobs still need attention. **Let the current owner finish its work whenever possible.** A copied Python consolidation can block a Go sweep for the same topic indefinitely. A pending chat may already have produced evidence before an interruption. Starting both writers risks processing that interaction twice.
+Use `handoff --check` to see which jobs still need attention. **Let the current owner finish its work whenever possible.** A copied legacy consolidation can block a Go sweep for the same topic indefinitely. A pending chat may already have produced evidence before an interruption. Starting both writers risks processing that interaction twice.
 
-Go can take over a narrow set of untouched topic jobs on a **new trial copy** after explicit review. No handoff flag starts workers or contacts a model. Ordinary `snapshot`, `migrate` and `serve` commands never grant this permission to copied Python work.
+Go can take over a narrow set of untouched topic jobs on a **new trial copy** after explicit review. No handoff flag starts workers or contacts a model. Ordinary `snapshot`, `migrate` and `serve` commands never grant this permission to copied legacy work.
+
+Commands use `./infinitum` from the [unpacked archive](GO_CUTOVER.md#install).
 
 ## Drain the original queue
 
 1. Stop sending new chats to the instance. Keep its original worker settings and model endpoint available. Allow the idle grace, debounce and any retry delays to elapse. Watch `GET /status` until the active request count settles at zero.
-2. On Python, watch `jobs.pending` and `jobs.running`. On Go, watch [preparation](GO_HTTP.md#prepare-learning-jobs), eligible learning, [summary](API.md#go-summary-diagnostics) and [consolidation](API.md#go-consolidation-diagnostics) counters. Match the original learning mode. An evolution worker cannot claim create-only work. A preparation-only worker can publish a pending chat that has no Go learner.
+2. Watch [preparation](GO_HTTP.md#prepare-learning-jobs), eligible learning, [summary](API.md#go-summary-diagnostics) and [consolidation](API.md#go-consolidation-diagnostics) counters. Match the original learning mode. An evolution worker cannot claim create-only work. A preparation-only worker can publish a pending chat that has no Go learner.
 3. Stop the owner cleanly and wait for it to exit. The Go recorder holds an exclusive lock. Use a private current-schema database on the host. For a historical schema, [migrate a backup first](GO_MIGRATION.md). Keep the original and its configuration for rollback.
 
 From a built checkout, run the following on the stopped trial.
 
 ```sh
-bin=./build/infinitum
+bin=./infinitum
 trial="$HOME/infinitum-go-trial"
 src="$trial/lifecycle.db"
 "$bin" handoff --source "$src" --check
@@ -40,7 +42,7 @@ Run the [copy-only writer drill](GO_CUTOVER.md#rehearse-on-a-stopped-copy) after
 
 If `unresolved_jobs` and `unassigned_updates` are both zero on a plain check, **skip the transfer**. Review failures and resume any existing Go work in its matching mode. A zero backlog says nothing about request parity, model quality or the safety of switching production traffic.
 
-For remaining work, prefer a drain on the original writer, then repeat the stopped check. Investigate stuck work on a disposable backup. Python recovery can requeue running jobs without consulting Go's markers. Never point it at an active Go trial or assume it will selectively process only Python jobs. Avoid deleting jobs, resetting attempts or adding enrollment keys by hand.
+For remaining work, prefer a drain on the original writer, then repeat the stopped check. Investigate stuck work on a disposable backup. An older writer’s recovery can requeue running jobs without consulting Go's markers. Never point it at an active Go trial or assume it will selectively process only its own jobs. Avoid deleting jobs, resetting attempts or adding enrollment keys by hand.
 
 ## Preview a specific transfer
 
@@ -51,7 +53,7 @@ Select only the required types. This example uses a configured learning model na
   --adopt-summaries --adopt-consolidation --model qwen
 ```
 
-A job must be pending with zero attempts, no lock or previous error, canonical UTC timestamps and exactly the initial Python `topic` and `model` payload fields. The type and topic need a unique active owner. An unreadable target can block transfers of that type. Go leaves running jobs, retries, continuation pages, failed rows, unknown types and chat learning permissions untouched.
+A job must be pending with zero attempts, no lock or previous error, canonical UTC timestamps and exactly the initial legacy `topic` and `model` payload fields. The type and topic need a unique active owner. An unreadable target can block transfers of that type. Go leaves running jobs, retries, continuation pages, failed rows, unknown types and chat learning permissions untouched.
 
 - `--adopt-summaries` requires existing dirty updates for the topic. Memory IDs, topics and update stamps must agree without competing ownership. Go adds a revision to that job's payload and binds the existing dirty rows to their current timestamps.
 - `--adopt-consolidation` requires two or more active memories. Go binds the original payload without changing the job. The worker checks the configured model and rechecks the page and change count before applying decisions.
@@ -90,14 +92,3 @@ The YAML `learning.model` should match the reviewed ID. `--model` belongs to the
 Each transferred job retains its ID, due time, attempt count and status until claimed. A `go_handoff_job|<id>` entry in `meta` records the plan, time, job type, original payload digest and number of transferred updates. This record survives normal completed-job cleanup. The original payload remains in the source. Never use the audit entry as a worker enrollment key.
 
 Stop the trial to roll back. The original still contains its original queue. Resume only one lineage and account for any work since the split. A new copy of the same original contains the same jobs. A stale-plan guard cannot prevent two independent copies from executing them. Follow the [interruption and recovery guidance](GO_MIGRATION.md#failure-handling) if the copy was interrupted. Never promote a temporary file.
-
-## Test without a real database
-
-From [a prepared checkout](GO_PORT.md#build-and-test), run the following. Omit `--interrupt` outside Linux.
-
-```sh
-make go-build
-.venv/bin/python3 -m parity.handoff --binary build/infinitum --interrupt
-```
-
-The standard test creates jobs with Python, verifies the before and after rows, runs Go with loopback models and restarts it. The extra drill sends SIGTERM and SIGKILL to disposable imports and retries the approved plan. The [store tests](../internal/store/handoff_test.go) exercise a concurrent completion, rolled-back enrollment, expired worker leases and repeated attempts. No real database or model is needed.

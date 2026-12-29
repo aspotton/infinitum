@@ -144,3 +144,14 @@ func TestCachedMemoryClone(t *testing.T) {
 		t.Fatal("memory alias escaped cache")
 	}
 }
+
+func TestSQLiteFileURI(t *testing.T) {
+	for path, want := range map[string]string{
+		"C:/My Files/a#1.db": "file:///C:/My%20Files/a%231.db?mode=ro",
+		"/var/one ?/a.db":    "file:///var/one%20%3F/a.db?mode=ro",
+	} {
+		if got := fileURI(path, "mode=ro"); got != want {
+			t.Fatalf("%s: %s", path, got)
+		}
+	}
+}

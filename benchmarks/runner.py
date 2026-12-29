@@ -206,7 +206,8 @@ def _reader(db_path: str) -> sqlite3.Connection:
 
 
 def _done_count(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("SELECT COUNT(*) AS n FROM jobs WHERE status='done'").fetchone()["n"])
+    query = "SELECT COUNT(*) AS n FROM jobs WHERE status='done' AND job_type='learn_interaction'"
+    return int(conn.execute(query).fetchone()["n"])
 
 
 def _drain_jobs(
@@ -392,10 +393,12 @@ def run_scenario(
                         "messages": [{"role": "user", "content": turn.user}],
                         "stream": False,
                     }
-                    response = client.post("/v1/chat/completions", json=body, headers=headers)
-                    response.raise_for_status()
+                    # The worker may finish before TestClient.post returns.
+                    # Sample the previous, drained turn before submitting this one.
                     baseline = _done_count(conn)
                     counts0 = _active_counts(conn)
+                    response = client.post("/v1/chat/completions", json=body, headers=headers)
+                    response.raise_for_status()
                     _drain_jobs(conn, state)
                     if _done_count(conn) <= baseline:
                         raise RunnerError(f"turn {turn_index}: no learning job terminal")

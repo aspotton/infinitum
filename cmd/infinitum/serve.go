@@ -15,8 +15,6 @@ import (
 	"github.com/aspotton/infinitum/internal/store"
 )
 
-var version = "dev"
-
 func serve(ctx context.Context, args []string, log io.Writer) error {
 	return serveCommand(ctx, args, log, os.Stdout)
 }

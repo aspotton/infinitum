@@ -1,4 +1,6 @@
-# benchmarks
+# Developer benchmarks
+
+The commands here run development tools against the frozen reference or a dedicated test instance. For a normal installation use [the released binary](../docs/GO_CUTOVER.md#install). For live replay select a disposable writable store with learning enabled.
 
 Dev-only evaluation harness for the memory pipeline. This directory is **not an
 installed package**: every command must run from the repository root, where the
@@ -25,7 +27,7 @@ scenario-named pytest failure without anyone remembering to run the CLI.
 ## Live replay (against a running instance)
 
 ```bash
-.venv/bin/python -m benchmarks.replay --base-url http://127.0.0.1:8788
+.venv/bin/python -m benchmarks.replay --base-url http://127.0.0.1:8789
 .venv/bin/python -m benchmarks.replay --scenario explicit-correction --strict
 .venv/bin/python -m benchmarks.replay --timeout 300  # patient reads for slow upstreams
 ```
