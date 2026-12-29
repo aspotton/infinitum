@@ -43,7 +43,16 @@ func (s *Snapshot) Generation() uint64 { return s.generation.Load() }
 func (s *Snapshot) ContextGeneration() uint64 { return s.Generation() + s.summaryGeneration.Load() }
 
 func uri(path string, query string) string {
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: query}).String()
+	// SQLite expects a drive as part of the path (file:///C:/...), never
+	// as the URI authority. Keep URL escaping for spaces, # and ?.
+	return fileURI(filepath.ToSlash(path), query)
+}
+
+func fileURI(path, query string) string {
+	if len(path) >= 3 && path[1:3] == ":/" {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path, RawQuery: query}).String()
 }
 
 func existing(path string) (string, error) {
