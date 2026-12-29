@@ -103,7 +103,7 @@ In evolution mode `GET /status` reports `consolidation_enabled`. In all modes, `
 | `queue.recovered` | Interrupted Go claims requeued on this startup |
 | `sweeps`, `enqueued` | Completed eligibility checks and new scheduled topics |
 | `passes`, `no_ops` | Committed pass events and the subset that left the checkpoint untouched |
-| `clusters`, `merged`, `conflicts` | Candidate groups, committed merges and recorded conflicts |
+| `clusters`, `merged`, `conflicts` | Candidate groups, committed merges and recorded conflicts from model proposals or [deterministic checks](GO_PORT.md#conflict-checks) |
 | `skipped` | Ineligible statements and discarded proposal entries |
 | `continuations` | Follow-up jobs created after merges on full pages |
 | `stale`, `lost_claims` | Changed snapshots and attempts that lost ownership |

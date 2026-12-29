@@ -205,51 +205,17 @@ Repeated evidence reinforces an existing memory instead of creating duplicate re
 
 ### Three-timescale memory processing
 
-V0.2.0 continues to separate memory maintenance into three timescales so long-lived memory does not repeatedly resend the entire corpus to an LLM:
-
-```text
-EVERY INTERACTION
-current interaction + top nearby memories
-        -> extract durable memory candidates
-        -> deterministic create/reinforce/supersede
-
-INCREMENTAL (implemented in v0.1.2+)
-changed memories accumulate per topic
-        -> debounce/coalesce bursts
-        -> current topic summary + changed records + small context sample
-        -> update summary
-
-PERIODIC (roadmap)
-large topic/corpus maintenance pass
-        -> cluster / canonicalize / detect stale or conflicting state
-        -> rebuild derived summaries/indexes when justified
-```
-
-The incremental path is intentionally bounded. A topic summary is bootstrapped once from a limited sample, then later updates use the existing summary plus only a bounded batch of changed memories and a small active-topic context sample. If the same topic changes several times quickly, those changes are coalesced into one background summary job.
+| When | Work |
+| --- | --- |
+| After an eligible interaction | The background learner considers the interaction and a bounded set of nearby memories. It checks proposed changes against existing facts. |
+| When a topic changes | The optional summary worker combines bursts of changes. It updates the summary from the previous text, changed records and a small sample. |
+| Periodically | [Opt-in consolidation](docs/GO_HTTP.md#consolidate-topics) groups similar statements within a topic. It records conflicts and keeps the affected facts active when a merge would cross a conflict. |
 
 ### Reinforcement and `observation_count`
 
-A newly created canonical memory starts with `observation_count = 1`. Later independent interactions increase that count only when the new candidate is judged equivalent to the same active memory. V0.2.0 uses the same guarded cascade introduced in V0.1.3:
+A new memory starts with `observation_count = 1`. In evolution mode an independent confirmation can increase the count when the type, topic and evidence agree. Replaying the same source events cannot increase it again.
 
-```text
-exact type + topic compatibility
-        |
-        +-- high lexical equivalence ------> reinforce
-        |
-        +-- high embedding similarity ----> reinforce
-        |
-        +-- learner says reinforce
-              + retrieval/similarity guards
-              + optional reinforces_memory_id
-                         |
-                         +------------------> reinforce
-
-otherwise -------------------------------> create a new memory
-
-explicit correction / supersede ----------> never reinforce
-```
-
-`observation_count` is deliberately **not** treated as truth or authority. It means that multiple distinct interactions supported the current canonical memory. One newer explicit correction may still supersede a memory that has many older observations. Reprocessing the same source event IDs is idempotent and does not increment the count again.
+Similar wording can describe opposite facts. “Forward calls from A to B” and “Forward calls from B to A” can both appear in search. The [conflict checks](docs/GO_PORT.md#conflict-checks) keep the learner from automatically treating one as confirmation of the other. An explicit correction can still supersede a memory and preserve its history.
 
 See the [reinforcement settings](docs/CONFIGURATION.md#reinforcement-tuning-knobs) and [evidence ledger](docs/ARCHITECTURE.md#storage-model) for how the runtime tracks observations and sources.
 

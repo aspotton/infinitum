@@ -52,7 +52,7 @@ go test -count=1 ./internal/store -run '^TestConsolidationEligibility$'
 | The only permitted TCP port for the Cedar monitoring service in production is 7412. | The only permitted TCP port for the Cedar monitoring service in production is 9635. | 0.899153 |
 | The release should use the stable configuration. | The release should not use the stable configuration. | 0.927714 |
 
-**Reproduce.** In a new case alongside [TestEvolutionDecisionGuards](../internal/learn/evolution_test.go), use `config.Defaults()`. Give `old` ID `a`, status `active`, topic `demo` and type `fact`. Give candidate `c` the same topic and type, `Hint: "new"` and no explicit correction. Set their content from one row above. Call `l.decide(c, []recall.Hit{{Memory: old}}, nil, requestContext{}, nil, nil)`. Inspect `change.Kind` and `change.Evidence["method"]`. Swap the two texts and repeat. An identical routing instruction scores 1.0 and should still reinforce.
+**Reproduce.** In a new case alongside [TestEvolutionDecisionGuards](../internal/learn/evolution_test.go), use `config.Defaults()`. Give `old` ID `a`, status `active`, topic `demo` and type `fact`. Give candidate `c` the same topic and type, `Hint: "new"` and no explicit correction. Set their content from one row above. Call `l.decide(c, []recall.Hit{{Memory: old}}, nil, requestContext{}, nil, nil)`. Inspect `change.Kind` and `change.Evidence["method"]`. Swap the two texts and repeat. On the base expect `store.Reinforce`. With the guard expect `store.Create` for both orders. An identical routing instruction scores 1.0 and should still reinforce.
 
 **Start here.** Trace [lexical similarity](../internal/recall/text.go), [search scoring](../internal/recall/search.go), [duplicate detection](../internal/learn/learn.go), [evolution decisions](../internal/learn/evolution.go), [clustering](../internal/recall/clusters.go) and [commit checks](../internal/store/evolution.go).
 
@@ -62,9 +62,30 @@ go test -count=1 ./internal/learn -run '^Test(DuplicateGuards|EvolutionDecisionG
 go test -count=1 ./internal/store -run '^Test(EvolutionAtomicReplacementAndLease|EvolutionConcurrentConfirmationsAndReplay)$'
 ```
 
-**First PR.** Label equivalent paraphrases, reversed source and destination, negation, different dates or versions, incompatible ports (7412 and 9635), and an explicit correction of a shown fact. Use the same topic and type to exercise the similarity guards. Repeat with no vectors and with deliberately high cosine similarity. Record retrieval rank, duplicate rejection, proposed change and committed state separately. Include the same pair in both orders.
+### SQLite results and regression checks
 
-**Decision.** Keep broad retrieval possible. Test a conservative conflict check before discarding a duplicate, reinforcing, refining or merging. A check limited to the lexical path could still allow a high semantic score to reinforce a conflict. Require zero false destructive decisions on the labeled negatives, retained positives and an intact observation chain. An explicit correction must still replace the intended target with history preserved. Replay must not inflate observations. Keep any change to ranking separate.
+On the merged base `e1229b3`, a scripted HTTP trial confirmed that the three decisions above reached SQLite. The first statement was the top search hit when the second arrived. Evolution added the second observation to the first fact. Create-only learning suppressed the second fact. The same issue affected the review date and server version pairs when the test provider returned identical embeddings.
+
+Each cell counts **incorrect collapses out of ten**. The five pairs ran in both orders. The vector provider deliberately made cosine similarity 1.0 to challenge the guard. These measurements cover the synthetic set only. Live error rates remain unknown.
+
+| Learning mode | Embeddings | Base | With OPT-3 |
+| --- | --- | ---: | ---: |
+| Create only | Off | 6/10 | 0/10 |
+| Create only | Identical | 10/10 | 0/10 |
+| Evolution | Off | 6/10 | 0/10 |
+| Evolution | Identical | 10/10 | 0/10 |
+
+Run from the repository root with the [development dependencies](GO_PORT.md#build-and-test).
+
+```sh
+go test -count=1 ./internal/learn -run '^Test(Conflict.*|TrueOverlapCommitRevalidation)$'
+make go-build
+.venv/bin/python3 -m parity.conflicts --binary build/infinitum
+```
+
+The [Go tests](../internal/learn/conflict_test.go) cover conflicting hints, individual and group edits, positive paraphrases, episodes and pending rows. The [HTTP trial](../parity/conflicts.py) checks retrieval, both stored statements, source attribution, real repeats, explicit replacement of the correct ID and the audit after an unsafe merge proposal. Keep [replay and recovery](../parity/evolution.py) in the full checks.
+
+**Decision.** Apply [the veto](GO_PORT.md#conflict-checks) to automatic learning and consolidation. Preserve retrieval scoring and the original evidence. Evaluate any change to prompt deduplication separately. When extending the rules, include a matching paraphrase and a conflicting pair in both orders. Track false separations as well as missed conflicts.
 
 ## OPT-4 Retrieval candidates
 
@@ -114,7 +135,7 @@ python3 -m parity.edges --binary build/infinitum --both-tokenizers
 
 ## OPT-6 Cross-topic duplicates
 
-The [one-topic experiment](ROADMAP.md#evidence-and-limits) merged a duplicate pair and kept two contradictory ports active. It provides no evidence about pairs split across names. Start only if [OPT-2](#opt-2-topic-reuse) finds real duplicates across stable topics and [OPT-3](#opt-3-conflicting-facts) supplies negative controls.
+The [one-topic experiment](ROADMAP.md#evidence-and-limits) merged a duplicate pair and kept two contradictory ports active. It provides no evidence about pairs split across names. Start only if [OPT-2](#opt-2-topic-reuse) finds real duplicates across stable topics. Reuse the [OPT-3 controls](#sqlite-results-and-regression-checks).
 
 **Start here.** Read [T4](ROADMAP.md#t4-evaluate-cross-topic-consolidation--deferred), [topic page selection](../internal/store/consolidation_queue.go), [BuildClusters](../internal/recall/clusters.go), [proposal validation](../internal/learn/consolidation.go) and [CommitConsolidation](../internal/store/consolidation_commit.go).
 

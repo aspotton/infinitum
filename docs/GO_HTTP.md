@@ -225,6 +225,8 @@ Point one client at `http://127.0.0.1:8789/v1`. Check `curl -fsS http://127.0.0.
 | `stale` | Changes skipped because the proposed target changed or a later turn supplied evidence before the rewrite |
 | `embedding_degraded` | Embedding attempts that could not supply a usable vector |
 
+With either learning mode, the [conflict checks](GO_PORT.md#conflict-checks) protect new assertions automatically. For a local check, inspect both IDs after learning a conflicting pair from separate turns. Each should have its own supporting events if the extractor proposed two facts. A chat answer alone cannot confirm what the worker committed.
+
 A refinement keeps the original validity window. A correction preserves the predecessor and its sources. Inspect `GET /memory/{id}` for observations, validity and the `superseded_by` link. Active search and chat injection use current rows. Looking up a predecessor requires its ID.
 
 Only jobs enrolled in this mode can evolve memories. Create-only jobs, preparation-only jobs and copied legacy work retain their original permissions. The total pending count includes jobs from other modes. Check `jobs.queue.pending_eligible_learn_interaction` for pending work in this mode. Restart with the same flag to resume an interrupted evolution job.

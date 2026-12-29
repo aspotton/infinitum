@@ -190,39 +190,35 @@ stateDiagram-v2
     [*] --> Active
     Active --> Active: reinforced
     Active --> Superseded: replaced by newer state
-    Active --> Contested: conflicting evidence
+    Active --> Active: conflicting assertion stored separately
     Active --> Archived: manual retirement
-    Superseded --> Archived
-    Contested --> Active: resolved
 ```
 
-The current implementation creates the replacement memory first and only then marks validated old memories as superseded. Source events remain untouched.
+A supersede target must be active and must have appeared in the extraction prompt. An explicit correction can cross topics and bypass similarity checks. The transaction creates the successor before closing the validated predecessor. Source events remain untouched. Project and user context still provide soft affinity only.
 
-Supersede validation is deterministic: the target must be active and must have been shown to the extractor. Implicit supersede additionally requires an exact topic match and lexical similarity at or above the configured floor. An explicit correction bypasses the topic gate and the similarity floor, but never the shown-set or active-status checks. Known limitation: in the flat global namespace, one project's memory can still supersede another's when topic strings and similarity align; scoped memory is the roadmap remedy.
+An implicit proposal also needs matching types, equivalent topics and sufficient lexical similarity. Go checks the eligible targets against one another and the proposed statement. Any detected conflict cancels the group edit. A single eligible target can otherwise be refined in place. See [memory evolution](GO_PORT.md#memory-evolution).
 
 ## Reinforcement equivalence
 
-V0.2.0 retains the V0.1.3 rule that retrieval and reinforcement are different decisions. Retrieval may be broad; reinforcement is a mutation and therefore requires stricter compatibility.
+Search can return both sides of a disagreement. The learner makes a separate decision about whether another observation supports an existing fact. This diagram covers automatic confirmation after handling explicit corrections and supersede proposals.
 
 ```mermaid
 flowchart TD
-    C[Extracted memory candidate] --> M[Retrieve nearby active memories]
-    M --> T{Same memory type + exact topic?}
-    T -->|No| N[Create distinct memory]
-    T -->|Yes| X{Explicit correction / supersede?}
-    X -->|Yes| S[Create replacement and validate supersession]
-    X -->|No| L{High lexical equivalence?}
-    L -->|Yes| R[Reinforce canonical memory]
-    L -->|No| E{High semantic similarity?}
-    E -->|Yes| R
-    E -->|No| H{Learner reinforce hint + guarded score?}
-    H -->|Yes| R
-    H -->|No| N
+    A["Candidate and nearby hits"] --> B{"Same type and topic?"}
+    B -->|No| N["Consider a separate fact"]
+    B -->|Yes| C{"Conflict detected?"}
+    C -->|Yes| D{"Another verbatim match?"}
+    D -->|No| N
+    D -->|Yes| E["Check the verbatim match"]
+    C -->|No| F{"Similarity or guarded hint qualifies?"}
+    E --> F
+    F -->|Yes| R["Reinforce with source evidence"]
+    F -->|No| N
 ```
 
-The learner may return `reinforces_memory_id` for a memory from the bounded nearby set it was shown. That target is advisory only: the runtime still requires type/topic compatibility and enough lexical/semantic/retrieval evidence. Reinforcement records its decision method and scores in `metadata.last_reinforcement`.
+The learner treats `reinforces_memory_id` as a proposal. A [conflict](GO_PORT.md#conflict-checks) blocks that proposed confirmation even with identical embeddings. Consolidation also checks the entire cluster and the proposed wording before merging.
 
-`observation_count` counts distinct supporting learning interactions, not job executions. If the same source event IDs are replayed because a worker retries, reinforcement is idempotent and the count is unchanged. This is still a denormalized early-version measure; the roadmap defines a future explicit observation/evidence table.
+`observation_count` tracks distinct supporting observations. The ledger records the source events, and replaying them cannot add another observation. Reinforcement records its method and scores in `metadata.last_reinforcement`.
 
 ## Multi-resolution memory
 

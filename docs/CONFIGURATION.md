@@ -98,7 +98,7 @@ The [consolidation worker](GO_HTTP.md#consolidate-topics) uses the [periodic set
 | `consolidation_max_memories_per_pass` | 60 | 2 to 256 rows |
 | `consolidation_max_tokens` | 2048 | 1 to 65536 output tokens |
 
-The worker uses the learning model, endpoint, key, extra body, timeout, idle gate and retry budget. Clustering uses `memory.dedup_similarity` and `memory.reinforce_semantic_similarity`. With embeddings enabled it uses stored vectors for the selected model. `--maintenance` lets vector backfill run again after a merge. `--topic-summaries` enables refresh after the survivor changes. See [status counters](API.md#go-consolidation-diagnostics).
+The worker uses the learning model, endpoint, key, extra body, timeout, idle gate and retry budget. Clustering uses `memory.dedup_similarity` and `memory.reinforce_semantic_similarity`. The [conflict checks](GO_PORT.md#conflict-checks) can still block a proposed merge. With embeddings enabled it uses stored vectors for the selected model. `--maintenance` lets vector backfill run again after a merge. `--topic-summaries` enables refresh after the survivor changes. See [status counters](API.md#go-consolidation-diagnostics).
 
 ## Minimal config
 
@@ -438,7 +438,7 @@ Conflicts found during consolidation are recorded as `consolidation.conflict` ev
 
 ## Reinforcement tuning knobs
 
-Useful tuning controls:
+These settings control similarity thresholds. The [Go conflict checks](GO_PORT.md#conflict-checks) run automatically in the enabled learning modes and take precedence over similarity and model hints. No new flag or database migration is required.
 
 ```yaml
 memory:
@@ -449,7 +449,7 @@ memory:
   reinforce_hint_min_semantic: 0.72
 ```
 
-The `memory.supersede_similarity_floor` knob (default `0.30`), which already gates implicit supersede similarity, also gates refine routing: an unmarked supersede proposal naming a single shown, active, same type/topic target refines that memory in place only when lexical similarity sits at or above this floor (issue #34).
+The `memory.supersede_similarity_floor` setting defaults to `0.30`. An implicit supersede proposal can refine a single active target shown to the learner when the type and topic match, lexical similarity reaches this floor and the conflict checks pass (issue #34 and OPT-3).
 
 ## Topic canonicalization knobs
 
@@ -479,7 +479,7 @@ What is exempt from retirement:
 - anything created, updated, or injected within the window: a never-reinforced episodic that keeps getting retrieved stays active;
 - every non-episodic memory type: retirement touches `episodic` rows only.
 
-The same window drives the learner-side duplicate-skip guard: an episodic candidate that is near-verbatim (`memory.dedup_similarity`) to a still-fresh active episodic is skipped at apply time instead of minting a duplicate, and the diagnostic counter is surfaced as `skips.episodic_total` on `GET /status`. Set `episodic_retention_days: 0` to disable both the retirement pass and the guard (the guard's cutoff becomes `now`, so nothing is ever fresh enough to match). The window is deliberately shared and the two roles are complements: inside the window an episodic is a live anchor that absorbs near-duplicates; outside it, an unreinforced episodic is retirement fodder. Mechanics: [ARCHITECTURE.md](ARCHITECTURE.md#episodic-lifecycle).
+The retention window also bounds the check for recent near-duplicate episodes across topics. A candidate reaching `memory.dedup_similarity` still has to pass the [conflict checks](GO_PORT.md#conflict-checks). Inspect `jobs.learning.episodic_skips` in Go status. See [episodic lifecycle](ARCHITECTURE.md#episodic-lifecycle).
 
 ## Evidence corroboration weight
 
