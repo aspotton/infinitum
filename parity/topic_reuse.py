@@ -146,8 +146,10 @@ def trial(binary, server, tmp, src, case, lane, *, guarded=False):
     else:
         settings = {"upstream_idle_grace_seconds": 0, "poll_interval_seconds": 0.02}
         flags = (*L.FLAGS, "--learn-evolve", "--job-workers", "1")
-        if lane == "ranked":
-            flags += ("--topic-selection", "relevance")
+        # Pin the Python comparison to frequency. The ranked lane must exercise
+        # the binary default. Pre-guard builds do not recognize the flag.
+        if guarded and lane != "ranked":
+            flags += ("--topic-selection", "frequency")
         with L.service([server], tmp, record_db=path, handler=L.scripted_handler(control),
                        serve_args=flags,
                        learning=settings) as (port, _):
