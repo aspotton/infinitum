@@ -91,7 +91,7 @@ For each `runtime` key below, prefix the uppercase key with `INFINITUM_` for the
 | `--job-workers` | `job_workers` | 1–16 workers on a recorder. Zero disables workers and is incompatible with enabled learning. |
 | `--learn-new` | `learn_new` | Create memories without changing existing ones |
 | `--learn-evolve` | `learn_evolve` | Create, reinforce, refine and supersede |
-| `--topic-selection` | `topic_selection` | `frequency` (default) or `relevance` for [extraction suggestions](#compare-topic-suggestions) |
+| `--topic-selection` | `topic_selection` | `relevance` (default) or `frequency` for [extraction suggestions](#compare-topic-suggestions) |
 | `--topic-summaries` | `topic_summaries` | Refresh changed topics during evolution |
 | `--maintenance` | `maintenance` | Track access, retire episodes, compress history and backfill vectors during evolution |
 | `--consolidate` | `consolidate` | Run configured topic consolidation during evolution |
@@ -191,7 +191,9 @@ Review examples locally before deciding whether missed reuse matters. A singleto
 
 ## Compare topic suggestions
 
-The default `frequency` mode suggests common names after excluding topics already visible in nearby memories. The optional `relevance` mode gives priority to multi-word topic names mentioned in the user message and to relevant hits beyond the first 12. It fills remaining places by frequency. Only the first 12 memories can expose text or IDs as nearby evidence. The alternative adds no provider calls. Both modes enforce the same rules when applying a proposal.
+By default, `relevance` promotes multi-word names mentioned in the user message and names from relevant search results beyond the first 12. It fills remaining places by frequency. Both modes skip names already visible in nearby memories. The same search supplies the suggestions, so ranking adds no provider calls. Only the first 12 memories can expose text or IDs as nearby evidence. Both modes use the same edit rules and prompt budget.
+
+**Upgrading an existing installation.** With no explicit setting, restarting the updated binary selects `relevance`. A previous starter file containing `runtime.topic_selection: frequency` still requests frequency ordering. Remove that key or set it to `relevance`. Check `INFINITUM_TOPIC_SELECTION` and `--topic-selection` for overrides. Run your usual `serve` command with `--check` before restarting and inspect `topic_selection` in `/status` afterwards. The setting only affects future suggestions when the learner runs. It does not start learning or rename existing topics.
 
 Use your private backup from the [audit](#audit-topic-reuse-offline). Use the same tokenizer as your service.
 
@@ -224,4 +226,4 @@ For an isolated trial, make a **new dedicated recording copy** from the backup. 
   --record-db "$audit_dir/selection.db" --topic-selection relevance --check
 ```
 
-After checking the plan, omit `--check` to start. To persist the choice set `runtime.topic_selection: relevance` in the YAML or `INFINITUM_TOPIC_SELECTION=relevance`. Confirm `topic_selection` in `/status`. To restore the original ordering restart with `--topic-selection frequency`. Switching ordering leaves existing rows intact. A rollback of trial writes needs the original backup.
+After checking the plan, omit `--check` to start. For a comparison, start each run from a fresh copy of the same backup and keep model settings and inputs fixed. Use `--topic-selection frequency` to restore the previous ordering. Switching the selector leaves earlier writes intact. A rollback of trial writes needs the original backup.

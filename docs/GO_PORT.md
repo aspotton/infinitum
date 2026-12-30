@@ -174,7 +174,7 @@ Run `.venv/bin/python3 -m parity.evolution --binary build/infinitum` after `make
 
 ### Topic reuse checks
 
-Run `.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum` after building. This [comparison](../parity/topic_reuse.py) runs in `make go-check`. It checks the two prompt sections and the stored observation under both runtimes. The [prefix and selection checks](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) pin two intentional differences from the reference, covering both directions of a project-name collision. For private data use [the standalone Go comparison](GO_STARTUP.md#compare-topic-suggestions).
+Run `.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum` after building. This [comparison](../parity/topic_reuse.py) runs in `make go-check`. It compares the Python reference with Go using `--topic-selection frequency`, then exercises the Go default without an override. The [prefix and selection checks](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) cover both directions of a project-name collision. The [Cedar replay](OPTIMIZATIONS.md#relevance-default-and-cedar-replay) checks multiple facts and in-place enrichment against SQLite under both policies. For private data use [the standalone Go comparison](GO_STARTUP.md#compare-topic-suggestions).
 
 ### Conflict checks
 

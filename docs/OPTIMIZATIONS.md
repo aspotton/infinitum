@@ -90,7 +90,7 @@ go test -count=1 ./cmd/infinitum ./internal/learn ./internal/recall \
 | Intended topic reused with fixed proposals | 3/6 | 3/6 |
 | Opposing settings still separate | 1/1 | 1/1 |
 | Ambiguous undated proposals | 1 | 1 |
-| Estimated prompt tokens, default selection | 14,908 | 14,908 |
+| Estimated prompt tokens, frequency ordering | 14,908 | 14,908 |
 
 **Why this changes behavior.** [CompareTopicSlugs](../internal/recall/text.go) retains the pinned raw score. Go separately vetoes conflicting digits or unverified prefix matches between unmatched words, even at a floor of zero. Both project directions are intentional differences from the reference. The guard permits `deploy` and `deployment` and differences consisting of trailing prose punctuation. It can decline other legitimate suffix variants. The [guard tests](../internal/learn/topic_guard_test.go) cover automatic filing, a targeted reinforcement, an implicit edit, explicit replacement, representative order and create-only duplicate detection. A model that explicitly chooses the wrong identical name can still make a mistake. Existing rows are unchanged.
 
@@ -98,7 +98,30 @@ go test -count=1 ./cmd/infinitum ./internal/learn ./internal/recall \
 
 The [selector](../internal/learn/topic_selection.go) keeps the first 12 hits as nearby evidence. It promotes at most one quarter of the baseline list, rounded up. First it checks full multi-word names in the first 4,096 bytes of user text. Then it considers names from hits beyond the first 12, in retrieval order, up to the smaller of the configured retrieval depth and 12 plus the prompt cap. These hits need lexical, semantic or topic evidence of at least the larger of 0.08 and the configured relevance minimum. Existing project affinity can affect ordering. The selector skips control characters and names over 256 bytes for promotion. It fills with the original frequency list, trims low-priority names if necessary and falls back to the original list if fewer than three quarters would fit. It checks both prompt character count and the configured token estimate.
 
-**Field decision.** Use the [operator comparison](GO_STARTUP.md#compare-topic-suggestions) to measure visibility on repeated topics. The [probe code](../internal/learn/topic_comparison.go) uses active rows in the present snapshot, recency frozen to the latest usable sample creation time and no request context. It removes the query row after retrieval and before either prompt is assembled. The underlying search indexes still include that row. The [tests](../cmd/infinitum/topic_comparison_test.go) include a loss where a promotion displaces the correct name. Keep frequency as the default pending a local comparison and a labeled trial. Treat any new false project assignment or lost contradiction as a regression.
+**Measuring visibility.** Use the [operator comparison](GO_STARTUP.md#compare-topic-suggestions) to measure visibility on repeated topics. The [probe code](../internal/learn/topic_comparison.go) uses active rows in the present snapshot, recency frozen to the latest usable sample creation time and no request context. It removes the query row after retrieval and before either prompt is assembled. The underlying search indexes still include that row. The [tests](../cmd/infinitum/topic_comparison_test.go) include a loss where a promotion displaces the correct name. Treat any new false project assignment or lost contradiction as a regression.
+
+### Relevance default and Cedar replay
+
+Go uses `relevance` by default for create-only learning and evolution. `frequency` remains available through the [startup options](GO_STARTUP.md#compare-topic-suggestions). Neither policy changes the admission rules for an edit, rewrites existing names or adjusts consolidation thresholds.
+
+**Private snapshot, December 2026.** The [inventory](ROADMAP.md#topic-fragmentation-and-consolidation) contained 2,032 active memories. The comparison covered all 214 repeated topics. All 214 queries used compatible stored vectors and none reached the scan cap. The first 12 memories already exposed 191 expected names. Two more appeared in both additional lists, nine only with relevance, zero only with frequency and 12 in neither. All additional lists changed, including order changes.
+
+| Measure | Frequency | Relevance |
+| --- | ---: | ---: |
+| Expected name visible anywhere | 193/214 (90.2%) | 202/214 (94.4%) |
+| Name supplied when absent from nearby memories | 2/23 | 11/23 |
+| Expected name missing | 21 | 12 |
+| Estimated extraction prompt tokens, fallback tokenizer | 823,896 | 821,333 |
+
+The 43% reduction in missed names applies to this sample. The audit made no provider calls. It measures whether a learner can see the intended topic and cannot predict its choice or assess singleton topics.
+
+**Live model trial, December 30, 2026.** A local Qwen model answered 16 extraction requests across eight paired synthetic cases. Each pair started with identical SQLite copies, a fixed assistant reply, 40 additional topic slots, the fallback tokenizer and embeddings off. Relevance exposed the intended name in all four cases where the old prompt omitted it. The model reused the expected topic in 5/5 cases, up from 1/5. Frequency had put two facts under unrelated names and split two others into new topics. The already-nearby case succeeded in both modes. Both modes kept the look-alike projects separate and preserved conflicting ports. The version case needed review because the original scorer expected a single observation. These trials are small and do not establish a general accuracy rate.
+
+**Cedar follow-up.** Seed Cedar v1 on port 8412. Add Cedar v2 as a separate service on port 9643. Run three times with “Both versions remain in use.” appended and three times without it. Check the serialized request bodies for equality before replaying each model response with the opposite selector. This isolates the effect of applying the same proposal from variations in extraction.
+
+All six replays matched the corresponding live writes and evidence. The three longer inputs produced three valid outcomes, one each. The model added v2 alone, also recorded a separate fact about coexistence, or enriched v1 in place with that detail. The shorter input always added v2 separately. The original strict check gave 2/3 on the longer input because it required unchanged v1 text. In the enriched case v1 retained its ID, original port and evidence, gained a second observation and stayed active. The v2 port stayed on a separate active memory in all six runs.
+
+**Regression check.** Run `.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum` after building. The [scripted replay](../parity/topic_reuse.py) tests each of the three proposal sets under the unconfigured Go default and an explicit frequency override. It checks the exact active facts for each fixture, the original v1 identity, observation counts and source messages. Do not accept arbitrary extra rows or an edit that changes either port. The comparison with the pinned Python learner explicitly selects frequency.
 
 ## OPT-3 Conflicting facts
 
