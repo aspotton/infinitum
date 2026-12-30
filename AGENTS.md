@@ -80,8 +80,9 @@ Per interaction, the learner should see the current interaction plus a bounded n
 For candidate mutation:
 
 - explicit correction/supersession takes precedence over reinforcement;
-- an explicit correction may supersede across a drifted topic as a replacement of the target memory, not a merge; implicit supersede and reinforcement remain type/topic-gated (invariant 4 unchanged), where topic equivalence at `memory.topic_canonical_floor` counts as the same topic and `memory_type` matching stays exact everywhere;
-- candidate topics are canonicalized deterministically at apply time: at or above `memory.topic_canonical_floor` slug similarity a candidate is filed under the existing topic's representative (active count DESC, earliest created ASC, lexicographic ASC), with a digit-sequence veto keeping date-distinct slugs never remapped onto each other;
+- An explicit correction can replace a shown memory across a drifted topic. Automatic reinforcement and implicit edits retain the type and topic gates from invariant 4. Require exact `memory_type` agreement.
+- Go checks the full active name inventory at apply time. Use [CompareTopicSlugs](internal/recall/text.go) to reject ambiguous project prefixes and conflicting digit sequences before choosing an eligible representative by active count DESC, earliest creation ASC and lexical order ASC.
+- Keep [topic suggestions](internal/learn/topic_selection.go) separate from mutation eligibility. Frequency is the default. The optional relevance policy cannot expand the 12 nearby edit targets or the prompt budget. Run the [OPT-2 checks](docs/OPTIMIZATIONS.md#topic-selection-and-prefix-checks) when changing either path.
 - reinforcement requires exact memory type/topic compatibility (after that canonicalization);
 - apply the [conflict checks](docs/GO_PORT.md#conflict-checks) before automatic duplicate suppression or mutation. Run [the OPT-3 trial](parity/conflicts.py) when changing learning or consolidation.
 - near-identical lexical matches may reinforce deterministically;

@@ -22,6 +22,7 @@ type Upstream struct {
 // keys matter only while extraction is enabled. ExtraBody stays
 // nil until YAML names it, so the reference's tool_choice default survives.
 type Learning struct {
+	TopicSelection  string         `yaml:"-"` // Explicit Go runtime setting.
 	Consolidation   Consolidation  `yaml:",inline"`
 	Maintenance     bool           `yaml:"-"` // Explicit Go runtime setting.
 	Summary         Summaries      `yaml:",inline"`
@@ -115,7 +116,7 @@ type Config struct {
 
 func Defaults() Config {
 	return Config{
-		Learning:   Learning{Consolidation: Consolidation{Interval: 604800, MinChanged: 8, Limit: 60, Tokens: 2048}, Summary: Summaries{Enabled: true, Min: 3, Debounce: 60, Threshold: 3, Changed: 6, Context: 4, Bootstrap: 8, Tokens: 512, Fallback: 12}, Enabled: true, SkipSubsessions: true, SkipBusy: true, Grace: 5, Poll: 1, Timeout: 600, Attempts: 5, MaxTokens: 1024},
+		Learning:   Learning{TopicSelection: "frequency", Consolidation: Consolidation{Interval: 604800, MinChanged: 8, Limit: 60, Tokens: 2048}, Summary: Summaries{Enabled: true, Min: 3, Debounce: 60, Threshold: 3, Changed: 6, Context: 4, Bootstrap: 8, Tokens: 512, Fallback: 12}, Enabled: true, SkipSubsessions: true, SkipBusy: true, Grace: 5, Poll: 1, Timeout: 600, Attempts: 5, MaxTokens: 1024},
 		Upstream:   Upstream{BaseURL: "http://localhost:4000/v1", Timeout: 300, Passthrough: true},
 		Memory:     Memory{StreamReasoning: "live", ReasoningFields: []string{"reasoning_content", "reasoning"}, Enabled: true, Tools: true, Candidates: 50, Threshold: 500, Minimum: .25, Relevance: .08, Inject: 8, Dedup: .88, HalfLife: 120, Reinforce: .86, ReinforceSemantic: .90, HintMinScore: .55, HintMinLexical: .40, HintMinSemantic: .72, SupersedeFloor: .30, EpisodicDays: 30, CanonicalFloor: .85, PromptTopics: 40},
 		Context:    Context{Window: 262144, Output: 32768, Free: 16384, MaxMemory: 100000, Role: "system", Position: "suffix"},

@@ -52,7 +52,7 @@ func (o *serveOptions) report(out io.Writer) error {
 		"mcp": mcpStatus, "profile": o.profile, "listen": o.listen, "database_mode": mode, "database": path,
 		"read_only": o.record == "", "admin_writes_enabled": o.admin, "job_workers": o.workers,
 		"learning_enabled": o.learning(), "evolution_enabled": l.Evolve,
-		"topic_summaries_enabled": l.Summary.Run, "maintenance_enabled": l.Maintenance,
+		"topic_selection": l.TopicSelection, "topic_summaries_enabled": l.Summary.Run, "maintenance_enabled": l.Maintenance,
 		"consolidation_enabled": l.Consolidation.Run, "tokenizer": o.tokenizer,
 		"embeddings_enabled": o.cfg.Embeddings.Enabled, "memory_tools_enabled": o.cfg.Memory.Tools && o.cfg.Memory.Enabled, "timings": o.timings,
 	})
@@ -90,6 +90,7 @@ Set a boolean explicitly with --flag=false. See GO_STARTUP.md in the release pac
 	fs.BoolVar(&o.newOnly, "learn-new", false, "create-only learning on enrolled chats")
 	l := &o.cfg.Learning
 	fs.BoolVar(&l.Evolve, "learn-evolve", false, "create, reinforce, refine and supersede memories")
+	fs.StringVar(&l.TopicSelection, "topic-selection", "frequency", "additional extraction topic names: frequency or relevance (opt-in)")
 	fs.BoolVar(&l.Summary.Run, "topic-summaries", false, "refresh changed topics during evolution")
 	fs.BoolVar(&l.Maintenance, "maintenance", false, "track access, retire episodes, compress history and backfill embeddings")
 	fs.BoolVar(&l.Consolidation.Run, "consolidate", false, "merge eligible clusters when enabled in YAML")
@@ -134,6 +135,10 @@ Set a boolean explicitly with --flag=false. See GO_STARTUP.md in the release pac
 	if set["embeddings-model"] {
 		cfg.Embeddings.Model = o.cfg.Embeddings.Model
 	}
+	if l.TopicSelection != "frequency" && l.TopicSelection != "relevance" {
+		return nil, errors.New("--topic-selection must be frequency or relevance")
+	}
+	cfg.Learning.TopicSelection = l.TopicSelection
 	cfg.Learning.Evolve = l.Evolve
 	cfg.Learning.Summary.Run = l.Summary.Run
 	cfg.Learning.Maintenance = l.Maintenance

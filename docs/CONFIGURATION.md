@@ -453,7 +453,7 @@ The `memory.supersede_similarity_floor` setting defaults to `0.30`. An implicit 
 
 ## Topic canonicalization knobs
 
-Go compares proposed names with the full active list. Word order, separators and matching prefixes can bring variants together. A prefix shared by two project names can also produce a false match. Use the [offline audit](GO_STARTUP.md#audit-topic-reuse-offline) on a standalone backup before drawing conclusions from counts of singletons or observations.
+Go compares proposed names with the full active list. Word order and separators can vary. Automatic matching rejects ambiguous prefix pairs such as `juniper` and `juniperx`, even at a raw score of 1. It permits `deploy` and `deployment` and trailing prose punctuation. Other suffix variants may now remain separate. Use the [offline audit](GO_STARTUP.md#audit-topic-reuse-offline) on a standalone backup before drawing conclusions from counts of singletons or observations.
 
 ```yaml
 memory:
@@ -461,8 +461,10 @@ memory:
   topic_canonicalization_prompt_topics: 40
 ```
 
-- `memory.topic_canonical_floor` (default `0.85`) sets the minimum similarity for an existing name. Among qualifying names, active count wins, then earliest creation and lexical order. Different digit sets on both sides score zero. Go leaves historical names intact at startup. An audit reports the legacy backfill marker without resetting it.
-- `memory.topic_canonicalization_prompt_topics` (default `40`) limits the **additional** names in the extraction prompt. The learner skips names already present in nearby hits, then selects by descending active count with lexical ties. Setting this to zero removes the additional list. Nearby memories and full-list matching remain available.
+- `memory.topic_canonical_floor` (default `0.85`) sets the minimum similarity for an existing name. Among eligible names, active count wins, then earliest creation and lexical order. Conflicting digit sequences and ambiguous prefixes veto a match even at a floor of zero. Go leaves historical names intact at startup. An audit reports the legacy backfill marker without resetting it.
+- `memory.topic_canonicalization_prompt_topics` (default `40`) limits the **additional** names in the extraction prompt. The learner skips names already present in nearby hits. The default selection uses descending active count with lexical ties. Setting this to zero removes the additional list. Nearby memories and full-list matching remain available.
+
+Set `runtime.topic_selection` to `frequency` (default) or `relevance`. The equivalent environment variable is `INFINITUM_TOPIC_SELECTION`. The `--topic-selection` flag takes precedence. Run the [offline comparison](GO_STARTUP.md#compare-topic-suggestions) before changing live learning. This setting affects suggestions for create-only learning and evolution. It does not enable learning, change consolidation or reassign stored topics.
 
 ## Episodic retention
 

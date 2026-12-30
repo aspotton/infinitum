@@ -179,7 +179,7 @@ func newFixture(t *testing.T, fts bool, tweak func(*fixture, *scripted)) *fixtur
 	if f.cfg.Embeddings.Enabled {
 		f.cfg.Embeddings.BaseURL = server.URL + "/v1"
 	}
-	learner, err := New(f.db, f.cfg, f.now, server.Client())
+	learner, err := New(f.db, f.cfg, f.now, server.Client(), "fallback")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -57,6 +57,24 @@ var digitRun = regexp.MustCompile(`\p{Nd}+`)
 // pairwise prefix equivalence and the deliberate 0.5/0.5 blend. The golden
 // fixture is generated from the pinned Python reference.
 func TopicSlugSimilarity(a, b string) float64 {
+	return CompareTopicSlugs(a, b).Score
+}
+
+// SlugComparison keeps the legacy score observable independently of whether
+// automatic learning can use it. A score of one can hide a project collision.
+type SlugComparison struct {
+	Score float64
+	Veto  bool
+}
+
+func (c SlugComparison) Matches(floor float64) bool {
+	return !c.Veto && c.Score >= floor
+}
+
+// CompareTopicSlugs applies a symmetric veto before any representative
+// choice. Changing the floor must never override a conflicting number or
+// an unverified prefix. Do not infer aliases by stemming arbitrary names.
+func CompareTopicSlugs(a, b string) SlugComparison {
 	slugTokens := func(slug string) []string {
 		out := []string{}
 		for _, tok := range slugSplit.Split(cases.Lower(language.Und).String(slug), -1) {
@@ -75,13 +93,13 @@ func TopicSlugSimilarity(a, b string) float64 {
 		}
 		return out
 	}
-	tokensA, tokensB := scoring(a), scoring(b)
-	if len(tokensA) == 0 || len(tokensB) == 0 {
-		return 0
-	}
 	digitsA, digitsB := digitRun.FindAllString(a, -1), digitRun.FindAllString(b, -1)
 	if len(digitsA) > 0 && len(digitsB) > 0 && !slices.Equal(sortedRuns(digitsA), sortedRuns(digitsB)) {
-		return 0
+		return SlugComparison{Veto: true}
+	}
+	tokensA, tokensB := scoring(a), scoring(b)
+	if len(tokensA) == 0 || len(tokensB) == 0 {
+		return SlugComparison{}
 	}
 	setA, setB := tokenSet(tokensA), tokenSet(tokensB)
 	common := 0
@@ -102,13 +120,24 @@ func TopicSlugSimilarity(a, b string) float64 {
 			right[tok] = true
 		}
 	}
+	// Inspect all unmatched prefix pairs, including ones greedy matching
+	// would consume in a different order after swapping the operands.
+	veto := false
 	paired := 0
+	others := sortedKeys(right)
 	for _, tok := range sortedKeys(left) {
-		for _, other := range sortedKeys(right) {
-			if tokenEquivalent(tok, other) {
+		matched := false
+		for _, other := range others {
+			if !tokenEquivalent(tok, other) {
+				continue
+			}
+			if !safeTopicVariant(tok, other) {
+				veto = true
+			}
+			if !matched && right[other] {
 				delete(right, other)
 				paired++
-				break
+				matched = true
 			}
 		}
 	}
@@ -119,7 +148,15 @@ func TopicSlugSimilarity(a, b string) float64 {
 		jaccard = float64(intersection) / float64(union)
 	}
 	containment = float64(intersection) / float64(max(1, min(len(setA), len(setB))))
-	return 0.5*jaccard + 0.5*containment
+	return SlugComparison{Score: 0.5*jaccard + 0.5*containment, Veto: veto}
+}
+
+// Allow only demonstrated variants and trailing prose punctuation. A
+// generic suffix rule would silently bless unrelated product identifiers.
+func safeTopicVariant(a, b string) bool {
+	a = strings.TrimRight(a, ".,:;!?")
+	b = strings.TrimRight(b, ".,:;!?")
+	return a == b || (a == "deploy" && b == "deployment") || (b == "deploy" && a == "deployment")
 }
 
 func isDigits(tok string) bool {

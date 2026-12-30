@@ -12,7 +12,14 @@ import (
 	"github.com/aspotton/infinitum/internal/store"
 )
 
+type AuditOptions struct {
+	Since                         *time.Time
+	Limit, Review, ComparePrompts int
+	Tokenizer                     string
+}
+
 type TopicAudit struct {
+	Prompts   *promptComparison      `json:"prompt_comparison,omitempty"`
 	Active    int                    `json:"active_memories"`
 	Unnamed   int                    `json:"unnamed_memories"`
 	Topics    int                    `json:"topics"`
@@ -85,6 +92,7 @@ type pairTotals struct {
 	Candidates    int     `json:"candidates"`
 	Singletons    int     `json:"singleton_topics_flagged"`
 	Conflicts     int     `json:"conflict_flags"`
+	Blocked       int     `json:"topic_vetoes_at_floor"`
 	AtFloor       int     `json:"at_slug_floor"`
 	OutsideList   int     `json:"older_name_outside_frequency_list"`
 }
@@ -98,6 +106,7 @@ type example struct {
 	Lexical     bool   `json:"lexical"`
 	Semantic    bool   `json:"semantic"`
 	Conflict    bool   `json:"conflict_flag"`
+	Veto        bool   `json:"topic_veto"`
 	AtFloor     bool   `json:"at_slug_floor"`
 	OutsideList bool   `json:"older_name_outside_frequency_list"`
 }
@@ -192,7 +201,14 @@ func (r *TopicAudit) inventory(ctx context.Context, db *store.Snapshot) error {
 
 // AuditTopics is an offline screen for pairs worth human review. Historical
 // prompts and proposed names cannot be reconstructed from the final rows.
-func AuditTopics(ctx context.Context, db *store.Snapshot, m config.Memory, since *time.Time, limit, review int) (*TopicAudit, error) {
+func AuditTopics(ctx context.Context, db *store.Snapshot, cfg config.Config, options AuditOptions) (*TopicAudit, error) {
+	m, since, limit, review := cfg.Memory, options.Since, options.Limit, options.Review
+	if options.ComparePrompts < 0 || options.ComparePrompts > 250 {
+		return nil, errors.New("--compare-prompts must be between 0 and 250")
+	}
+	if options.ComparePrompts > 0 && !cfg.Memory.Enabled {
+		return nil, errors.New("--compare-prompts needs memory.enabled")
+	}
 	if review < 0 || review > 50 || limit < 1 || limit > store.TopicSampleLimit {
 		return nil, errors.New("topic-audit requires --limit 1..2500 and --review 0..50")
 	}
@@ -255,23 +271,33 @@ func AuditTopics(ctx context.Context, db *store.Snapshot, m config.Memory, since
 			p.Semantic++
 		}
 		conflict := assertions[i].conflicts(assertions[j])
-		atFloor := recall.TopicSlugSimilarity(a.Topic, b.Topic) >= m.CanonicalFloor
+		comparison := recall.CompareTopicSlugs(a.Topic, b.Topic)
+		atFloor := comparison.Score >= m.CanonicalFloor
 		if conflict {
 			p.Conflicts++
 		}
 		if atFloor {
 			p.AtFloor++
+			if comparison.Veto {
+				p.Blocked++
+			}
 		}
 		if !b.InFrequencyList {
 			p.OutsideList++
 		}
 		if len(r.Review) < review {
-			r.Review = append(r.Review, example{b.Topic, a.Topic, b.Content, a.Content, lex, sem, conflict, atFloor, !b.InFrequencyList})
+			r.Review = append(r.Review, example{b.Topic, a.Topic, b.Content, a.Content, lex, sem, conflict, comparison.Veto, atFloor, !b.InFrequencyList})
 		}
 	})
 	if err != nil {
 		return nil, err
 	}
 	p.Singletons = len(flagged)
+	if options.ComparePrompts > 0 {
+		r.Prompts, err = comparePrompts(ctx, db, cfg, sample, options)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return r, nil
 }

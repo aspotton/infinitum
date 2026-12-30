@@ -23,13 +23,15 @@ tar -xzf "build/dist/$name.tar.gz" -C "$tmp"
 cd "$tmp/$name"
 test "$(./infinitum version)" = "$version"
 test -s GO_STARTUP.md
-env -i PATH="$PATH" ./infinitum serve --config config.go.example.yaml --profile full --mcp --check > "$tmp/settings.json"
+env -i PATH="$PATH" ./infinitum serve --config config.go.example.yaml --profile full --mcp --topic-selection relevance --check > "$tmp/settings.json"
+grep -q '"topic_selection":"relevance"' "$tmp/settings.json"
 grep -q '"evolution_enabled":true' "$tmp/settings.json"
 grep -q '"infinitum_memory_search"' "$tmp/settings.json"
 test ! -e ./infinitum-go.db
 ./infinitum init --out "$tmp/trial.db"
-./infinitum topic-audit --snapshot "$tmp/trial.db" --config config.go.example.yaml > "$tmp/audit.json"
+./infinitum topic-audit --compare-prompts 10 --snapshot "$tmp/trial.db" --config config.go.example.yaml > "$tmp/audit.json"
 grep -q '"active_memories": 0' "$tmp/audit.json"
+grep -q '"probes": 0' "$tmp/audit.json"
 grep -q '"candidates": 0' "$tmp/audit.json"
 for pass in first restart; do
     env -i PATH="$PATH" ./infinitum serve --record-db "$tmp/trial.db" --admin-writes --listen 127.0.0.1:0 \

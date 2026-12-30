@@ -9,7 +9,7 @@ Use this table to pick and track the next optimization. Each ID links to a [work
 | ID and work brief | State | First deliverable | PR or findings |
 | --- | --- | --- | --- |
 | [OPT-1 Repeated private searches](OPTIMIZATIONS.md#opt-1-repeated-private-searches) | Ready | Separate duplicate searches from useful follow-ups and count upstream rounds. | — |
-| [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Waiting | T2 audit and replay implemented. Review private samples and test the project prefix collision before widening reuse. | [13 scripted cases](OPTIMIZATIONS.md#topic-reuse-baseline) · `feat/opt-2-topic-audit` |
+| [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Waiting | Guard implemented. Evaluate opt-in relevance on a private backup before considering a default change. | [Prefix and selection results](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) · `fix/opt-2-topic-reuse` |
 | [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | Done | Guard automatic learning and consolidation. All 40 synthetic conflict cases retained both facts. | [SQLite results and checks](OPTIMIZATIONS.md#sqlite-results-and-regression-checks) |
 | [OPT-4 Retrieval candidates](OPTIMIZATIONS.md#opt-4-retrieval-candidates) | Ready | Explain each fallback and compare ordered hits with an exhaustive search. | — |
 | [OPT-5 Large stores](OPTIMIZATIONS.md#opt-5-large-stores) | Ready | Isolate the text cache budget from the full-scan row limit. | — |
@@ -121,17 +121,19 @@ go test ./internal/store -run '^$' -bench '^BenchmarkConsolidationSweep$' -bench
 
 The benchmark uses 50,000 active rows, 25,000 topics and 3,000 outstanding jobs. It should project 22,000 available topics at two and zero at eight. Compare timing on the same host when changing the query. Keep classification off the request path.
 
-### T2. Measure missed reuse — local evaluation pending
+### T2. Measure missed reuse — field inventory complete
 
-The [offline Go audit](GO_STARTUP.md#audit-topic-reuse-offline) and [scripted comparison](OPTIMIZATIONS.md#topic-reuse-baseline) address two different questions. The audit measures the current distribution and flags similar pairs. Only the replay can observe both what the learner saw and what it wrote. The 13 labeled cases reproduced three splits, one wrong project assignment and one ambiguous undated proposal. The base and audit builds agreed with the frozen learner. No private pairs have been reviewed here.
+The [Go audit](GO_STARTUP.md#audit-topic-reuse-offline) covered 2,032 active memories, 1,565 named topics and 1,351 singletons. All 443,248 same-type cross-topic comparisons had usable vectors. The report flagged 163 pairs, including 3 exact text matches, 10 lexical matches and 163 semantic matches. Categories overlap. Of these pairs, 90 tripped conflict checks and none reached the 0.85 raw name floor. Only 121 distinct singleton names participated. No private pair labels are available.
 
-1. Run `topic-audit` on a standalone private backup. Use `--since` if the actual cutover time is known. Keep the database and any `--review` output local. Record aggregate counts, thresholds, sample exclusions and vector coverage.
-2. Label a local sample by subject and fact separately. Count genuine missed reuse, distinct subjects, related but different facts, conflicts and uncertain pairs. Record the number reviewed and how the sample was chosen. Spot-check known paraphrases that the screen missed. A large singleton share alone does not justify a change.
-3. Reproduce the project prefix collision in both directions before trying T3. Keep `deploy` and `deployment` as a positive control. Preserve the numeric veto and keep both dated names active when an undated bridge appears. Document the decision even if the frequency list stays unchanged.
+The older name fell outside the current top 40 in 116 pairs. This snapshot cannot establish which names a historical prompt showed. The [original scripted comparison](OPTIMIZATIONS.md#topic-reuse-baseline) demonstrated that both missing suggestions and model choices despite a visible name can lead to splits.
 
-### T3. Improve name reuse only where T2 demonstrates misses — proposed
+### T3. Improve name reuse — guard implemented and ranking opt-in
 
-Try a bounded, relevance-ranked set of existing names within the current prompt budget before changing `memory.topic_canonical_floor` (default 0.85). Compare against today's frequency ordering. For spelling variants, evaluate deterministic aliases with a preview of collisions. Preserve the representative order (active count descending, earliest creation, then lexical order), numeric veto, exact memory type on reinforcement and explicit correction behavior. A shared name does not authorize a fact merge.
+The [expanded replay](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) reproduces the project collision in both orders. The automatic guard keeps the projects separate and still accepts the deployment variant. Both dated facts survive an undated proposal, whose intended target remains uncertain. No threshold, consolidation rule or stored topic changed.
+
+1. Run [the comparison](GO_STARTUP.md#compare-topic-suggestions) with `--compare-prompts 250` on the same private snapshot. Record probes, vector coverage, capped scans, names gained, names lost and both token totals. The snapshot above has at most 214 repeated topics. Singletons cannot be evaluated this way.
+2. If gains justify a trial, replay labeled interactions on two disposable copies with the same model and settings. Change only `--topic-selection`. Review missed reuse, unrelated subjects filed together, conflict retention, retrieval precision and recall and prompt tokens. Keep text, names, evidence and IDs local. Include negative and ambiguous cases.
+3. Keep frequency as the default until an actual learner improves without new false joins. Retain both methods if the results depend on workload. Only investigate OPT-6 if review establishes duplicate facts across persistent, distinct names.
 
 Keep bulk renames separate from ingestion. For any repair, preview the mapping, compare with Python `Database.rename_topics`, and test FTS, dirty summaries, checkpoints, queued work and cache invalidation. Preserve IDs, raw events, source links and observation fingerprints. A second run should produce no changes. Reject any regression on protected distinct pairs or contradiction retention.
 

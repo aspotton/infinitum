@@ -91,6 +91,7 @@ For each `runtime` key below, prefix the uppercase key with `INFINITUM_` for the
 | `--job-workers` | `job_workers` | 1–16 workers on a recorder. Zero disables workers and is incompatible with enabled learning. |
 | `--learn-new` | `learn_new` | Create memories without changing existing ones |
 | `--learn-evolve` | `learn_evolve` | Create, reinforce, refine and supersede |
+| `--topic-selection` | `topic_selection` | `frequency` (default) or `relevance` for [extraction suggestions](#compare-topic-suggestions) |
 | `--topic-summaries` | `topic_summaries` | Refresh changed topics during evolution |
 | `--maintenance` | `maintenance` | Track access, retire episodes, compress history and backfill vectors during evolution |
 | `--consolidate` | `consolidate` | Run configured topic consolidation during evolution |
@@ -171,9 +172,11 @@ Run the audit on the backup. The binary prints aggregate JSON to standard output
 | Flag | Effect |
 | --- | --- |
 | `--snapshot FILE` | Required. Refuses WAL, shared memory or rollback journal sidecars. Never delete those files to bypass a check. |
-| `--config FILE` | Read the prompt size, topic floor and two reinforcement thresholds from explicit YAML. Omit for built-in defaults, regardless of `INFINITUM_CONFIG`. The database always comes from `--snapshot`. |
+| `--config FILE` | Read topic, retrieval and embedding settings from explicit YAML. Omit for built-in defaults, regardless of `INFINITUM_CONFIG`. The database always comes from `--snapshot`. |
 | `--since RFC3339` | Optional. Split named active rows by creation time before and at or after your actual cutover. Unparseable dates are counted separately. This cannot identify the writer or date of a reinforcement. |
 | `--limit N` | Screen the newest 1–2,500 named rows, default 2,500. The inventory always covers every active row. |
+| `--compare-prompts N` | Compare topic name visibility for up to 250 different repeated topics. Default 0 skips this extra work. |
+| `--tokenizer` | Use `fallback` (default) or `cl100k_base` to estimate extraction prompt tokens for this comparison. |
 | `--review N` | Include up to 50 pairs in comparison order. **Private** names and memory text appear in the JSON when N is positive. Keep this output local and out of tickets and logs. Default 0. |
 
 Read the inventory first. `topics` counts exact nonempty names on active memories. Divide `singleton_topics` by `topics` when nonzero. `by_type` counts within each name and type, so a mixed topic can appear more than once. `topics_with_summary` counts populated summaries regardless of freshness. `changed_since_checkpoint` counts topics by how many active rows were created or updated after their last consolidation checkpoint. It ignores scheduling gates. `legacy_backfill_marker` reports the presence of a nonempty historical completion marker.
@@ -182,6 +185,43 @@ Then inspect `cross_topic`.
 
 - Check `outside_sample` and `skipped_text`. The screen skips blank text and content over 4,096 bytes. It compares each same-type pair from different topics once. It uses stored nonzero finite vectors only if model names and dimensions match, up to 4,096 dimensions. Missing vectors leave text comparisons available.
 - `candidates` is the union of byte-identical content, lexical matches and semantic matches. These counts overlap. The default floors are 0.86 for lexical and 0.90 for semantic similarity. `singleton_topics_flagged` counts distinct singleton names involved. `conflict_flags` counts candidate pairs that trip conflict checks. A flag calls for review. A clear check cannot establish agreement.
-- `at_slug_floor` counts candidates whose names meet the topic similarity floor. `older_name_outside_frequency_list` compares the older name against the current most frequent names, before excluding nearby hits. Neither field can recover what an earlier prompt contained or why a model chose a name.
+- `at_slug_floor` counts candidates whose raw name scores meet the floor. `topic_vetoes_at_floor` counts the subset blocked by the number or prefix guard. `older_name_outside_frequency_list` compares the older name against the current most frequent names, before excluding nearby hits. Neither field can recover what an earlier prompt contained or why a model chose a name.
 
 Review examples locally before deciding whether missed reuse matters. A singleton may be exactly right. This screen can miss paraphrases, and it cannot detect two projects already assigned the same name.
+
+## Compare topic suggestions
+
+The default `frequency` mode suggests common names after excluding topics already visible in nearby memories. The optional `relevance` mode gives priority to multi-word topic names mentioned in the user message and to relevant hits beyond the first 12. It fills remaining places by frequency. Only the first 12 memories can expose text or IDs as nearby evidence. The alternative adds no provider calls. Both modes enforce the same rules when applying a proposal.
+
+Use your private backup from the [audit](#audit-topic-reuse-offline). Use the same tokenizer as your service.
+
+```sh
+./infinitum topic-audit --snapshot "$audit_dir/topics.db" \
+  --config "$HOME/infinitum.yaml" --compare-prompts 250
+```
+
+Read `prompt_comparison`. For each sampled topic with multiple active memories, Infinitum takes the newest usable memory as a test query, excludes that row from the prompt and decreases its topic count by one. Each query uses the same search for both methods. With embeddings enabled in the supplied YAML, the comparison uses stored vectors from the configured model. No embedding or chat endpoint is contacted. Larger stores can take longer because each probe runs a search.
+
+The following five counts add up to `probes`.
+
+| Field | Where the existing name was visible |
+| --- | --- |
+| `already_nearby` | In the shared nearby memories |
+| `both_lists` | In both additional lists |
+| `relevance_only` | Gained with relevance |
+| `frequency_only` | Lost with relevance |
+| `neither` | Absent from both prompts |
+
+Compare gains against losses. Check `vector_queries` and `scan_cap_reached` for limited coverage. `changed_prompts` includes reordering alone. The two token totals estimate extraction prompt text, excluding the chat envelope. Relevance must stay within the frequency budget for every probe.
+
+This exercise measures name visibility. It cannot infer the original user message, project context or model choice. Singletons have no remaining example to test. A gain on repeated topics alone cannot establish that a new fact will be grouped correctly.
+
+For an isolated trial, make a **new dedicated recording copy** from the backup. Review the startup plan first. A real learning trial can send private content to configured providers and write to the trial database.
+
+```sh
+./infinitum snapshot --source "$audit_dir/topics.db" --out "$audit_dir/selection.db"
+./infinitum serve --config "$HOME/infinitum.yaml" --profile full \
+  --record-db "$audit_dir/selection.db" --topic-selection relevance --check
+```
+
+After checking the plan, omit `--check` to start. To persist the choice set `runtime.topic_selection: relevance` in the YAML or `INFINITUM_TOPIC_SELECTION=relevance`. Confirm `topic_selection` in `/status`. To restore the original ordering restart with `--topic-selection frequency`. Switching ordering leaves existing rows intact. A rollback of trial writes needs the original backup.

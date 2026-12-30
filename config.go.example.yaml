@@ -8,6 +8,7 @@ runtime:
   listen: 127.0.0.1:8789
   profile: manual                # full enables evolution, maintenance and configured topic jobs
   tokenizer: fallback
+  topic_selection: frequency    # try relevance after comparing a private backup with topic-audit
   timings: true
   admin_writes: false
 

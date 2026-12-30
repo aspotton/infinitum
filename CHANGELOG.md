@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep ambiguous project prefixes separate during automatic learning, including named reinforcement and implicit edits. Preserve explicit corrections and the established deploy/deployment variant.
+- Compare topic suggestion visibility with `topic-audit --compare-prompts` on a private backup. Try `serve --topic-selection relevance` to prioritize related names within the existing prompt budget. Frequency remains the default.
 - Inspect topic reuse on a standalone backup with `infinitum topic-audit`. The default report contains only aggregate counts and settings. Optional local review includes private text. Learning and stored topics stay unchanged.
 - Keep conflicting facts separate when automatic learning detects reversed endpoints, changed numbers or negation. An explicit correction can still replace a shown memory with its history intact. Consolidation records a conflict if the proposed merge fails the same checks.
 

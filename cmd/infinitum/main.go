@@ -35,6 +35,7 @@ const usage = `Infinitum • Go memory runtime
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
   infinitum topic-audit --snapshot FILE [--config YAML] [--since RFC3339] [--limit N] [--review N]
+                        [--compare-prompts N] [--tokenizer fallback|cl100k_base]
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
 Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event).
 Use init for a fresh database, snapshot for a backup or migrate for an upgraded copy.
@@ -153,6 +154,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		file := fs.String("config", "", "optional YAML for topic and similarity settings, otherwise built-in defaults")
 		since := fs.String("since", "", "split named memories by creation time (RFC3339)")
 		limit := fs.Int("limit", store.TopicSampleLimit, "newest named memories to screen for pairs (1..2500)")
+		compare := fs.Int("compare-prompts", 0, "compare topic visibility on up to 250 held-out memories, no model calls")
+		tokenizer := fs.String("tokenizer", "fallback", "prompt comparison token estimates: fallback or cl100k_base")
 		review := fs.Int("review", 0, "include up to 50 pairs with PRIVATE names and text in local JSON")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -177,7 +180,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return err
 		}
 		defer db.Close()
-		report, err := learn.AuditTopics(ctx, db, cfg.Memory, cutoff, *limit, *review)
+		report, err := learn.AuditTopics(ctx, db, cfg, learn.AuditOptions{
+			Since: cutoff, Limit: *limit, Review: *review, ComparePrompts: *compare, Tokenizer: *tokenizer,
+		})
 		if err != nil {
 			return err
 		}

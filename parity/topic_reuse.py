@@ -69,6 +69,9 @@ CASES = [
     Case("project-prefix", "distinct", "juniper-deploy", "Juniper deploys via Podman.",
          "JuniperX ships on Kubernetes.", "juniperx-deploy", "JuniperX ships on Kubernetes.",
          "juniper-deploy"),
+    Case("project-reverse", "distinct", "juniperx-deploy", "JuniperX ships on Kubernetes.",
+         "Juniper deploys via Podman.", "juniper-deploy", "Juniper deploys via Podman.",
+         "juniperx-deploy"),
     Case("versions", "distinct", "cedar-v1", "Cedar v1 uses HTTP.",
          "Cedar v2 uses gRPC.", "cedar-v2", "Cedar v2 uses gRPC.", "cedar-v2"),
     Case("dates", "distinct", DATED, "January 1 rehearsal is local.",
@@ -131,7 +134,10 @@ def reference(path, control):
             db_diff.drain(path)
 
 
-def trial(binary, server, tmp, src, case, lane):
+PREFIX_CASES = ("project-prefix", "project-reverse")
+
+
+def trial(binary, server, tmp, src, case, lane, *, guarded=False):
     path = tmp / f"{lane}.db"
     L.copy(src, path)
     control = Capture(case)
@@ -139,9 +145,15 @@ def trial(binary, server, tmp, src, case, lane):
         reference(path, control)
     else:
         settings = {"upstream_idle_grace_seconds": 0, "poll_interval_seconds": 0.02}
+        flags = (*L.FLAGS, "--learn-evolve", "--job-workers", "1")
+        if lane == "ranked":
+            flags += ("--topic-selection", "relevance")
         with L.service([server], tmp, record_db=path, handler=L.scripted_handler(control),
-                       serve_args=(*L.FLAGS, "--learn-evolve", "--job-workers", "1"),
+                       serve_args=flags,
                        learning=settings) as (port, _):
+            if guarded:
+                mode = "relevance" if lane == "ranked" else "frequency"
+                require(L.status(port)["topic_selection"] == mode, "wrong selection policy")
             reply = L.chat(port, case.query, session="later", memory="off")
             require(reply.status_code == 200, "Go chat failed")
             evolution.settled(port, 1)
@@ -149,7 +161,9 @@ def trial(binary, server, tmp, src, case, lane):
     prompt = control.prompt
     nearby = set(re.findall(r"^\S+ \| fact \| (\S+) \| ", prompt, re.M))
     listed = re.findall(r"^- (\S+)$", prompt, re.M)
-    require(len(listed) == 40 and not nearby.intersection(listed), "additional prompt names")
+    require(0 < len(listed) <= 40 and len(set(listed)) == len(listed)
+            and not nearby.intersection(listed), "additional prompt names")
+    require(lane == "ranked" or len(listed) == 40, "frequency list shrank")
     channel = "nearby" if case.prior in nearby else "listed" if case.prior in listed else "omitted"
     # Measure actual observation attribution, including reinforcement where
     # no new memory exists. A shared name does not imply a merged fact.
@@ -162,8 +176,10 @@ def trial(binary, server, tmp, src, case, lane):
     require(len(result) == 1 and retained == 81 + (case.label == "bridge"),
             f"{lane} lost facts {result}")
     resolved, text, observations = result[0]
-    require(resolved == case.expected and text == case.content, f"{case.label} {lane} {result}")
-    require(not case.channel or case.channel == channel, f"{case.label} {lane} {channel}")
+    expected = case.proposed if guarded and case.label in PREFIX_CASES else case.expected
+    require(resolved == expected and text == case.content, f"{case.label} {lane} {result}")
+    require(lane == "ranked" or not case.channel or case.channel == channel,
+            f"{case.label} {lane} {channel}")
     same = case.kind == "reuse" and resolved == case.prior
     require(observations == (2 if same else 1), f"{case.label} {lane} event attribution")
     # Both runtimes use the same synthetic message contents. Count prompt
@@ -174,11 +190,42 @@ def trial(binary, server, tmp, src, case, lane):
     return channel, resolved, nearby, listed, (len(prompt) + 2) // 3, audit
 
 
+def compare_selection(binary, server, tmp, src, case, baseline):
+    ranked = trial(binary, server, tmp, src, case, "ranked", guarded=True)
+    require(ranked[1:3] == baseline[1:3] and ranked[5] == baseline[5],
+            f"{case.label} changed attribution or nearby hits with fixed proposals")
+    require(ranked[4] <= baseline[4], "larger extraction prompt")
+    return ranked
+
+
+def mentions(binary, server):
+    # Isolate suggestion visibility from the behavior of a particular model.
+    # Both learners receive the same fixed answer, regardless of the list.
+    for label, user, expected in (
+        ("explicit", "Confirm Atlas sync.", "listed"),
+        ("partial", "Confirm AtlasX sync.", "omitted"),
+    ):
+        fact = "The downstream mirror refreshes overnight."
+        case = Case(label, "reuse", "atlas-sync", fact, user, "atlas-sync", fact,
+                    "atlas-sync", "omitted")
+        with TemporaryDirectory(prefix="infinitum-mentions-") as name:
+            tmp = Path(name)
+            src = tmp / "seed.db"
+            asyncio.run(seed(src, case))
+            base = trial(binary, server, tmp, src, case, "go", guarded=True)
+            ranked = compare_selection(binary, server, tmp, src, case, base)
+            require(ranked[0] == expected, f"{label} unexpected visibility {ranked[0]}")
+            print(f"PASS {label} frequency={base[0]} relevance={ranked[0]} "
+                  f"tokens~{base[4]}/{ranked[4]}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/infinitum"))
     parser.add_argument("--serve-binary", type=Path,
                         help="run the learner from another build and audit with --binary")
+    parser.add_argument("--expect-legacy-prefix", action="store_true",
+                        help="expect the two known collisions when testing a pre-fix binary")
     args = parser.parse_args()
     binary = args.binary.resolve()
     server = (args.serve_binary or binary).resolve()
@@ -186,14 +233,29 @@ def main():
     shown = found = retrieved = reused = targets = flagged = distinct = 0
     joins = []
     costs = []
+    ranked_costs = []
+    ranked_shown = 0
     for case in CASES:
         with TemporaryDirectory(prefix="infinitum-topics-") as name:
             tmp = Path(name)
             src = tmp / "seed.db"
             asyncio.run(seed(src, case))
             ref = trial(binary, server, tmp, src, case, "python")
-            go = trial(binary, server, tmp, src, case, "go")
-            require(ref == go, f"{case.label} prompt or application differs {ref} {go}")
+            go = trial(binary, server, tmp, src, case, "go",
+                       guarded=not args.expect_legacy_prefix)
+            if case.label in PREFIX_CASES and not args.expect_legacy_prefix:
+                # Application intentionally diverges. Require the same prompt,
+                # retained facts and attribution, with exactly one extra name.
+                require(ref[0] == go[0] and ref[2:5] == go[2:5], "changed extraction prompt")
+                require(go[-1]["topics"] == ref[-1]["topics"] + 1
+                        and go[-1]["active_memories"] == ref[-1]["active_memories"],
+                        "expected two distinct topics and unchanged fact count")
+            else:
+                require(ref == go, f"{case.label} prompt or application differs {ref} {go}")
+            if not args.expect_legacy_prefix:
+                ranked = compare_selection(binary, server, tmp, src, case, go)
+                ranked_costs.append(ranked[4])
+                ranked_shown += case.kind == "reuse" and ranked[0] != "omitted"
             channel, resolved, nearby, _, tokens, audit = go
             costs.append(tokens)
             if case.kind == "reuse":
@@ -213,12 +275,14 @@ def main():
             require(audit["cross_topic"]["candidates"] == int(split), "changed screen baseline")
             print(f"PASS {case.label} prior={channel} proposal={case.proposed} "
                   f"applied={resolved} prompt_tokens~{tokens}")
-    # This is a baseline measurement. Keep the false join visible until a
-    # separately evaluated policy can protect both project and suffix cases.
-    require(joins == ["project-prefix"], f"changed project collision baseline {joins}")
+    expected = list(PREFIX_CASES) if args.expect_legacy_prefix else []
+    require(joins == expected, f"unexpected project collisions {joins}")
     print(f"reuse={reused}/{targets} shown={shown}/{targets} nearby_precision={found}/{retrieved} "
           f"nearby_recall={found}/{targets} false_joins={len(joins)}/{distinct} "
           f"splits_flagged={flagged}/{targets-reused} prompt_tokens~{sum(costs)}")
+    if not args.expect_legacy_prefix:
+        print(f"ranked_shown={ranked_shown}/{targets} prompt_tokens~{sum(ranked_costs)}")
+        mentions(binary, server)
 
 
 if __name__ == "__main__":
