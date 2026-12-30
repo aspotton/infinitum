@@ -145,9 +145,15 @@ def trial(binary, server, tmp, src, case, lane, *, guarded=False):
         reference(path, control)
     else:
         settings = {"upstream_idle_grace_seconds": 0, "poll_interval_seconds": 0.02}
+        flags = (*L.FLAGS, "--learn-evolve", "--job-workers", "1")
+        if lane == "ranked":
+            flags += ("--topic-selection", "relevance")
         with L.service([server], tmp, record_db=path, handler=L.scripted_handler(control),
-                       serve_args=(*L.FLAGS, "--learn-evolve", "--job-workers", "1"),
+                       serve_args=flags,
                        learning=settings) as (port, _):
+            if guarded:
+                mode = "relevance" if lane == "ranked" else "frequency"
+                require(L.status(port)["topic_selection"] == mode, "wrong selection policy")
             reply = L.chat(port, case.query, session="later", memory="off")
             require(reply.status_code == 200, "Go chat failed")
             evolution.settled(port, 1)
@@ -155,7 +161,9 @@ def trial(binary, server, tmp, src, case, lane, *, guarded=False):
     prompt = control.prompt
     nearby = set(re.findall(r"^\S+ \| fact \| (\S+) \| ", prompt, re.M))
     listed = re.findall(r"^- (\S+)$", prompt, re.M)
-    require(len(listed) == 40 and not nearby.intersection(listed), "additional prompt names")
+    require(0 < len(listed) <= 40 and len(set(listed)) == len(listed)
+            and not nearby.intersection(listed), "additional prompt names")
+    require(lane == "ranked" or len(listed) == 40, "frequency list shrank")
     channel = "nearby" if case.prior in nearby else "listed" if case.prior in listed else "omitted"
     # Measure actual observation attribution, including reinforcement where
     # no new memory exists. A shared name does not imply a merged fact.
@@ -170,7 +178,8 @@ def trial(binary, server, tmp, src, case, lane, *, guarded=False):
     resolved, text, observations = result[0]
     expected = case.proposed if guarded and case.label in PREFIX_CASES else case.expected
     require(resolved == expected and text == case.content, f"{case.label} {lane} {result}")
-    require(not case.channel or case.channel == channel, f"{case.label} {lane} {channel}")
+    require(lane == "ranked" or not case.channel or case.channel == channel,
+            f"{case.label} {lane} {channel}")
     same = case.kind == "reuse" and resolved == case.prior
     require(observations == (2 if same else 1), f"{case.label} {lane} event attribution")
     # Both runtimes use the same synthetic message contents. Count prompt
@@ -179,6 +188,35 @@ def trial(binary, server, tmp, src, case, lane, *, guarded=False):
         [binary, "topic-audit", "--snapshot", path, "--since", L.CLOCK.isoformat()], timeout=30))
     require(audit["created"]["at_or_after"] == int(not same), "creation versus reinforcement")
     return channel, resolved, nearby, listed, (len(prompt) + 2) // 3, audit
+
+
+def compare_selection(binary, server, tmp, src, case, baseline):
+    ranked = trial(binary, server, tmp, src, case, "ranked", guarded=True)
+    require(ranked[1:3] == baseline[1:3] and ranked[5] == baseline[5],
+            f"{case.label} changed attribution or nearby hits with fixed proposals")
+    require(ranked[4] <= baseline[4], "larger extraction prompt")
+    return ranked
+
+
+def mentions(binary, server):
+    # Isolate suggestion visibility from the behavior of a particular model.
+    # Both learners receive the same fixed answer, regardless of the list.
+    for label, user, expected in (
+        ("explicit", "Confirm Atlas sync.", "listed"),
+        ("partial", "Confirm AtlasX sync.", "omitted"),
+    ):
+        fact = "The downstream mirror refreshes overnight."
+        case = Case(label, "reuse", "atlas-sync", fact, user, "atlas-sync", fact,
+                    "atlas-sync", "omitted")
+        with TemporaryDirectory(prefix="infinitum-mentions-") as name:
+            tmp = Path(name)
+            src = tmp / "seed.db"
+            asyncio.run(seed(src, case))
+            base = trial(binary, server, tmp, src, case, "go", guarded=True)
+            ranked = compare_selection(binary, server, tmp, src, case, base)
+            require(ranked[0] == expected, f"{label} unexpected visibility {ranked[0]}")
+            print(f"PASS {label} frequency={base[0]} relevance={ranked[0]} "
+                  f"tokens~{base[4]}/{ranked[4]}")
 
 
 def main():
@@ -195,6 +233,8 @@ def main():
     shown = found = retrieved = reused = targets = flagged = distinct = 0
     joins = []
     costs = []
+    ranked_costs = []
+    ranked_shown = 0
     for case in CASES:
         with TemporaryDirectory(prefix="infinitum-topics-") as name:
             tmp = Path(name)
@@ -212,6 +252,10 @@ def main():
                         "expected two distinct topics and unchanged fact count")
             else:
                 require(ref == go, f"{case.label} prompt or application differs {ref} {go}")
+            if not args.expect_legacy_prefix:
+                ranked = compare_selection(binary, server, tmp, src, case, go)
+                ranked_costs.append(ranked[4])
+                ranked_shown += case.kind == "reuse" and ranked[0] != "omitted"
             channel, resolved, nearby, _, tokens, audit = go
             costs.append(tokens)
             if case.kind == "reuse":
@@ -236,6 +280,9 @@ def main():
     print(f"reuse={reused}/{targets} shown={shown}/{targets} nearby_precision={found}/{retrieved} "
           f"nearby_recall={found}/{targets} false_joins={len(joins)}/{distinct} "
           f"splits_flagged={flagged}/{targets-reused} prompt_tokens~{sum(costs)}")
+    if not args.expect_legacy_prefix:
+        print(f"ranked_shown={ranked_shown}/{targets} prompt_tokens~{sum(ranked_costs)}")
+        mentions(binary, server)
 
 
 if __name__ == "__main__":
