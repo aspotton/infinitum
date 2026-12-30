@@ -12,7 +12,14 @@ import (
 	"github.com/aspotton/infinitum/internal/store"
 )
 
+type AuditOptions struct {
+	Since                         *time.Time
+	Limit, Review, ComparePrompts int
+	Tokenizer                     string
+}
+
 type TopicAudit struct {
+	Prompts   *promptComparison      `json:"prompt_comparison,omitempty"`
 	Active    int                    `json:"active_memories"`
 	Unnamed   int                    `json:"unnamed_memories"`
 	Topics    int                    `json:"topics"`
@@ -194,7 +201,14 @@ func (r *TopicAudit) inventory(ctx context.Context, db *store.Snapshot) error {
 
 // AuditTopics is an offline screen for pairs worth human review. Historical
 // prompts and proposed names cannot be reconstructed from the final rows.
-func AuditTopics(ctx context.Context, db *store.Snapshot, m config.Memory, since *time.Time, limit, review int) (*TopicAudit, error) {
+func AuditTopics(ctx context.Context, db *store.Snapshot, cfg config.Config, options AuditOptions) (*TopicAudit, error) {
+	m, since, limit, review := cfg.Memory, options.Since, options.Limit, options.Review
+	if options.ComparePrompts < 0 || options.ComparePrompts > 250 {
+		return nil, errors.New("--compare-prompts must be between 0 and 250")
+	}
+	if options.ComparePrompts > 0 && !cfg.Memory.Enabled {
+		return nil, errors.New("--compare-prompts needs memory.enabled")
+	}
 	if review < 0 || review > 50 || limit < 1 || limit > store.TopicSampleLimit {
 		return nil, errors.New("topic-audit requires --limit 1..2500 and --review 0..50")
 	}
@@ -279,5 +293,11 @@ func AuditTopics(ctx context.Context, db *store.Snapshot, m config.Memory, since
 		return nil, err
 	}
 	p.Singletons = len(flagged)
+	if options.ComparePrompts > 0 {
+		r.Prompts, err = comparePrompts(ctx, db, cfg, sample, options)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return r, nil
 }

@@ -43,9 +43,9 @@ func (s *Snapshot) WalkTopicInventory(ctx context.Context, visit func(topic, kin
 
 // TopicSample holds private comparison inputs. Never serialize the raw sample.
 type TopicSample struct {
-	Topic, Type, Content, Model string
-	Vector                      []float32
-	InFrequencyList, Singleton  bool
+	ID, Created, Topic, Type, Content, Model string
+	Vector                                   []float32
+	InFrequencyList, Singleton               bool
 }
 
 const TopicSampleLimit = 2500
@@ -64,7 +64,7 @@ func (s *Snapshot) RecentTopicSample(ctx context.Context, limit, promptTopics in
         SELECT topic,count(*) AS n FROM memories WHERE status='active' GROUP BY topic
     ), frequent AS (
         SELECT topic FROM counts ORDER BY n DESC,topic LIMIT ?
-    ) SELECT m.topic,m.memory_type,c.n=1,m.topic IN (SELECT topic FROM frequent),
+    ) SELECT r.id,r.created_at,m.topic,m.memory_type,c.n=1,m.topic IN (SELECT topic FROM frequent),
        CASE WHEN length(CAST(m.content AS BLOB))<=4096 THEN m.content ELSE '' END,
        coalesce(e.model,''),coalesce(e.dim,0),
        CASE WHEN e.dim BETWEEN 1 AND 4096 AND length(e.vector)=4*e.dim THEN e.vector END
@@ -81,7 +81,7 @@ func (s *Snapshot) RecentTopicSample(ctx context.Context, limit, promptTopics in
 		var row TopicSample
 		var dim int
 		var raw []byte
-		if err = rows.Scan(&row.Topic, &row.Type, &row.Singleton, &row.InFrequencyList, &row.Content, &row.Model, &dim, &raw); err != nil {
+		if err = rows.Scan(&row.ID, &row.Created, &row.Topic, &row.Type, &row.Singleton, &row.InFrequencyList, &row.Content, &row.Model, &dim, &raw); err != nil {
 			return nil, err
 		}
 		if len(raw) > 0 && row.Model != "" {
