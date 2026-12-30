@@ -173,7 +173,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestTopicSelectionSettings(t *testing.T) {
-	file := serverFile(t, "runtime: {record_db: trial.db, profile: full, topic_selection: relevance}\n")
+	file := serverFile(t, "runtime: {record_db: trial.db, profile: full, topic_selection: frequency}\n")
 	check := func(want string, args ...string) {
 		t.Helper()
 		var out bytes.Buffer
@@ -185,11 +185,15 @@ func TestTopicSelectionSettings(t *testing.T) {
 			t.Fatalf("want %s: %v, %s", want, err, &out)
 		}
 	}
-	check("frequency", "--record-db", "trial.db", "--profile", "full")
-	check("relevance", "--config", file)
-	t.Setenv("INFINITUM_TOPIC_SELECTION", "frequency")
+	check("relevance", "--record-db", "trial.db", "--profile", "full")
+	check("relevance", "--record-db", "trial.db", "--job-workers", "1", "--learn-new")
 	check("frequency", "--config", file)
 	check("relevance", "--config", file, "--topic-selection", "relevance")
+	t.Setenv("INFINITUM_TOPIC_SELECTION", "relevance")
+	check("relevance", "--config", file)
+	check("frequency", "--config", file, "--topic-selection", "frequency")
+	t.Setenv("INFINITUM_TOPIC_SELECTION", "frequency")
+	check("frequency", "--record-db", "trial.db")
 	if _, err := parseServe([]string{"--config", file, "--topic-selection", "unknown"}, io.Discard); err == nil {
 		t.Fatal("unknown topic selection accepted")
 	}

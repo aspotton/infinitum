@@ -9,14 +9,14 @@ Use this table to pick and track the next optimization. Each ID links to a [work
 | ID and work brief | State | First deliverable | PR or findings |
 | --- | --- | --- | --- |
 | [OPT-1 Repeated private searches](OPTIMIZATIONS.md#opt-1-repeated-private-searches) | Ready | Separate duplicate searches from useful follow-ups and count upstream rounds. | — |
-| [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Waiting | Guard implemented. Evaluate opt-in relevance on a private backup before considering a default change. | [Prefix and selection results](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) · `fix/opt-2-topic-reuse` |
+| [OPT-2 Topic reuse](OPTIMIZATIONS.md#opt-2-topic-reuse) | Done | Guard ambiguous names and prioritize relevant suggestions by default. Keep `frequency` as an override. | [Audit, model trial and Cedar replay](OPTIMIZATIONS.md#relevance-default-and-cedar-replay) · `fix/opt-2-relevance-default` |
 | [OPT-3 Conflicting facts](OPTIMIZATIONS.md#opt-3-conflicting-facts) | Done | Guard automatic learning and consolidation. All 40 synthetic conflict cases retained both facts. | [SQLite results and checks](OPTIMIZATIONS.md#sqlite-results-and-regression-checks) |
 | [OPT-4 Retrieval candidates](OPTIMIZATIONS.md#opt-4-retrieval-candidates) | Ready | Explain each fallback and compare ordered hits with an exhaustive search. | — |
 | [OPT-5 Large stores](OPTIMIZATIONS.md#opt-5-large-stores) | Ready | Isolate the text cache budget from the full-scan row limit. | — |
 | [OPT-6 Cross-topic duplicates](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) | Waiting | OPT-3 supplies the conflict tests. Evaluate pairs offline only if OPT-2 finds missed duplicates. | — |
 | [OPT-7 Retrieval outcomes](OPTIMIZATIONS.md#opt-7-retrieval-outcomes) | Ready | Measure correction and drill-down signals offline before considering ranking changes. | — |
 
-Start with **OPT-1** for chat latency or **OPT-2** for memory quality. OPT-2 can establish whether OPT-6 is worth pursuing. Use the same search fixtures for OPT-4 and OPT-5.
+Start with **OPT-1** for chat latency or **OPT-7** for retrieval outcomes. For historical topic quality, review the flagged pairs from OPT-2 locally before starting OPT-6. Use the same search fixtures for OPT-4 and OPT-5.
 
 1. Pick one ID. Change its state to **In progress** and put the branch or PR in the last column. Keep status here so the briefs and older design notes cannot drift out of sync.
 2. Record the command, baseline, result, controls and decision in the PR or a linked repository note. Remove private data. Link the evidence in the row.
@@ -81,7 +81,7 @@ To repeat on a new release, [rehearse an upgrade](GO_CUTOVER.md#rehearse-on-a-st
 
 ## Topic fragmentation and consolidation
 
-[OPT-2](OPTIMIZATIONS.md#opt-2-topic-reuse) tracks T2 and any justified T3 experiment. [OPT-6](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) covers the read-only part of T4.
+[OPT-2](OPTIMIZATIONS.md#opt-2-topic-reuse) covers the T2 audit and T3 change to learning. [OPT-6](OPTIMIZATIONS.md#opt-6-cross-topic-duplicates) covers the read-only part of T4.
 
 **Why this matters.** A healthy scheduler can do no work indefinitely if related facts keep landing under different names. A low merge count can also be correct if each topic really is distinct. Determine which explanation fits before broadening eligibility. This investigation follows the existing [N1 work](#n1--topic-discipline-canonicalization-at-apply-time-boilerplate-suppression-quality-root-cause) and the [topic-level scheduler](#15-periodic-deep-consolidation-scheduler).
 
@@ -127,18 +127,22 @@ The [Go audit](GO_STARTUP.md#audit-topic-reuse-offline) covered 2,032 active mem
 
 The older name fell outside the current top 40 in 116 pairs. This snapshot cannot establish which names a historical prompt showed. The [original scripted comparison](OPTIMIZATIONS.md#topic-reuse-baseline) demonstrated that both missing suggestions and model choices despite a visible name can lead to splits.
 
-### T3. Improve name reuse — guard implemented and ranking opt-in
+### T3. Improve name reuse — complete
 
-The [expanded replay](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) reproduces the project collision in both orders. The automatic guard keeps the projects separate and still accepts the deployment variant. Both dated facts survive an undated proposal, whose intended target remains uncertain. No threshold, consolidation rule or stored topic changed.
+Go now prioritizes relevant topic names within the previous prompt budget. The [automatic guard](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) keeps ambiguous project prefixes separate in both directions and still accepts deploy/deployment. The undated bridge case remains ambiguous. [Startup settings](GO_STARTUP.md#compare-topic-suggestions) document the `frequency` override. Existing explicit settings take precedence.
 
-1. Run [the comparison](GO_STARTUP.md#compare-topic-suggestions) with `--compare-prompts 250` on the same private snapshot. Record probes, vector coverage, capped scans, names gained, names lost and both token totals. The snapshot above has at most 214 repeated topics. Singletons cannot be evaluated this way.
-2. If gains justify a trial, replay labeled interactions on two disposable copies with the same model and settings. Change only `--topic-selection`. Review missed reuse, unrelated subjects filed together, conflict retention, retrieval precision and recall and prompt tokens. Keep text, names, evidence and IDs local. Include negative and ambiguous cases.
-3. Keep frequency as the default until an actual learner improves without new false joins. Retain both methods if the results depend on workload. Only investigate OPT-6 if review establishes duplicate facts across persistent, distinct names.
+- **Snapshot.** Of 214 repeated topics, the expected name was visible in 193 prompts with frequency and 202 with relevance. All probes used stored vectors. No expected name was lost. The 1,351 singletons had no second example to test.
+- **Live model, synthetic inputs.** A local model reused the expected name in 1/5 cases with frequency and 5/5 with relevance. Two incorrect joins and two splits disappeared. This small trial used fixed assistant replies and disabled embeddings.
+- **Version control case.** The first scorer marked multiple observations for review. In the [follow-up replay](OPTIMIZATIONS.md#relevance-default-and-cedar-replay) all six responses preserved both version-specific ports. Applying each response under both selectors produced equal facts and evidence in 6/6 comparisons.
+
+Monitor incorrect associations, missing contradictions and prompt cost on other workloads. Use `--topic-selection frequency` to compare with the earlier behavior. Review exact matches and conflict flags locally before considering OPT-6. These results measure new learning and do not justify automatic repairs to old rows.
 
 Keep bulk renames separate from ingestion. For any repair, preview the mapping, compare with Python `Database.rename_topics`, and test FTS, dirty summaries, checkpoints, queued work and cache invalidation. Preserve IDs, raw events, source links and observation fingerprints. A second run should produce no changes. Reject any regression on protected distinct pairs or contradiction retention.
 
 ```sh
+make go-build
 go test ./internal/recall ./internal/learn -run 'Topic|Canonical'
+.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum
 .venv/bin/python3 -m pytest -q tests/test_topic_slug_similarity.py tests/test_topic_canonicalization.py tests/test_topic_backfill.py tests/test_topic_rename.py
 .venv/bin/python3 -m parity.corpus --both-tokenizers
 ```

@@ -23,10 +23,12 @@ tar -xzf "build/dist/$name.tar.gz" -C "$tmp"
 cd "$tmp/$name"
 test "$(./infinitum version)" = "$version"
 test -s GO_STARTUP.md
-env -i PATH="$PATH" ./infinitum serve --config config.go.example.yaml --profile full --mcp --topic-selection relevance --check > "$tmp/settings.json"
+env -i PATH="$PATH" ./infinitum serve --config config.go.example.yaml --profile full --mcp --check > "$tmp/settings.json"
 grep -q '"topic_selection":"relevance"' "$tmp/settings.json"
 grep -q '"evolution_enabled":true' "$tmp/settings.json"
 grep -q '"infinitum_memory_search"' "$tmp/settings.json"
+env -i PATH="$PATH" ./infinitum serve --config config.go.example.yaml --topic-selection frequency --check > "$tmp/frequency.json"
+grep -q '"topic_selection":"frequency"' "$tmp/frequency.json"
 test ! -e ./infinitum-go.db
 ./infinitum init --out "$tmp/trial.db"
 ./infinitum topic-audit --compare-prompts 10 --snapshot "$tmp/trial.db" --config config.go.example.yaml > "$tmp/audit.json"
@@ -44,6 +46,7 @@ for pass in first restart; do
     port=$(sed -n 's/^Infinitum Go listening on 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$tmp/$pass.log")
     test -n "$port"
     ./infinitum healthcheck --port "$port"
+    curl --noproxy '*' -fsS "http://127.0.0.1:$port/status" | grep -q '"topic_selection":"relevance"'
     url="http://127.0.0.1:$port/memory"
     if [ "$pass" = first ]; then
         curl --noproxy '*' -fsS -H 'Content-Type: application/json' -d '{"content":"archive check"}' "$url" > /dev/null

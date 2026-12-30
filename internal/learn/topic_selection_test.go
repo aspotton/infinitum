@@ -75,9 +75,11 @@ func TestTopicRanking(t *testing.T) {
 }
 
 func TestRelevancePromptDoesNotAddEmbeddingCalls(t *testing.T) {
-	for _, mode := range []string{"frequency", "relevance"} {
+	for _, mode := range []string{"frequency", "default"} {
 		f := newFixture(t, false, func(fx *fixture, s *scripted) {
-			fx.cfg.Learning.TopicSelection = mode
+			if mode == "frequency" {
+				fx.cfg.Learning.TopicSelection = mode
+			}
 			fx.cfg.Embeddings.Enabled = true
 			fx.cfg.Embeddings.Model = "emb"
 			fx.cfg.Memory.PromptTopics = 2
@@ -93,7 +95,7 @@ func TestRelevancePromptDoesNotAddEmbeddingCalls(t *testing.T) {
 		if !slices.Equal(f.srv.paths, []string{"/v1/embeddings", "/v1/chat/completions"}) {
 			t.Fatalf("extra provider calls %v", f.srv.paths)
 		}
-		if strings.Contains(text, "- zen-rollout\n") != (mode == "relevance") {
+		if strings.Contains(text, "- zen-rollout\n") != (mode == "default") {
 			t.Fatalf("%s: %s", mode, text)
 		}
 	}

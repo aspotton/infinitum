@@ -82,7 +82,7 @@ For candidate mutation:
 - explicit correction/supersession takes precedence over reinforcement;
 - An explicit correction can replace a shown memory across a drifted topic. Automatic reinforcement and implicit edits retain the type and topic gates from invariant 4. Require exact `memory_type` agreement.
 - Go checks the full active name inventory at apply time. Use [CompareTopicSlugs](internal/recall/text.go) to reject ambiguous project prefixes and conflicting digit sequences before choosing an eligible representative by active count DESC, earliest creation ASC and lexical order ASC.
-- Keep [topic suggestions](internal/learn/topic_selection.go) separate from mutation eligibility. Frequency is the default. The optional relevance policy cannot expand the 12 nearby edit targets or the prompt budget. Run the [OPT-2 checks](docs/OPTIMIZATIONS.md#topic-selection-and-prefix-checks) when changing either path.
+- Keep [topic suggestions](internal/learn/topic_selection.go) separate from mutation eligibility. Relevance is the default. Preserve the explicit frequency fallback and keep the 12 nearby edit targets and prompt budget unchanged. Run the [OPT-2 checks](docs/OPTIMIZATIONS.md#topic-selection-and-prefix-checks) when changing either path.
 - reinforcement requires exact memory type/topic compatibility (after that canonicalization);
 - apply the [conflict checks](docs/GO_PORT.md#conflict-checks) before automatic duplicate suppression or mutation. Run [the OPT-3 trial](parity/conflicts.py) when changing learning or consolidation.
 - near-identical lexical matches may reinforce deterministically;

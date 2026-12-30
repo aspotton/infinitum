@@ -462,9 +462,9 @@ memory:
 ```
 
 - `memory.topic_canonical_floor` (default `0.85`) sets the minimum similarity for an existing name. Among eligible names, active count wins, then earliest creation and lexical order. Conflicting digit sequences and ambiguous prefixes veto a match even at a floor of zero. Go leaves historical names intact at startup. An audit reports the legacy backfill marker without resetting it.
-- `memory.topic_canonicalization_prompt_topics` (default `40`) limits the **additional** names in the extraction prompt. The learner skips names already present in nearby hits. The default selection uses descending active count with lexical ties. Setting this to zero removes the additional list. Nearby memories and full-list matching remain available.
+- `memory.topic_canonicalization_prompt_topics` (default `40`) limits the **additional** names in the extraction prompt. The learner skips names already present in nearby hits. The default promotes relevant names and fills remaining slots by descending active count with lexical ties. Setting this to zero removes the additional list. Nearby memories and full-list matching remain available.
 
-Set `runtime.topic_selection` to `frequency` (default) or `relevance`. The equivalent environment variable is `INFINITUM_TOPIC_SELECTION`. The `--topic-selection` flag takes precedence. Run the [offline comparison](GO_STARTUP.md#compare-topic-suggestions) before changing live learning. This setting affects suggestions for create-only learning and evolution. It does not enable learning, change consolidation or reassign stored topics.
+`runtime.topic_selection` defaults to `relevance`. Use `frequency` to order the whole additional list by active count. The `--topic-selection` flag overrides `INFINITUM_TOPIC_SELECTION`, which overrides YAML. Earlier starter files may explicitly set `frequency`. Remove that setting or change it to `relevance` to use the new default. [Compare both policies offline](GO_STARTUP.md#compare-topic-suggestions) on a private snapshot. This setting affects suggestions for create-only learning and evolution. It does not enable learning, change consolidation or reassign stored topics.
 
 ## Episodic retention
 

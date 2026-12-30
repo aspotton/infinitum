@@ -90,7 +90,7 @@ Set a boolean explicitly with --flag=false. See GO_STARTUP.md in the release pac
 	fs.BoolVar(&o.newOnly, "learn-new", false, "create-only learning on enrolled chats")
 	l := &o.cfg.Learning
 	fs.BoolVar(&l.Evolve, "learn-evolve", false, "create, reinforce, refine and supersede memories")
-	fs.StringVar(&l.TopicSelection, "topic-selection", "frequency", "additional extraction topic names: frequency or relevance (opt-in)")
+	fs.StringVar(&l.TopicSelection, "topic-selection", config.DefaultTopicSelection, "additional extraction topic names: relevance or frequency")
 	fs.BoolVar(&l.Summary.Run, "topic-summaries", false, "refresh changed topics during evolution")
 	fs.BoolVar(&l.Maintenance, "maintenance", false, "track access, retire episodes, compress history and backfill embeddings")
 	fs.BoolVar(&l.Consolidation.Run, "consolidate", false, "merge eligible clusters when enabled in YAML")
