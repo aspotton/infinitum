@@ -108,15 +108,16 @@ async def seed(path, case):
 
 
 class Capture(L.Control):
-    def __init__(self, case):
+    def __init__(self, case, extra=()):
         super().__init__()
         self.case = case
+        self.extra = extra
         self.assistant = "Noted."
         self.prompt = ""
 
     def learn(self, body):
         self.prompt = db_diff._text(body["messages"])
-        return L.answer(L.candidate(self.case.content, self.case.proposed))
+        return L.answer(L.candidate(self.case.content, self.case.proposed), *self.extra)
 
 
 def reference(path, control):
@@ -132,9 +133,30 @@ def reference(path, control):
                     **L.CONTEXT, "X-Infinitum-Session-ID": "later", "X-Infinitum-Memory": "off"})
             require(reply.status_code == 200, "reference chat failed")
             db_diff.drain(path)
+    require(control.calls["learn"] == 1 and not control.calls["embed"], "unexpected Python calls")
 
 
 PREFIX_CASES = ("project-prefix", "project-reverse")
+
+
+def run_go(server, tmp, path, control, lane, *, guarded):
+    case = control.case
+    settings = {"upstream_idle_grace_seconds": 0, "poll_interval_seconds": 0.02}
+    flags = (*L.FLAGS, "--learn-evolve", "--job-workers", "1")
+    # Pin the Python comparison to frequency. The ranked lane must exercise
+    # the binary default. Pre-guard builds do not recognize the flag.
+    if guarded and lane != "ranked":
+        flags += ("--topic-selection", "frequency")
+    with L.service([server], tmp, record_db=path, handler=L.scripted_handler(control),
+                   serve_args=flags,
+                   learning=settings) as (port, _):
+        if guarded:
+            mode = "relevance" if lane == "ranked" else "frequency"
+            require(L.status(port)["topic_selection"] == mode, "wrong selection policy")
+        reply = L.chat(port, case.query, session="later", memory="off")
+        require(reply.status_code == 200, "Go chat failed")
+        evolution.settled(port, 1)
+    require(control.calls["learn"] == 1 and not control.calls["embed"], "unexpected Go calls")
 
 
 def trial(binary, server, tmp, src, case, lane, *, guarded=False):
@@ -144,22 +166,7 @@ def trial(binary, server, tmp, src, case, lane, *, guarded=False):
     if lane == "python":
         reference(path, control)
     else:
-        settings = {"upstream_idle_grace_seconds": 0, "poll_interval_seconds": 0.02}
-        flags = (*L.FLAGS, "--learn-evolve", "--job-workers", "1")
-        # Pin the Python comparison to frequency. The ranked lane must exercise
-        # the binary default. Pre-guard builds do not recognize the flag.
-        if guarded and lane != "ranked":
-            flags += ("--topic-selection", "frequency")
-        with L.service([server], tmp, record_db=path, handler=L.scripted_handler(control),
-                       serve_args=flags,
-                       learning=settings) as (port, _):
-            if guarded:
-                mode = "relevance" if lane == "ranked" else "frequency"
-                require(L.status(port)["topic_selection"] == mode, "wrong selection policy")
-            reply = L.chat(port, case.query, session="later", memory="off")
-            require(reply.status_code == 200, "Go chat failed")
-            evolution.settled(port, 1)
-    require(control.calls["learn"] == 1 and not control.calls["embed"], "unexpected model calls")
+        run_go(server, tmp, path, control, lane, guarded=guarded)
     prompt = control.prompt
     nearby = set(re.findall(r"^\S+ \| fact \| (\S+) \| ", prompt, re.M))
     listed = re.findall(r"^- (\S+)$", prompt, re.M)
@@ -219,6 +226,77 @@ def mentions(binary, server):
             require(ranked[0] == expected, f"{label} unexpected visibility {ranked[0]}")
             print(f"PASS {label} frequency={base[0]} relevance={ranked[0]} "
                   f"tokens~{base[4]}/{ranked[4]}")
+
+
+def cedar_versions(server):
+    """The same turn can produce one fact, a second fact, or an in-place detail."""
+    prior = "Cedar v1 is a dedicated service on port 8412."
+    v2 = "Cedar v2 is a dedicated service on port 9643."
+    together = "Both Cedar v1 and Cedar v2 are currently in use."
+    detail = prior + " Both versions remain in use."
+    query = "We operate Cedar v2 as a separate service on port 9643. Both versions remain in use."
+    case = Case("cedar", "distinct", "cedar-v1", prior, query, "cedar-v2", v2, "cedar-v2")
+
+    with TemporaryDirectory(prefix="infinitum-cedar-") as name:
+        tmp = Path(name)
+        src = tmp / "seed.db"
+        asyncio.run(seed(src, case))
+        with closing(sqlite3.connect(src)) as db:
+            original_id, = db.execute("SELECT id FROM memories WHERE topic='cedar-v1'").fetchone()
+        for shape, extra in (
+            ("separate", []),
+            ("additional", [L.candidate(together, "cedar-versions")]),
+            ("enriched", [L.candidate(detail, "cedar-v1", operation_hint="supersede",
+                                      explicit_correction=False, supersedes_memory_ids=[original_id])]),
+        ):
+            prompt = None
+            for lane in ("go", "ranked"):
+                path = tmp / f"{shape}-{lane}.db"
+                L.copy(src, path)
+                control = Capture(case, extra)
+                run_go(server, tmp, path, control, lane, guarded=True)
+                require(f"{original_id} | fact | cedar-v1 | {prior}" in control.prompt,
+                        "the target must be shown before an implicit edit")
+                require(prompt is None or prompt == control.prompt, "Cedar prompt drift")
+                prompt = control.prompt
+                check_cedar(path, original_id, case,
+                            detail=detail if shape == "enriched" else None,
+                            together=together if shape == "additional" else None)
+            print(f"PASS Cedar {shape}: both selectors kept each port, identity and evidence")
+
+
+def check_cedar(path, original_id, case, *, detail, together):
+    # Label each permitted outcome explicitly so unrelated extra writes fail.
+    expected = [("cedar-v1", detail or case.stored, 2 if detail else 1),
+                ("cedar-v2", case.content, 1)]
+    later = ["cedar-v2"]
+    if together:
+        expected.append(("cedar-versions", together, 1))
+        later.append("cedar-versions")
+    if detail:
+        later.append("cedar-v1")
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT topic,content,observation_count FROM memories "
+                          "WHERE status='active' AND (id=? OR id NOT LIKE 'seed-%')",
+                          (original_id,)).fetchall()
+        require(sorted(rows) == sorted(expected), f"unexpected Cedar facts: {rows}")
+        require(db.execute("SELECT topic,status FROM memories WHERE id=?", (original_id,)).fetchone()
+                == ("cedar-v1", "active"), "v1 identity changed")
+        # Every new observation must retain both messages. The original v1
+        # observation and its source must remain attached to the same ID.
+        evidence = db.execute(
+            "SELECT m.topic,o.session_id,e.session_id,e.event_type,e.content "
+            "FROM memory_observations o "
+            "JOIN memories m ON m.id=o.memory_id "
+            "JOIN memory_observation_sources s ON s.observation_id=o.id "
+            "JOIN events e ON e.id=s.event_id WHERE m.id=? OR o.session_id='later'",
+            (original_id,)).fetchall()
+        wanted = [("cedar-v1", "earlier", "earlier", "message.user", case.stored)]
+        for topic in later:
+            wanted.append((topic, "later", "later", "message.user", case.query))
+            wanted.append((topic, "later", "later", "message.assistant", "Noted."))
+        require(sorted(evidence) == sorted(wanted), f"misattributed Cedar evidence: {evidence}")
+        require(not db.execute("PRAGMA foreign_key_check").fetchall(), "broken links")
 
 
 def main():
@@ -285,6 +363,7 @@ def main():
     if not args.expect_legacy_prefix:
         print(f"ranked_shown={ranked_shown}/{targets} prompt_tokens~{sum(ranked_costs)}")
         mentions(binary, server)
+        cedar_versions(server)
 
 
 if __name__ == "__main__":
