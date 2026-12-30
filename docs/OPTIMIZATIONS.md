@@ -46,7 +46,7 @@ go test -count=1 ./cmd/infinitum ./internal/recall -run '^Test(TopicAudit|Compar
 .venv/bin/python3 -m parity.topic_reuse --binary build/infinitum
 ```
 
-The [fixture](../parity/topic_reuse.py) seeds 40 frequent names plus the target, a fixed clock and an earlier session. Each case starts from independent copies. It keeps the legacy startup repair marker set, disables embeddings and submits an identical scripted proposal to each learner through loopback HTTP. It inspects the actual two prompt sections and follows the later session's observation to the active fact, including reinforcements. The fixture compares the aggregate audits after closing both writers. Add `--serve-binary /path/to/base/infinitum` to run an older Go learner while using the current binary for the audit.
+The [fixture](../parity/topic_reuse.py) seeds 40 frequent names plus the target, a fixed clock and an earlier session. Each case starts from independent copies. It keeps the legacy startup repair marker set, disables embeddings and submits an identical scripted proposal to each learner through loopback HTTP. It inspects the actual two prompt sections and follows the later session's observation to the active fact, including reinforcements. The fixture compares the aggregate audits after closing both writers. Add `--serve-binary /path/to/base/infinitum --expect-legacy-prefix` for a pre-fix learner while using the current binary for the audit.
 
 The merged base `e7b5ebf` and the diagnostic build agreed with the pinned reference on all 13 cases. These are purposefully constructed conditions. The script chooses the response even if the prompt omits the target. The results cannot estimate live extraction quality.
 
@@ -65,9 +65,40 @@ Precision and recall count distinct nearby names per reuse case. The token estim
 
 **Where the three splits occurred.** Two proposals drifted when the old name was absent. One drifted even though it was nearby. Conversely, the learner resolved `argocd-deployment-pipeline` to the omitted `argocd-deploy-pipeline` using the full active list. Record visibility, proposal and final attribution separately in future tests. Stored final rows alone cannot reconstruct these decisions.
 
-**Protected subjects.** In `project-prefix` the [prefix matcher](../internal/recall/text.go) accepts `juniperx` as a variant of `juniper`. The rest of the name is identical, so `juniperx-deploy` resolves to `juniper-deploy` even at the maximum score. Both facts survive. This error can be invisible to a cross-topic report. Version and date siblings stayed separate. The undated bridge selected the earlier dated topic, with both dated facts preserved. The differing port values shared a subject but stayed separate facts.
+**Protected subjects on the baseline.** In `project-prefix` the [legacy prefix score](../internal/recall/text.go) accepts `juniperx` as a variant of `juniper`. The rest of the name is identical, so `juniperx-deploy` resolves to `juniper-deploy` even at the maximum score. Both facts survive. This error can be invisible to a cross-topic report. Version and date siblings stayed separate. The undated bridge selected the earlier dated topic, with both dated facts preserved. The differing port values shared a subject but stayed separate facts.
 
-**Next experiment.** Reproduce the project error in both orders and compare a conservative rule for prefix-only matches against legitimate suffix variants. Raising the floor alone cannot fix a score of one. Keep the reference evidence and pin the intended Go difference if this changes. Use local labels to decide whether to test a relevance-ranked list at the same prompt budget. Require no new false joins or lost contradictions. Do not infer that a flagged pair authorizes a merge or historical rename.
+### Topic selection and prefix checks
+
+The next comparison adds `project-reverse` to the 13 original cases. Run the current [fixture](../parity/topic_reuse.py) from the repository root. The first run uses the learner from the PR #82 merge. The second tests the current learner in both modes. Both use the current audit command.
+
+```sh
+make go-build
+base=$(mktemp -d)
+git worktree add --detach "$base/repo" a2b4f64
+make -C "$base/repo" go-build
+.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum \
+  --serve-binary "$base/repo/build/infinitum" --expect-legacy-prefix
+.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum
+git worktree remove "$base/repo"
+go test -count=1 ./cmd/infinitum ./internal/learn ./internal/recall \
+  -run 'Prefix|Topic|ComparePrompts|RelevancePrompt'
+```
+
+| Scripted result over 14 cases | Base `a2b4f64` | Go with prefix guard |
+| --- | ---: | ---: |
+| Distinct subjects filed together | 2/6 | 0/6 |
+| Intended topic reused with fixed proposals | 3/6 | 3/6 |
+| Opposing settings still separate | 1/1 | 1/1 |
+| Ambiguous undated proposals | 1 | 1 |
+| Estimated prompt tokens, default selection | 14,908 | 14,908 |
+
+**Why this changes behavior.** [CompareTopicSlugs](../internal/recall/text.go) retains the pinned raw score. Go separately vetoes conflicting digits or unverified prefix matches between unmatched words, even at a floor of zero. Both project directions are intentional differences from the reference. The guard permits `deploy` and `deployment` and differences consisting of trailing prose punctuation. It can decline other legitimate suffix variants. The [guard tests](../internal/learn/topic_guard_test.go) cover automatic filing, a targeted reinforcement, an implicit edit, explicit replacement, representative order and create-only duplicate detection. A model that explicitly chooses the wrong identical name can still make a mistake. Existing rows are unchanged.
+
+**What the ranking test isolates.** In two extra scripted chats, frequency omitted `atlas-sync`. Relevance included it for “Confirm Atlas sync.” and left it out for “Confirm AtlasX sync.” Both methods used about 1,049 tokens per chat with the fallback estimator. The extractor answers are held constant. This tests visibility and budget, without measuring whether a real extractor will choose a better name.
+
+The [selector](../internal/learn/topic_selection.go) keeps the first 12 hits as nearby evidence. It promotes at most one quarter of the baseline list, rounded up. First it checks full multi-word names in the first 4,096 bytes of user text. Then it considers names from hits beyond the first 12, in retrieval order, up to the smaller of the configured retrieval depth and 12 plus the prompt cap. These hits need lexical, semantic or topic evidence of at least the larger of 0.08 and the configured relevance minimum. Existing project affinity can affect ordering. The selector skips control characters and names over 256 bytes for promotion. It fills with the original frequency list, trims low-priority names if necessary and falls back to the original list if fewer than three quarters would fit. It checks both prompt character count and the configured token estimate.
+
+**Field decision.** Use the [operator comparison](GO_STARTUP.md#compare-topic-suggestions) to measure visibility on repeated topics. The [probe code](../internal/learn/topic_comparison.go) uses active rows in the present snapshot, recency frozen to the latest usable sample creation time and no request context. It removes the query row after retrieval and before either prompt is assembled. The underlying search indexes still include that row. The [tests](../cmd/infinitum/topic_comparison_test.go) include a loss where a promotion displaces the correct name. Keep frequency as the default pending a local comparison and a labeled trial. Treat any new false project assignment or lost contradiction as a regression.
 
 ## OPT-3 Conflicting facts
 

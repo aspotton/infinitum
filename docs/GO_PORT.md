@@ -108,6 +108,7 @@ The [manifest](../parity/python-reference.json) pins [the Python comparison base
 | WAL, evidence ledger, XZ marker, vectors, FTS5 unicode61 | [database.py](../src/infinitum/database.py) | [store](../internal/store) |
 | Defaults, interpolation and weights | [config.py](../src/infinitum/config.py) | [config](../internal/config/config.go) |
 | Candidate union, evidence and temporal views | [retrieval.py](../src/infinitum/retrieval.py), [text.py](../src/infinitum/text.py) | [retrieval](../internal/recall/search.go), [lexical scoring](../internal/recall/text.go) |
+| Extraction topic suggestions and canonicalization | [learner](../src/infinitum/learning.py) | [selector](../internal/learn/topic_selection.go), [name checks](../internal/recall/text.go), [offline comparison](../internal/learn/topic_comparison.go) |
 | Topic summary prompts, batching and recovery | [learner](../src/infinitum/learning.py), [database](../src/infinitum/database.py) | [renderer](../internal/learn/summary.go), [queue](../internal/store/summary.go), [worker](../internal/jobs/summary.go) |
 | Access, retirement and startup maintenance | [compiler](../src/infinitum/compiler.py), [worker](../src/infinitum/learning.py), [startup](../src/infinitum/app.py), [database](../src/infinitum/database.py) | [lifecycle](../internal/store/lifecycle.go), [startup passes](../internal/store/upkeep.go), [scheduler](../internal/jobs/maintenance.go) |
 | Topic selection, clustering and guarded merges | [consolidator](../src/infinitum/consolidation.py), [database](../src/infinitum/database.py) | [scheduler](../internal/jobs/consolidation.go), [clusters](../internal/recall/clusters.go), [proposals](../internal/learn/consolidation.go), [commit](../internal/store/consolidation_commit.go) |
@@ -173,7 +174,7 @@ Run `.venv/bin/python3 -m parity.evolution --binary build/infinitum` after `make
 
 ### Topic reuse checks
 
-Run `.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum` after building. This [comparison](../parity/topic_reuse.py) runs in `make go-check`. It checks the two prompt sections and the stored observation under both runtimes. The [baseline and open question](OPTIMIZATIONS.md#topic-reuse-baseline) explain why matching the reference still leaves a project-name collision to investigate. For private data use [the standalone Go audit](GO_STARTUP.md#audit-topic-reuse-offline).
+Run `.venv/bin/python3 -m parity.topic_reuse --binary build/infinitum` after building. This [comparison](../parity/topic_reuse.py) runs in `make go-check`. It checks the two prompt sections and the stored observation under both runtimes. The [prefix and selection checks](OPTIMIZATIONS.md#topic-selection-and-prefix-checks) pin two intentional differences from the reference, covering both directions of a project-name collision. For private data use [the standalone Go comparison](GO_STARTUP.md#compare-topic-suggestions).
 
 ### Conflict checks
 
