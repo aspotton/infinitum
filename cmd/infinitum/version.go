@@ -1,4 +1,4 @@
 package main
 
 // The release workflow updates this constant and the matching docs together.
-const version = "0.8.0"
+const version = "0.8.1"

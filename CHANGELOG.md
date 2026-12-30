@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.8.1] - 2026-12-30
+
 - Keep ambiguous project prefixes separate during automatic learning, including named reinforcement and implicit edits. Preserve explicit corrections and the established deploy/deployment variant.
 - Prioritize relevant topic names by default during learning, within the existing prompt budget. Explicit settings still win. Use `serve --topic-selection frequency` for the previous ordering or compare name visibility on a private backup with `topic-audit --compare-prompts`.
 - Inspect topic reuse on a standalone backup with `infinitum topic-audit`. The default report contains only aggregate counts and settings. Optional local review includes private text. Learning and stored topics stay unchanged.
