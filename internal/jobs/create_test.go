@@ -84,7 +84,7 @@ func newCreateFixture(t *testing.T, extraDDL string) *createFixture {
 	}
 	cfg := config.Defaults()
 	cfg.Learning.SkipBusy = false
-	learner, err := learn.New(snapshot, cfg, time.Time{}, nil)
+	learner, err := learn.New(snapshot, cfg, time.Time{}, nil, "fallback")
 	if err != nil {
 		t.Fatal(err)
 	}

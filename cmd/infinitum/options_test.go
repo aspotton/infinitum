@@ -171,3 +171,26 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(m.Run())
 }
+
+func TestTopicSelectionSettings(t *testing.T) {
+	file := serverFile(t, "runtime: {record_db: trial.db, profile: full, topic_selection: relevance}\n")
+	check := func(want string, args ...string) {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(t.Context(), append([]string{"serve", "--check"}, args...), nil, &out); err != nil {
+			t.Fatal(err)
+		}
+		var report map[string]any
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil || report["topic_selection"] != want {
+			t.Fatalf("want %s: %v, %s", want, err, &out)
+		}
+	}
+	check("frequency", "--record-db", "trial.db", "--profile", "full")
+	check("relevance", "--config", file)
+	t.Setenv("INFINITUM_TOPIC_SELECTION", "frequency")
+	check("frequency", "--config", file)
+	check("relevance", "--config", file, "--topic-selection", "relevance")
+	if _, err := parseServe([]string{"--config", file, "--topic-selection", "unknown"}, io.Discard); err == nil {
+		t.Fatal("unknown topic selection accepted")
+	}
+}

@@ -154,7 +154,7 @@ func (s *Server) StartJobs(ctx context.Context, n int, learning bool) error {
 			now = *s.fixed
 		}
 		var err error
-		if learner, err = learn.New(s.db, s.cfg, now, s.http); err != nil {
+		if learner, err = learn.New(s.db, s.cfg, now, s.http, s.tokenizer); err != nil {
 			return err
 		}
 	}
@@ -240,6 +240,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		h["mcp"] = s.mcpStatus
 	}
 	if r.URL.Path == "/status" {
+		h["topic_selection"] = s.cfg.Learning.TopicSelection
 		now := s.stamp()
 		stats, counts, skips, err := s.db.Statistics(r.Context(), now)
 		if err != nil {

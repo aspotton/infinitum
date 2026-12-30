@@ -69,7 +69,7 @@ func (l *Learner) Created(n int) { l.created.Add(uint64(n)) }
 // time and only freezing it afterwards let a pinned learner's recency and
 // freshness scoring drift from its own l.now (PR #69 second review finding
 // 4). Worker lease/stamp clocks are deliberately unaffected.
-func New(db *store.Snapshot, cfg config.Config, now time.Time, client *http.Client) (*Learner, error) {
+func New(db *store.Snapshot, cfg config.Config, now time.Time, client *http.Client, tokenizer string) (*Learner, error) {
 	if cfg.Learning.BaseURL != "" {
 		if err := ValidateBaseURL(cfg.Learning.BaseURL); err != nil {
 			return nil, err
@@ -79,7 +79,7 @@ func New(db *store.Snapshot, cfg config.Config, now time.Time, client *http.Clie
 	if instant.IsZero() {
 		instant = time.Now().UTC()
 	}
-	engine, err := recall.New(db, cfg, instant.UTC(), "fallback")
+	engine, err := recall.New(db, cfg, instant.UTC(), tokenizer)
 	if err != nil {
 		return nil, err
 	}
@@ -220,33 +220,31 @@ func (l *Learner) LearnEnrolled(ctx context.Context, payload []byte, request str
 	}
 	rc := proj.Context
 
-	nearby, err := l.search(ctx, rc, p.UserText+"\n"+p.AssistantText)
+	limit := nearbyLimit
+	if l.cfg.Learning.TopicSelection == "relevance" {
+		limit = selectionLimit(l.cfg.Memory)
+	}
+	hits, err := l.searchLimit(ctx, rc, p.UserText+"\n"+p.AssistantText, limit)
 	if err != nil {
 		return Result{}, err
 	}
-	// One topic-count snapshot feeds both the prompt's reusable-topic list
-	// and canonicalization, so the model is steered onto the slugs the
-	// deterministic gate would canonicalize onto.
+	nearby := hits[:min(len(hits), nearbyLimit)]
+
+	// The list steers the prompt only. Deterministic application always
+	// checks the complete active inventory, even when suggestions are off.
 	topicCounts, err := l.db.TopicCounts()
 	if err != nil {
 		return Result{}, err
 	}
-	shown := map[string]bool{}
-	for _, hit := range nearby {
-		shown[hit.Memory.Topic] = true
+	listed := frequencyNames(topicCounts, nearby, l.cfg.Memory.PromptTopics)
+	render := func(names []string) string {
+		return extractionPrompt(nearby, names, rc, p.UserText, p.AssistantText, p.ToolResults)
 	}
-	var listed []string
-	if l.cfg.Memory.PromptTopics > 0 {
-		for _, t := range topicCounts {
-			if len(listed) >= l.cfg.Memory.PromptTopics {
-				break
-			}
-			if !shown[t.Topic] {
-				listed = append(listed, t.Topic)
-			}
-		}
+	if l.cfg.Learning.TopicSelection == "relevance" {
+		ranked := rankedNames(l.cfg.Memory, topicCounts, hits, p.UserText, listed)
+		listed = fitNames(l.engine, render, listed, ranked)
 	}
-	prompt := extractionPrompt(nearby, listed, rc, p.UserText, p.AssistantText, p.ToolResults)
+	prompt := render(listed)
 
 	body, err := l.chatCompletion(ctx, model, prompt)
 	if err != nil {
@@ -451,6 +449,10 @@ func (l *Learner) CommitGuard() store.CommitGuard {
 func (l *Learner) Duplicates(n int) { l.duplicate.Add(uint64(n)) }
 
 func (l *Learner) search(ctx context.Context, rc requestContext, text string) ([]recall.Hit, error) {
+	return l.searchLimit(ctx, rc, text, nearbyLimit)
+}
+
+func (l *Learner) searchLimit(ctx context.Context, rc requestContext, text string, limit int) ([]recall.Hit, error) {
 	// The embedding callback stays the recall.Engine contract func(string)
 	// []float32; context threading lives in this closure so cancellation and
 	// shutdown reach the search embeds without widening the engine surface
@@ -458,7 +460,7 @@ func (l *Learner) search(ctx context.Context, rc requestContext, text string) ([
 	result, err := l.engine.ForRequest(ctx, func(text string) []float32 {
 		return l.Embed(ctx, text)
 	}, nil).Search(recall.Query{
-		Input: recall.Input{Context: rc.store()}, Query: text, Limit: 12, View: "all",
+		Input: recall.Input{Context: rc.store()}, Query: text, Limit: limit, View: "all",
 	})
 	if err != nil {
 		return nil, err

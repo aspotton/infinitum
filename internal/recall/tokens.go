@@ -69,6 +69,9 @@ func queryFromMessages(messages []Message) string {
 
 type counter func(string) (int, error)
 
+// TextTokens measures one text using the engine's synchronized tokenizer.
+func (e *Engine) TextTokens(text string) (int, error) { return e.tokens(text) }
+
 func approximate(text string) (int, error) { return (utf8.RuneCountInString(text) + 2) / 3, nil }
 
 func newCounter(name string) (counter, error) {
