@@ -181,6 +181,12 @@ func (a features) similarity(b features) float64 {
 }
 
 func (work *matcher) similarity(a, b features) float64 {
+	return work.similarityAbove(a, b, 0)
+}
+
+// The phrase term contributes at most 0.20. For threshold-only comparisons
+// the offline audit can skip that expensive step without changing membership.
+func (work *matcher) similarityAbove(a, b features, floor float64) float64 {
 	na, nb := len(a.tokens), len(b.tokens)
 	if na == 0 || nb == 0 {
 		return 0
@@ -197,12 +203,16 @@ func (work *matcher) similarity(a, b features) float64 {
 	}
 	jaccard := float64(common) / float64(na+nb-common)
 	containment := float64(common) / float64(min(na, nb))
+	base := 0.45*jaccard + 0.35*containment
+	if base+0.20 < floor {
+		return 0
+	}
 	x, y := a.normalized, b.normalized
 	var phrase float64
 	if 0.20*(float64(2*min(len(x), len(y)))/float64(len(x)+len(y))) >= 0.005 {
 		phrase = work.ratio(x[:min(phraseLimit, len(x))], y[:min(phraseLimit, len(y))], b.positions)
 	}
-	return min(1, 0.45*jaccard+0.35*containment+0.20*phrase)
+	return min(1, base+0.20*phrase)
 }
 
 func phrasePositions(b []rune) map[rune][]int {

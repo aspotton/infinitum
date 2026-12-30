@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Inspect topic reuse on a standalone backup with `infinitum topic-audit`. The default report contains only aggregate counts and settings. Optional local review includes private text. Learning and stored topics stay unchanged.
 - Keep conflicting facts separate when automatic learning detects reversed endpoints, changed numbers or negation. An explicit correction can still replace a shown memory with its history intact. Consolidation records a conflict if the proposed merge fails the same checks.
 
 ## [0.8.0] - 2026-12-29

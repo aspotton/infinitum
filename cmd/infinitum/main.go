@@ -17,6 +17,7 @@ import (
 
 	"github.com/aspotton/infinitum/internal/chat"
 	"github.com/aspotton/infinitum/internal/config"
+	"github.com/aspotton/infinitum/internal/learn"
 	"github.com/aspotton/infinitum/internal/recall"
 	"github.com/aspotton/infinitum/internal/store"
 )
@@ -33,6 +34,7 @@ const usage = `Infinitum • Go memory runtime
                      [--adopt-summaries] [--adopt-consolidation] [--model NAME]
   infinitum snapshot --source FILE --out NEW_FILE
   infinitum inspect  --snapshot FILE
+  infinitum topic-audit --snapshot FILE [--config YAML] [--since RFC3339] [--limit N] [--review N]
   infinitum replay   --snapshot FILE [--config YAML] [--now RFC3339] [--tokenizer fallback|cl100k_base]
 Replay reads JSON Lines on stdin (op = search, compile, prepare, memory or event).
 Use init for a fresh database, snapshot for a backup or migrate for an upgraded copy.
@@ -146,6 +148,42 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return errors.New(usage)
 		}
 		return store.Backup(ctx, *src, *dst)
+	case "topic-audit":
+		path := fs.String("snapshot", "", "standalone private SQLite backup (required)")
+		file := fs.String("config", "", "optional YAML for topic and similarity settings, otherwise built-in defaults")
+		since := fs.String("since", "", "split named memories by creation time (RFC3339)")
+		limit := fs.Int("limit", store.TopicSampleLimit, "newest named memories to screen for pairs (1..2500)")
+		review := fs.Int("review", 0, "include up to 50 pairs with PRIVATE names and text in local JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *path == "" || fs.NArg() != 0 {
+			return errors.New("topic-audit requires --snapshot FILE")
+		}
+		var cutoff *time.Time
+		if *since != "" {
+			t, err := time.Parse(time.RFC3339Nano, *since)
+			if err != nil {
+				return errors.New("--since requires an RFC3339 timestamp")
+			}
+			cutoff = &t
+		}
+		cfg, err := config.Load(*file)
+		if err != nil {
+			return err
+		}
+		db, err := store.Open(*path)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		report, err := learn.AuditTopics(ctx, db, cfg.Memory, cutoff, *limit, *review)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
 	case "inspect", "replay":
 	default:
 		return errors.New(usage)
