@@ -602,13 +602,13 @@ func (l *Learner) dimensionAccepted(vector []float32) bool {
 	return dims[len(vector)] != 0
 }
 
-// canonicalTopic mirrors MemoryLearner._canonical_topic: floor-matched
+// canonicalTopic retains the reference ordering. Eligible floor-matched
 // existing topics take their representative by active count DESC, earliest
 // created ASC, then topic ASC; a candidate matching nothing keeps its slug.
 func canonicalTopic(topic string, counts []store.TopicCount, floor float64) string {
 	var best *store.TopicCount
 	for i, t := range counts {
-		if recall.TopicSlugSimilarity(topic, t.Topic) < floor {
+		if !recall.CompareTopicSlugs(topic, t.Topic).Matches(floor) {
 			continue
 		}
 		if best == nil || t.Count > best.Count ||

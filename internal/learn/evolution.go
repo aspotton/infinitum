@@ -115,7 +115,7 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 	if c.Reinforces != nil && c.Hint != "supersede" && !c.Explicit {
 		if m, ok := shown[*c.Reinforces]; ok && m.Status == "active" {
 			confirmation = &m
-			if factsConflict(m.Content, c.Content) {
+			if factsConflict(m.Content, c.Content) || recall.CompareTopicSlugs(c.Topic, m.Topic).Veto {
 				// Keep the stale-target check, but do not let this hint
 				// redirect the assertion to a conflicting memory's topic.
 				vetoedHint = true
@@ -139,7 +139,7 @@ func (l *Learner) decide(c candidate, hits []recall.Hit, shown map[string]store.
 			used[id] = true
 			lexical := recall.LexicalSimilarity(old.Content, c.Content)
 			if !c.Explicit {
-				if old.Type != c.Type || lexical < cfg.SupersedeFloor || (old.Topic != c.Topic && recall.TopicSlugSimilarity(old.Topic, c.Topic) < cfg.CanonicalFloor) {
+				if old.Type != c.Type || lexical < cfg.SupersedeFloor || (old.Topic != c.Topic && !recall.CompareTopicSlugs(old.Topic, c.Topic).Matches(cfg.CanonicalFloor)) {
 					continue
 				}
 			}

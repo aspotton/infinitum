@@ -69,6 +69,9 @@ CASES = [
     Case("project-prefix", "distinct", "juniper-deploy", "Juniper deploys via Podman.",
          "JuniperX ships on Kubernetes.", "juniperx-deploy", "JuniperX ships on Kubernetes.",
          "juniper-deploy"),
+    Case("project-reverse", "distinct", "juniperx-deploy", "JuniperX ships on Kubernetes.",
+         "Juniper deploys via Podman.", "juniper-deploy", "Juniper deploys via Podman.",
+         "juniperx-deploy"),
     Case("versions", "distinct", "cedar-v1", "Cedar v1 uses HTTP.",
          "Cedar v2 uses gRPC.", "cedar-v2", "Cedar v2 uses gRPC.", "cedar-v2"),
     Case("dates", "distinct", DATED, "January 1 rehearsal is local.",
@@ -131,7 +134,10 @@ def reference(path, control):
             db_diff.drain(path)
 
 
-def trial(binary, server, tmp, src, case, lane):
+PREFIX_CASES = ("project-prefix", "project-reverse")
+
+
+def trial(binary, server, tmp, src, case, lane, *, guarded=False):
     path = tmp / f"{lane}.db"
     L.copy(src, path)
     control = Capture(case)
@@ -162,7 +168,8 @@ def trial(binary, server, tmp, src, case, lane):
     require(len(result) == 1 and retained == 81 + (case.label == "bridge"),
             f"{lane} lost facts {result}")
     resolved, text, observations = result[0]
-    require(resolved == case.expected and text == case.content, f"{case.label} {lane} {result}")
+    expected = case.proposed if guarded and case.label in PREFIX_CASES else case.expected
+    require(resolved == expected and text == case.content, f"{case.label} {lane} {result}")
     require(not case.channel or case.channel == channel, f"{case.label} {lane} {channel}")
     same = case.kind == "reuse" and resolved == case.prior
     require(observations == (2 if same else 1), f"{case.label} {lane} event attribution")
@@ -179,6 +186,8 @@ def main():
     parser.add_argument("--binary", type=Path, default=Path("build/infinitum"))
     parser.add_argument("--serve-binary", type=Path,
                         help="run the learner from another build and audit with --binary")
+    parser.add_argument("--expect-legacy-prefix", action="store_true",
+                        help="expect the two known collisions when testing a pre-fix binary")
     args = parser.parse_args()
     binary = args.binary.resolve()
     server = (args.serve_binary or binary).resolve()
@@ -192,8 +201,17 @@ def main():
             src = tmp / "seed.db"
             asyncio.run(seed(src, case))
             ref = trial(binary, server, tmp, src, case, "python")
-            go = trial(binary, server, tmp, src, case, "go")
-            require(ref == go, f"{case.label} prompt or application differs {ref} {go}")
+            go = trial(binary, server, tmp, src, case, "go",
+                       guarded=not args.expect_legacy_prefix)
+            if case.label in PREFIX_CASES and not args.expect_legacy_prefix:
+                # Application intentionally diverges. Require the same prompt,
+                # retained facts and attribution, with exactly one extra name.
+                require(ref[0] == go[0] and ref[2:5] == go[2:5], "changed extraction prompt")
+                require(go[-1]["topics"] == ref[-1]["topics"] + 1
+                        and go[-1]["active_memories"] == ref[-1]["active_memories"],
+                        "expected two distinct topics and unchanged fact count")
+            else:
+                require(ref == go, f"{case.label} prompt or application differs {ref} {go}")
             channel, resolved, nearby, _, tokens, audit = go
             costs.append(tokens)
             if case.kind == "reuse":
@@ -213,9 +231,8 @@ def main():
             require(audit["cross_topic"]["candidates"] == int(split), "changed screen baseline")
             print(f"PASS {case.label} prior={channel} proposal={case.proposed} "
                   f"applied={resolved} prompt_tokens~{tokens}")
-    # This is a baseline measurement. Keep the false join visible until a
-    # separately evaluated policy can protect both project and suffix cases.
-    require(joins == ["project-prefix"], f"changed project collision baseline {joins}")
+    expected = list(PREFIX_CASES) if args.expect_legacy_prefix else []
+    require(joins == expected, f"unexpected project collisions {joins}")
     print(f"reuse={reused}/{targets} shown={shown}/{targets} nearby_precision={found}/{retrieved} "
           f"nearby_recall={found}/{targets} false_joins={len(joins)}/{distinct} "
           f"splits_flagged={flagged}/{targets-reused} prompt_tokens~{sum(costs)}")

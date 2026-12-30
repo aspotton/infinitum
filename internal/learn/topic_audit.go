@@ -85,6 +85,7 @@ type pairTotals struct {
 	Candidates    int     `json:"candidates"`
 	Singletons    int     `json:"singleton_topics_flagged"`
 	Conflicts     int     `json:"conflict_flags"`
+	Blocked       int     `json:"topic_vetoes_at_floor"`
 	AtFloor       int     `json:"at_slug_floor"`
 	OutsideList   int     `json:"older_name_outside_frequency_list"`
 }
@@ -98,6 +99,7 @@ type example struct {
 	Lexical     bool   `json:"lexical"`
 	Semantic    bool   `json:"semantic"`
 	Conflict    bool   `json:"conflict_flag"`
+	Veto        bool   `json:"topic_veto"`
 	AtFloor     bool   `json:"at_slug_floor"`
 	OutsideList bool   `json:"older_name_outside_frequency_list"`
 }
@@ -255,18 +257,22 @@ func AuditTopics(ctx context.Context, db *store.Snapshot, m config.Memory, since
 			p.Semantic++
 		}
 		conflict := assertions[i].conflicts(assertions[j])
-		atFloor := recall.TopicSlugSimilarity(a.Topic, b.Topic) >= m.CanonicalFloor
+		comparison := recall.CompareTopicSlugs(a.Topic, b.Topic)
+		atFloor := comparison.Score >= m.CanonicalFloor
 		if conflict {
 			p.Conflicts++
 		}
 		if atFloor {
 			p.AtFloor++
+			if comparison.Veto {
+				p.Blocked++
+			}
 		}
 		if !b.InFrequencyList {
 			p.OutsideList++
 		}
 		if len(r.Review) < review {
-			r.Review = append(r.Review, example{b.Topic, a.Topic, b.Content, a.Content, lex, sem, conflict, atFloor, !b.InFrequencyList})
+			r.Review = append(r.Review, example{b.Topic, a.Topic, b.Content, a.Content, lex, sem, conflict, comparison.Veto, atFloor, !b.InFrequencyList})
 		}
 	})
 	if err != nil {
